@@ -58,6 +58,29 @@ function connect() {
         active.disconnect();
     };
     window.onresize = fit;
+    tunnel.onerror = status => {
+        if (active !== client) return;
+        const detail = status?.message ? `${status.message} (${status.code})` : `status ${status?.code ?? 'unknown'}`;
+        fail(connectionError || (connectionState >= 3
+            ? `Connection lost: ${detail}. Reconnect or create a new console link.`
+            : `Connection failed: ${phase} (${detail}). Reconnect or create a new console link.`));
+        active.disconnect();
+    };
+    tunnel.onstatechange = state => {
+        if (active !== client) return;
+        if (state === Guacamole.Tunnel.State.CLOSED && connectionState < 4) {
+            if (!connectionError) {
+                fail(connectionState >= 3
+                    ? 'Connection closed. Reconnect while this link is valid, or create a new console link.'
+                    : `Connection closed: ${phase}. Reconnect or create a new console link.`);
+            }
+            active.disconnect();
+        } else if (state === Guacamole.Tunnel.State.UNSTABLE && connectionState === 3 && !connectionError) {
+            message('Connection unstable…');
+        } else if (state === Guacamole.Tunnel.State.OPEN && connectionState === 3 && !connectionError) {
+            message('Connected · click the display to control the guest');
+        }
+    };
     active.onerror = error => fail(error.message || `Connection failed: ${phase}. Reconnect or create a new console link.`);
     active.onstatechange = state => {
         if (active !== client) return;

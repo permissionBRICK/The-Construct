@@ -20,6 +20,23 @@ class ProtocolTests(unittest.TestCase):
         for message in ('6.select,3.rdp;', '7.connect,4.HOST;', '4.blob,1.1,3.abc;', '3.key,99999999.x;', '3.key', 'x.key;', '3.key,1.1,1.1;x'):
             self.assertFalse(viewer.validate_input(message), message)
 
+    def test_complete_instructions_end_buffers_partial_and_handles_multibyte(self):
+        self.assertEqual(viewer.complete_instructions_end(''), 0)
+        self.assertEqual(viewer.complete_instructions_end('4.sync,3.123;'), 13)
+        # Complete first instruction followed by partial second instruction at various split points.
+        first = '4.sync,3.123;'
+        second = '4.blob,1.0,6.abcdef;'
+        for cut in range(1, len(second)):
+            self.assertEqual(viewer.complete_instructions_end(first + second[:cut]), len(first), f'cut={cut}')
+        self.assertEqual(viewer.complete_instructions_end(first + second), len(first) + len(second))
+        # Element lengths count Unicode code points, matching Guacamole.Parser.
+        uni = '4.name,3.äöü;'
+        self.assertEqual(viewer.complete_instructions_end(uni[:-1]), 0)
+        self.assertEqual(viewer.complete_instructions_end(uni), len(uni))
+        for invalid in ('x.sync;', '.sync;', '4.sync:3.123;', '123456789.x;'):
+            with self.assertRaises(ValueError):
+                viewer.complete_instructions_end(invalid)
+
     def test_config_is_data_not_shell(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
@@ -40,6 +57,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.protocol = 'rdp'
         self.host_connection = dict(username='vm-only-user', password='PRIVATE-HOST-PASSWORD', domain='HOST', vmId='native-id', certificateFingerprint='sha256:trusted-fingerprint')
         self.guacd_error = False
+        self.guacd_stream = None
         self.browser_input = None
 
         async def host_api(method, path):
@@ -62,8 +80,11 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 values = await viewer.read_instruction(reader)
                 self.params.update(zip(names, values[1:]))
                 writer.write(viewer.instruction('error', 'PRIVATE-HOST-PASSWORD') if self.guacd_error else viewer.instruction('ready', 'connection-id'))
-                writer.write(viewer.instruction('sync', '123'))
-                await writer.drain()
+                if self.guacd_stream is not None:
+                    await self.guacd_stream(writer)
+                else:
+                    writer.write(viewer.instruction('sync', '123'))
+                    await writer.drain()
                 self.browser_input = await reader.read()
             except asyncio.IncompleteReadError:
                 pass  # Invalid host connection data is rejected before select.
@@ -192,6 +213,44 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         await ws.receive(timeout=2)
         self.assertEqual((await ws.receive(timeout=2)).type, WSMsgType.CLOSE)
         self.assertIn(('DELETE', '/api/v1/vms/test-vm/console/sessions/host-session'), self.calls)
+
+    async def test_split_display_instruction_is_not_interleaved_with_ping_reply(self):
+        first_sent = asyncio.Event()
+        send_second = asyncio.Event()
+        blob = viewer.instruction('blob', '0', 'A' * 100)
+        split = len(blob) // 2
+
+        async def stream(writer):
+            writer.write(viewer.instruction('sync', '123') + blob[:split])
+            await writer.drain()
+            first_sent.set()
+            await asyncio.wait_for(send_second.wait(), 2)
+            writer.write(blob[split:] + viewer.instruction('sync', '124'))
+            await writer.drain()
+
+        self.guacd_stream = stream
+        await self.redeem()
+        ws = await self.client.ws_connect('/ws/id', protocols=['guacamole'], headers={'Origin': self.origin})
+        try:
+            self.assertEqual((await ws.receive(timeout=2)).data, '0.,13.connection-id;')
+            # The complete sync instruction arrives immediately; the partial blob stays buffered.
+            first_display = (await ws.receive(timeout=2)).data
+            self.assertEqual(first_display, '4.sync,3.123;')
+            await asyncio.wait_for(first_sent.wait(), 2)
+            # A ping reply while the blob is half-received must arrive as its own complete frame, never inside the blob.
+            await ws.send_str('0.,4.ping,3.777;')
+            ping_reply = (await ws.receive(timeout=2)).data
+            self.assertEqual(ping_reply, '0.,4.ping,3.777;')
+            send_second.set()
+            rest = (await ws.receive(timeout=2)).data
+            self.assertEqual(rest, blob.decode() + '4.sync,3.124;')
+            # Every frame sent to the browser is composed exclusively of complete instructions.
+            for frame in (first_display, ping_reply, rest):
+                self.assertEqual(viewer.complete_instructions_end(frame), len(frame))
+        finally:
+            send_second.set()
+            await ws.close()
+        await asyncio.wait_for(self.ended.wait(), 2)
 
     async def test_protocol_configuration_injection_closes_the_connection(self):
         await self.redeem()
