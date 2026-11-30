@@ -554,6 +554,72 @@ describe('ApiBackend', () => {
     expect(be.snapshot().revocation).toEqual({ deviceId: 'd2', deviceName: 'phone', hosts: [{ name: 'orchard', confirmed: true }], rotate: [] });
   });
 
+  it('lists, pairs (with proxy-preferred T3 link), and revokes phone approvers per host', async () => {
+    const { be, calls, on, settle } = world();
+    const t1 = Date.UTC(2026, 10, 1, 10, 0);
+    const t2 = Date.UTC(2026, 10, 2, 12, 30);
+    let phoneList: { id: string; label: string; createdAt: number; lastUsedAt: number | null }[] = [
+      { id: 'ph1', label: 'Pixel', createdAt: t1, lastUsedAt: t2 },
+    ];
+    on('GET', `/api/engines/${E1}/api/v1/vault/devices`, () => ({
+      json: { webUrl: 'https://vault.example:8444', webUrlSource: 'config', devices: phoneList },
+    }));
+    on('POST', `/api/connections/${E1}/atlas/t3-pairing`, {
+      json: {
+        pairUrl: 'https://orchard.test:2300/pair#token=fwd',
+        links: [
+          { kind: 'proxy', pairUrl: 'https://t3.example:8443/pair#token=prox' },
+          { kind: 'forwarded', pairUrl: 'https://orchard.test:2300/pair#token=fwd' },
+        ],
+        scopes: 'administrative',
+      },
+    });
+    on('POST', `/api/engines/${E1}/api/v1/vault/devices`, () => {
+      phoneList = [...phoneList, { id: 'ph2', label: 'Work Phone', createdAt: t2, lastUsedAt: null }];
+      return { json: { id: 'ph2', token: 'dev-secret', webUrl: 'https://vault.example:8444', webUrlSource: 'config' } };
+    });
+    on('DELETE', `/api/engines/${E1}/api/v1/vault/devices/ph1`, () => {
+      phoneList = phoneList.filter(p => p.id !== 'ph1');
+      return { status: 204 };
+    });
+
+    await be.start();
+    expect(be.snapshot().phoneApprovers).toEqual([
+      { id: 'ph1', hostId: E1, hostName: 'orchard', label: 'Pixel', added: '2026-11-01', seen: '2026-11-02 12:30' },
+    ]);
+
+    const atlasId = be.snapshot().vms.find(v => v.name === 'atlas')!.id;
+    const paired = await be.pairPhone(E1, 'Work Phone', atlasId);
+    expect(paired.url).toBe('https://vault.example:8444/vault/pair#token=dev-secret&next=' + encodeURIComponent('https://t3.example:8443/pair#token=prox'));
+    expect(paired.vmName).toBe('atlas');
+    expect(paired.note).toBeUndefined();
+    expect(posts(calls).map(c => c.path)).toEqual([
+      `/api/connections/${E1}/atlas/t3-pairing`,
+      `/api/engines/${E1}/api/v1/vault/devices`,
+    ]);
+    expect(be.snapshot().phoneApprovers.map(p => p.label)).toEqual(['Pixel', 'Work Phone']);
+
+    // Without a VM: skips t3-pairing and notes a self-signed default address.
+    on('POST', `/api/engines/${E1}/api/v1/vault/devices`, {
+      json: { id: 'ph3', token: 'only-vault', webUrl: 'https://orchard.test:7462', webUrlSource: 'default' },
+    });
+    const vaultOnly = await be.pairPhone(E1, 'Backup Phone', null);
+    expect(vaultOnly.url).toBe('https://orchard.test:7462/vault/pair#token=only-vault');
+    expect(vaultOnly.vmName).toBeNull();
+    expect(vaultOnly.note).toMatch(/self-signed/i);
+
+    // If t3-pairing fails, no vault device is minted.
+    const before = posts(calls).length;
+    on('POST', `/api/connections/${E1}/atlas/t3-pairing`, { status: 409, json: { title: 'VM is off' } });
+    await expect(be.pairPhone(E1, 'Should Not Mint', atlasId)).rejects.toThrow('VM is off');
+    expect(posts(calls).slice(before).map(c => c.path)).toEqual([`/api/connections/${E1}/atlas/t3-pairing`]);
+
+    // Revoking removes the phone from the list.
+    be.revokePhone(E1, 'ph1');
+    await settle();
+    expect(be.snapshot().phoneApprovers.map(p => p.id)).toEqual(['ph2']);
+  });
+
   it('runs the first run: setup shows the recovery code once', async () => {
     const { be, calls, on, settle } = world({ registered: false, engines: [] });
     on('GET', '/api/engines/local', { json: { url: 'https://127.0.0.1:7462', pin: 'P1', status: 'ok', known: null } });

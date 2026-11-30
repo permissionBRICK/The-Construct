@@ -1,8 +1,9 @@
-import type { AgentId, Backend, CreateVmRequest, FileAction, FirstRun, FirstRunRequest, Host, HostProbe, HostUser, Job, JobKind, Prefs, Profile, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignInInput, State, T3Thread, Upgrade, VaultFile, Vm } from './types';
+import type { AgentId, Backend, CreateVmRequest, FileAction, FirstRun, FirstRunRequest, Host, HostProbe, HostUser, Job, JobKind, PhonePairingResult, Prefs, Profile, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignInInput, State, T3Thread, Upgrade, VaultFile, Vm } from './types';
 import { NEXT_RELEASE, NIGHTLY_RELEASE, PAIR_WORDS, RECOVERY_CODE, REINSTALL_STEPS, REPROVISION_STEPS, SIGN_IN_BROWSER_TEXT, SIGN_IN_TEXT, sampleState } from './sample';
 import { activeJob, newer, vmUpdateTarget } from '../model/vm';
 import { AGENTS, agentSwitches, applies, applyPatch } from '../model/settings';
 import { updateParts } from '../model/update';
+import { buildPhonePairingUrl } from '../model/qr';
 import { spanText } from './api/map';
 
 /* An in-memory backend with invented data. It simulates jobs with progress, a failure with the repair agent's
@@ -898,6 +899,27 @@ export class FakeBackend implements Backend {
       d.revocation = { deviceId, deviceName: dev.name, hosts: d.hosts.map((h, i) => ({ name: h.name, confirmed: i === 0 })), rotate: ROTATE.map(r => ({ ...r, done: false })) };
     }, `${dev.name} revoked`);
     this.after(4, () => this.set(d => { if (d.revocation?.deviceId === deviceId) for (const h of d.revocation.hosts) h.confirmed = true; }));
+  }
+
+  async pairPhone(hostId: string, label: string, vmId?: string | null): Promise<PhonePairingResult> {
+    const host = this.s.hosts.find(h => h.id === hostId);
+    if (!host) throw new Error('No such host');
+    const clean = label.trim() || 'Phone';
+    const vm = vmId ? this.s.vms.find(v => v.id === vmId && v.hostId === hostId) : null;
+    const t3Url = vm ? await this.t3Link(vm.id) : null;
+    const id = 'p' + this.seq++;
+    const webUrl = host.address;
+    const { url } = buildPhonePairingUrl(webUrl, `sample-device-token-${id}`, t3Url);
+    this.set(d => {
+      d.phoneApprovers.push({ id, hostId: host.id, hostName: host.name, label: clean, added: 'today', seen: '–' });
+    });
+    return { hostId: host.id, hostName: host.name, deviceId: id, label: clean, vmName: vm?.name ?? null, url, webUrl, webUrlSource: 'config' };
+  }
+
+  revokePhone(hostId: string, deviceId: string) {
+    const dev = this.s.phoneApprovers.find(p => p.hostId === hostId && p.id === deviceId);
+    if (!dev) return;
+    this.set(d => { d.phoneApprovers = d.phoneApprovers.filter(p => !(p.hostId === hostId && p.id === deviceId)); }, `${dev.label} revoked`);
   }
 
   openRevocation(deviceId: string) {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { sampleState } from '../../src/backend/sample';
 import { activeJob, cmpVersion, mainAction, running, vmDot, vmUpdateTarget, vmWord, warnedJob } from '../../src/model/vm';
@@ -10,6 +11,7 @@ import type { Job } from '../../src/backend/types';
 import { profileError } from '../../src/model/profile';
 import { linkParts, lostSignIns, signedIn, signInState } from '../../src/model/signin';
 import { filesByVm, nextAloneRequest } from '../../src/model/vault';
+import { buildPhonePairingUrl, encodeQr } from '../../src/model/qr';
 
 const job = (p: Partial<Job>): Job => ({ id: 'j', vmId: 'atlas', kind: 'reprovision', state: 'running', step: 's', stepIndex: 0, stepCount: 3, pct: 0, log: [], error: null, repair: null, ...p });
 
@@ -269,5 +271,68 @@ describe('files that still hold a secret', () => {
     expect(nextAloneRequest([req('e1/a1', true), req('e1/a2', false)], [])?.id).toBe('e1/a2');
     expect(nextAloneRequest([req('e1/a1', true)], [])).toBeUndefined();
     expect(nextAloneRequest([req('e1/a1', false), req('e1/a2', false)], ['v:e1/a1'])?.id).toBe('e1/a2');
+  });
+});
+
+describe('phone pairing URL and QR encoder', () => {
+  it('builds a combined vault + T3 Code pairing URL and drops same-origin next links', () => {
+    const combined = buildPhonePairingUrl('https://vault.example:8444/', 'tok+1', 'https://t3.example:8443/pair#token=abc');
+    expect(combined).toEqual({
+      url: 'https://vault.example:8444/vault/pair#token=tok%2B1&next=https%3A%2F%2Ft3.example%3A8443%2Fpair%23token%3Dabc',
+      sameOriginSkipped: false,
+    });
+    expect(buildPhonePairingUrl('https://vault.example:8444', 'tok1')).toEqual({
+      url: 'https://vault.example:8444/vault/pair#token=tok1',
+      sameOriginSkipped: false,
+    });
+    const sameOrigin = buildPhonePairingUrl('https://same.example:8444', 'tok1', 'https://same.example:8444/pair#token=abc');
+    expect(sameOrigin).toEqual({
+      url: 'https://same.example:8444/vault/pair#token=tok1',
+      sameOriginSkipped: true,
+    });
+  });
+
+  it('encodes short and long pairing URLs into valid QR symbols with finder, timing, and dark modules', () => {
+    const small = encodeQr('hello');
+    expect(small.size).toBe(21);
+    const at = (m: ReturnType<typeof encodeQr>, r: number, c: number) => m.modules[r * m.size + c];
+    // Top-left 7x7 finder corners and 3x3 center core are dark; separator ring is light.
+    expect(at(small, 0, 0)).toBe(1);
+    expect(at(small, 3, 3)).toBe(1);
+    expect(at(small, 1, 1)).toBe(0);
+    expect(at(small, 7, 7)).toBe(0);
+    // Dark module at (4V + 9, 8) = (13, 8) for version 1.
+    expect(at(small, small.size - 8, 8)).toBe(1);
+    // Timing pattern alternates along row 6.
+    expect([at(small, 6, 8), at(small, 6, 9), at(small, 6, 10)]).toEqual([1, 0, 1]);
+
+    // Typical combined vault + T3 Code link (~240 bytes -> version 11+).
+    const longUrl = 'https://t3haus.home.htl-sky.net:8444/vault/pair#token=' + 'A'.repeat(43)
+      + '&next=' + encodeURIComponent('https://t3haus.home.htl-sky.net:8443/pair#token=' + 'B'.repeat(64));
+    const big = encodeQr(longUrl);
+    expect(big.size).toBeGreaterThanOrEqual(53);
+    expect((big.size - 17) % 4).toBe(0);
+    expect(at(big, big.size - 8, 8)).toBe(1);
+
+    // Exact bit-for-bit reference digests verified against qrcodegen & python-qrcode.
+    const digest = (text: string) => {
+      const m = encodeQr(text);
+      const bits = Array.from(m.modules, v => (v ? '1' : '0')).join('');
+      return createHash('sha256').update(bits, 'ascii').digest('hex');
+    };
+    const pairingUrl =
+      'https://host.example:7462/vault/pair?client=companion&v=2#token=Qm9vdHN0cmFwLXRva2VuLWZvci10aGUtdmF1bHQtMDE'
+      + '&next=https%3A%2F%2Fhost.example%3A7462%2Fvault%2Fsession%3Fvm%3Ddev-01%26scope%3Dread%2Bwrite%26return%3D%252Fvault%252Fdone%23token%3Dc2Vzc2lvbi10b2tlbi1mb3ItdGhlLWNvbXBhbmlvbjI'
+      + '&label=Construct%20Companion%20%28Windows%29%20%E2%80%93%20vault%20pairing';
+    const filler = (n: number) => {
+      const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#&%=?/:.-_~';
+      let out = '';
+      for (let i = 0; i < n; i++) out += alpha[(i * 7 + Math.floor(i / 13)) % alpha.length];
+      return out;
+    };
+    expect(digest(pairingUrl)).toBe('31511af1db642d2686267b761da1484dfd6b619b2be92c18e01fc38c94bebd9a');
+    expect(digest('pässwörd ✓ '.repeat(10))).toBe('d8b9213f05e7dcf20cacc0bfcae565ffb0656dc7d2727af34b4ff9f4be97f8d1');
+    expect(digest(filler(600))).toBe('38471329713d500c4349e9e12cf85c5c3b2e7cbe0d15ff79ade8ca323f4ebcf5');
+    expect(digest(filler(2331))).toBe('fd90c54fa7f977ffdeec696ce9ea4c853dc39575d9301003b65a7fe536be49cd');
   });
 });

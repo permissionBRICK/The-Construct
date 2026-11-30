@@ -213,7 +213,9 @@ export function sampleState(): State {
     devices: [
       { id: 'd1', name: 'Workbench', kind: 'PC', added: '12 Jun', seen: 'now', me: true, revoked: false },
       { id: 'd2', name: 'Fennel', kind: 'Laptop', added: '3 Aug', seen: '4 d', me: false, revoked: false },
-      { id: 'd3', name: 'Phone', kind: 'Phone', added: '20 Sep', seen: '1 h', me: false, revoked: false },
+    ],
+    phoneApprovers: [
+      { id: 'p1', hostId: 'orchard', hostName: 'orchard', label: 'Phone', added: '20 Sep', seen: '1 h' },
     ],
     history: [
       { at: '16:40', vmName: 'atlas', secret: 'forge-token', event: 'Allowed 2 h' },

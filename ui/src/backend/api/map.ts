@@ -1,7 +1,7 @@
 import type { components as E } from '../generated/engine';
 import type { components as A } from '../generated/agent';
 import { AGENTS, agentSwitches, DEFAULT_AGENTS } from '../../model/settings';
-import type { Agent, Backup, Device, Everything, Forward, Host, HostJob, HostUpdate, HostUser, HostVm, Job, JobKind, Lease, Power, Profile, Repair, RepairMessage, Secret, SettingsPatch, Upgrade, Upstream, VaultEvent, VaultFile, VaultRequest, Vm, VmSettings, WinGuest, WinKey } from '../types';
+import type { Agent, Backup, Device, Everything, Forward, Host, HostJob, HostUpdate, HostUser, HostVm, Job, JobKind, Lease, PhoneApprover, Power, Profile, Repair, RepairMessage, Secret, SettingsPatch, Upgrade, Upstream, VaultEvent, VaultFile, VaultRequest, Vm, VmSettings, WinGuest, WinKey } from '../types';
 
 /* From what the agent and the engines report to the pieces of `State`. Pure functions, no I/O: each takes
    the responses it needs and leaves out what they do not say. */
@@ -24,6 +24,7 @@ export type HttpsStatus = E['schemas']['HttpsStatusResponse'];
 export type HostUpdateStatus = E['schemas']['HostUpdateStatusResponse'];
 export type EngineView = A['schemas']['EngineView'];
 export type DeviceItem = A['schemas']['DeviceListItem'];
+export type VaultDeviceItem = E['schemas']['VaultDeviceResponse'];
 export type SecretView = A['schemas']['SecretView'];
 export type SecretHistoryItem = A['schemas']['SecretHistoryItem'];
 export type ApprovalItem = A['schemas']['VaultApprovalItem'];
@@ -461,6 +462,15 @@ export function toWindows(w: HostWindows | null): { winKeys: WinKey[]; winGuests
 
 export function toDevice(d: DeviceItem): Device {
   return { id: d.id, name: d.name, kind: '–', added: when(d.added).slice(0, 10), seen: '–', me: d.me, revoked: d.revoked };
+}
+
+export function toPhoneApprover(hostId: string, hostName: string, d: VaultDeviceItem): PhoneApprover {
+  const fmt = (ms: number | null | undefined, dateOnly = false) => {
+    if (!ms) return '–';
+    const text = when(new Date(ms).toISOString());
+    return dateOnly ? text.slice(0, 10) : text;
+  };
+  return { id: d.id, hostId, hostName, label: d.label, added: fmt(d.createdAt, true), seen: fmt(d.lastUsedAt) };
 }
 
 /** `{type, title, status, detail, code}` from the engine, `{title, status, code}` from the agent. */

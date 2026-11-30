@@ -1,3 +1,5 @@
+import { encodeQr } from '../model/qr';
+
 /* Line icons, 24×24, stroke = currentColor. */
 const P: Record<string, string> = {
   open: '<line x1="7" y1="17" x2="17" y2="7"/><polyline points="8 7 17 7 17 16"/>',
@@ -65,4 +67,22 @@ export function QrSquare({ seed }: { seed: string }) {
     if (on) cells.push(`M${x} ${y}h1.02v1.02h-1.02z`);
   }
   return <svg class="qr" viewBox="-1 -1 23 23" role="img" aria-label="Pairing code"><path d={cells.join('')} fill="currentColor" /></svg>;
+}
+
+/** A real scannable ISO/IEC 18004 QR code rendered as an SVG with a 4-module quiet zone. */
+export function QrCode({ value, label = 'QR code' }: { value: string; label?: string }) {
+  const { size, modules } = encodeQr(value);
+  const cells: string[] = [];
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (modules[r * size + c]) cells.push(`M${c} ${r}h1v1h-1z`);
+    }
+  }
+  const pad = 4;
+  return (
+    <svg class="qr scan" viewBox={`${-pad} ${-pad} ${size + pad * 2} ${size + pad * 2}`} shape-rendering="crispEdges" role="img" aria-label={label}>
+      <rect x={-pad} y={-pad} width={size + pad * 2} height={size + pad * 2} fill="#fff" />
+      <path d={cells.join('')} fill="#000" />
+    </svg>
+  );
 }

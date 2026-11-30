@@ -2,15 +2,16 @@ import createClient, { type Client } from 'openapi-fetch';
 import type { paths as AgentPaths } from '../generated/agent';
 import type { paths as EnginePaths } from '../generated/engine';
 import type {
-  AgentId, Backend, CreateVmRequest, Feature, FileAction, FirstRunRequest, Host, HostProbe, HostUser, HostVm, Job, JobKind, Open, Prefs, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignIn, SignInInput, State, Upgrade,
+  AgentId, Backend, CreateVmRequest, Feature, FileAction, FirstRunRequest, Host, HostProbe, HostUser, HostVm, Job, JobKind, Open, PhoneApprover, PhonePairingResult, Prefs, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignIn, SignInInput, State, Upgrade,
   T3Thread, UpstreamImportResult, UpstreamRepoFiles, VaultMode, VaultRequest, Vm, WinKey,
 } from '../types';
 import { followEvents, type AgentEventData } from './events';
 import { openExternal } from '../../ui/shell';
 import { agentList, agentSwitches, DEFAULT_AGENTS } from '../../model/settings';
+import { buildPhonePairingUrl } from '../../model/qr';
 import {
   updateRunning, allowanceOf, codeGroups, hostVersion, jobKey, problemText, splitJobKey, toCert, toConfig, toDevice, toHostJob, toHostUser, toHostVm, toJob,
-  toMedia, toStatus, toUpdates, toUsage, toVm, toWindows, vmKey, toSecret, toLeases, toVaultEvent, toApproval, toEntryRequest, toVaultFile, toProfile, splitRequestKey, requestKey, VM_JOB_KINDS,
+  toMedia, toPhoneApprover, toStatus, toUpdates, toUsage, toVm, toWindows, vmKey, toSecret, toLeases, toVaultEvent, toApproval, toEntryRequest, toVaultFile, toProfile, splitRequestKey, requestKey, VM_JOB_KINDS,
   settingsFields, withDesired, codingAgents, toLink, toEverything, hostKind, toIsos, toRepair, repairable, upgradeStep, toUpgradeItem, toUpstream,
   type RepairSession, type UpstreamView, type RepairLine, type UpgradeView, type AgentSignIn,
   type DeviceItem, type ProfileResponse, type AuditEntry, type EngineView, type Health, type HostUpdateStatus, type HttpsStatus, type JobResponse, type MediaItem, type TokenSummary,
@@ -225,7 +226,7 @@ export class ApiBackend implements Backend {
     const p = store.get<Partial<Prefs>>(PREFS_KEY, {});
     this.s = {
       device: { name: '' }, version: '', release: null, vms: [], hosts: [], projects: [], sync: { when: '–', remote: '', rev: '' }, jobs: [],
-      vaultRequests: [], vaultFiles: [], secrets: [], leases: [], devices: [], history: [], vaultModes: [], problems: {}, pairing: null, revocation: null, handout: null,
+      vaultRequests: [], vaultFiles: [], secrets: [], leases: [], devices: [], phoneApprovers: [], history: [], vaultModes: [], problems: {}, pairing: null, revocation: null, handout: null,
       prefs: { channel: 'stable', theme: p.theme ?? 'auto', scheme: p.scheme ?? 'green', autoUpdate: false, startWithOs: false, notifications: false },
       upgrade: null, movedNotes: [], notice: null, na: API_GAPS, firstRun: null, everything: null, signIn: null, upstream: null, loading: true,
     };
@@ -523,6 +524,26 @@ export class ApiBackend implements Backend {
       }
     }));
     this.emit({ vaultModes: modes });
+    await this.loadPhoneApprovers();
+  }
+
+  /** Paired phone approvers on every reachable host (`GET /api/v1/vault/devices`); an unreachable host keeps its last list. */
+  private async loadPhoneApprovers() {
+    if (!this.registered) return;
+    const previous = new Map<string, PhoneApprover[]>();
+    for (const p of this.s.phoneApprovers) {
+      const list = previous.get(p.hostId);
+      if (list) list.push(p); else previous.set(p.hostId, [p]);
+    }
+    const perHost = await Promise.all([...this.slices.values()].map(async sl => {
+      try {
+        const r = await ok(this.engine(sl.view.id).GET('/api/v1/vault/devices'));
+        return r.devices.map(d => toPhoneApprover(sl.view.id, sl.view.name, d));
+      } catch {
+        return previous.get(sl.view.id) ?? [];
+      }
+    }));
+    this.emit({ phoneApprovers: perHost.flat() });
   }
 
   /** The VM id the state uses for a VM an engine names. */
@@ -2115,6 +2136,50 @@ export class ApiBackend implements Backend {
       this.emit({ revocation: { deviceId, deviceName: dev.name, hosts: r.engines.map(e => ({ name: e.name, confirmed: e.confirmed })), rotate: [] } });
       await Promise.all([this.loadDevices(), this.loadRotate(deviceId)]);
     }, `${dev.name} revoked`);
+  }
+
+  /** Pairs a phone approver on one host and optionally attaches a one-time T3 Code pairing link for a VM on that host. */
+  async pairPhone(hostId: string, label: string, vmId?: string | null): Promise<PhonePairingResult> {
+    const sl = this.slices.get(hostId);
+    if (!sl) throw new Error('No such host');
+    const clean = label.trim() || 'Phone';
+    let t3Url: string | null = null;
+    let vmName: string | null = null;
+    if (vmId) {
+      const ref = this.vmRef(vmId);
+      if (!ref || ref.engine !== hostId) throw new Error('Pick a VM on that host');
+      const t3 = await ok(this.agent.POST('/api/connections/{engine}/{vm}/t3-pairing', { params: { path: { engine: ref.engine, vm: ref.name } } }));
+      t3Url = t3.links?.find(l => l.kind === 'proxy')?.pairUrl ?? t3.links?.[0]?.pairUrl ?? t3.pairUrl;
+      vmName = ref.name;
+    }
+    const paired = await ok(this.engine(hostId).POST('/api/v1/vault/devices', { body: { label: clean } }));
+    const { url, sameOriginSkipped } = buildPhonePairingUrl(paired.webUrl, paired.token, t3Url);
+    const note = sameOriginSkipped
+      ? 'T3 Code shares this host address, so the link pairs approvals only.'
+      : paired.webUrlSource === 'default'
+        ? 'Uses this host’s self-signed address. Set Vault web URL in Host configuration to use a proxy.'
+        : undefined;
+    await this.loadPhoneApprovers();
+    return {
+      hostId,
+      hostName: sl.view.name,
+      deviceId: paired.id,
+      label: clean,
+      vmName: sameOriginSkipped ? null : vmName,
+      url,
+      webUrl: paired.webUrl,
+      webUrlSource: paired.webUrlSource,
+      note,
+    };
+  }
+
+  revokePhone(hostId: string, deviceId: string) {
+    if (!this.slices.has(hostId)) return;
+    const dev = this.s.phoneApprovers.find(p => p.hostId === hostId && p.id === deviceId);
+    void this.run(async () => {
+      await ok(this.engine(hostId).DELETE('/api/v1/vault/devices/{id}', { params: { path: { id: deviceId } } }));
+      await this.loadPhoneApprovers();
+    }, dev ? `${dev.label} revoked` : 'Revoked');
   }
 
   /** A revoked device's page opened from the list: the engines that acknowledged it and the secrets to rotate. */
