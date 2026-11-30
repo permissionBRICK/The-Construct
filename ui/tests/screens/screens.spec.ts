@@ -825,3 +825,27 @@ test('the auto-update discovery tooltip shows off the Update button in pop-out a
   await page.getByRole('button', { name: /Construct/ }).click();
   await expect(page.getByRole('switch', { name: 'Automatic updates' })).toHaveAttribute('aria-checked', 'true');
 });
+
+test('Key vault -> Devices pairs a phone with a combined QR/link and labels PC pairing clearly', async ({ page }) => {
+  await open(page, 'win', 'calm', 'dark', 'devices');
+  const phones = page.locator('section.sec', { has: page.locator('.cap > span', { hasText: /^Phones$/ }) });
+  await phones.getByRole('button', { name: 'Pair phone' }).click();
+  await phones.getByRole('radiogroup', { name: 'Host' }).getByRole('radio', { name: 'orchard' }).click();
+  await phones.getByLabel('Phone name').fill('Pixel 9');
+  await phones.getByRole('button', { name: 'Create link' }).click();
+  await expect(phones.locator('svg.qr.scan')).toBeVisible();
+  await expect(phones.locator('.phone-url')).toContainText('/vault/pair#token=');
+  await expect(phones.locator('.phone-url')).toContainText('&next=');
+  await phones.getByRole('button', { name: 'Done' }).click();
+  await expect(phones.locator('tbody tr', { hasText: 'Pixel 9' })).toBeVisible();
+  // Revoke the newly added phone inline.
+  const row = phones.locator('tbody tr', { hasText: 'Pixel 9' });
+  await row.getByRole('button', { name: 'Revoke' }).click();
+  await row.getByRole('button', { name: 'Revoke' }).click();
+  await expect(phones.locator('tbody tr', { hasText: 'Pixel 9' })).toHaveCount(0);
+
+  // PC pairing screen is clearly labeled for another PC and explains the local LAN toggle.
+  await page.getByRole('button', { name: 'Pair PC' }).click();
+  await expect(page.getByRole('heading', { name: 'Pair another PC' })).toBeVisible();
+  await expect(page.getByText('Allow other PCs on LAN')).toBeVisible();
+});

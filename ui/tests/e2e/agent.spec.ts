@@ -397,7 +397,7 @@ test('first run, a VM, a reprovision and a second device on the real API', async
   const words = await pb.locator('.words span').allTextContents();
 
   await pa.goto(`${a.base}/#/devices`);
-  await pa.getByRole('button', { name: 'Pair' }).click();
+  await pa.getByRole('button', { name: 'Pair PC' }).click();
   await pa.getByLabel('Code from the new device').fill(code);
   await pa.getByRole('button', { name: 'Next' }).click();
   await expect(pa.locator('.blk.warn b')).toHaveText('tablet');

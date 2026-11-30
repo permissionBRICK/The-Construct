@@ -301,6 +301,17 @@ describe('FakeBackend', () => {
     expect(be.snapshot().revocation?.rotate[0].done).toBe(true);
   });
 
+  it('pairs and revokes a phone approver with an optional T3 Code link', async () => {
+    const be = new FakeBackend({ timers: false });
+    const result = await be.pairPhone('orchard', 'Pixel', 'harbor');
+    expect(result.vmName).toBe('harbor');
+    expect(result.url).toContain('/vault/pair#token=');
+    expect(result.url).toContain('&next=');
+    expect(be.snapshot().phoneApprovers.some(p => p.id === result.deviceId && p.label === 'Pixel')).toBe(true);
+    be.revokePhone('orchard', result.deviceId);
+    expect(be.snapshot().phoneApprovers.some(p => p.id === result.deviceId)).toBe(false);
+  });
+
   it('shows what a new user needs after adding them', () => {
     const be = new FakeBackend({ timers: false });
     be.addUser('orchard', { name: 'kai', role: 'user', maxVms: 1, hostForwards: 'default' });

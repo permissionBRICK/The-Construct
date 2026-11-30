@@ -215,6 +215,20 @@ export interface SecretUpdate { username?: string; value?: string }
 export interface VaultMode { hostId: string; hostName: string; mode: 'available' | 'locked' | null; problem?: string | null }
 export interface Lease { id: string; secret: string; vmName: string; reason: string; left: string }
 export interface Device { id: string; name: string; kind: string; added: string; seen: string; me: boolean; revoked: boolean }
+/** A phone paired to approve key vault requests on one host (`POST /api/v1/vault/devices`). */
+export interface PhoneApprover { id: string; hostId: string; hostName: string; label: string; added: string; seen: string }
+/** One-time result of pairing a phone; holds the secret pairing URL only while shown on screen. */
+export interface PhonePairingResult {
+  hostId: string;
+  hostName: string;
+  deviceId: string;
+  label: string;
+  vmName: string | null;
+  url: string;
+  webUrl: string;
+  webUrlSource: string;
+  note?: string;
+}
 export interface VaultEvent { at: string; vmName: string; secret: string; event: string }
 
 export type Pairing =
@@ -425,6 +439,8 @@ export interface State {
   secrets: Secret[];
   leases: Lease[];
   devices: Device[];
+  /** Paired phone approvers across hosts (vault approval page tokens; never hold account keys). */
+  phoneApprovers: PhoneApprover[];
   history: VaultEvent[];
   /** The vault mode of each host; empty where the backend has none. */
   vaultModes: VaultMode[];
@@ -631,6 +647,10 @@ export interface Backend {
   confirmPairing(accept: boolean): void;
   cancelPairing(): void;
   revokeDevice(deviceId: string): void;
+  /** Pairs a phone approver on one host and optionally appends a one-time T3 Code pairing link for a VM on that host. */
+  pairPhone(hostId: string, label: string, vmId?: string | null): Promise<PhonePairingResult>;
+  /** Revokes a phone approver on its host (`DELETE /api/v1/vault/devices/{id}`). */
+  revokePhone(hostId: string, deviceId: string): void;
   /** The page of a revoked device: the secrets it could read, to rotate. */
   openRevocation(deviceId: string): void;
   markRotated(secret: string): void;

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { QrSquare, Icon } from '../icons';
+import { QrCode, QrSquare, Icon } from '../icons';
 import { Btn, Confirm, Field, Head, NotYet, Page, Row, Sec, Seg, Switch, Table, Tabs, Tag } from '../kit';
 import { copy, na, useApp } from '../ctx';
 import type { Page as P } from '../../model/route';
-import type { RevealedSecret, Secret, SecretUpdate } from '../../backend/types';
+import type { PhonePairingResult, RevealedSecret, Secret, SecretUpdate } from '../../backend/types';
+import { running } from '../../model/vm';
 
 /* The key vault: secrets, access (leases), devices with pairing and revocation, history. */
 
@@ -202,18 +203,149 @@ export function Access() {
   );
 }
 
+/** Paired phones (vault approvers on each host) and inline one-link pairing for key vault + T3 Code. */
+function PhoneApprovers() {
+  const { s, be, vm: selectedVm, toast } = useApp();
+  const [open, setOpen] = useState(false);
+  const [hostId, setHostId] = useState('');
+  const [label, setLabel] = useState('Phone');
+  const [vmId, setVmId] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [result, setResult] = useState<PhonePairingResult | null>(null);
+  const turn = useRef(0);
+  useEffect(() => () => { turn.current++; }, []);
+
+  if (na(s, 'vault') || s.hosts.length === 0) return null;
+
+  const defaultHostId = () => {
+    if (selectedVm && s.hosts.some(h => h.id === selectedVm.hostId)) return selectedVm.hostId;
+    return s.hosts.find(h => h.lan === undefined)?.id ?? s.hosts[0].id;
+  };
+  const defaultVmFor = (hid: string) => {
+    const onHost = s.vms.filter(v => v.hostId === hid);
+    if (selectedVm && selectedVm.hostId === hid && running(selectedVm)) return selectedVm.id;
+    return onHost.find(running)?.id ?? '';
+  };
+
+  const activeHostId = hostId && s.hosts.some(h => h.id === hostId) ? hostId : defaultHostId();
+  const hostVms = s.vms.filter(v => v.hostId === activeHostId);
+  const activeVmId = vmId && hostVms.some(v => v.id === vmId) ? vmId : '';
+
+  const start = () => {
+    const hid = defaultHostId();
+    setHostId(hid);
+    setLabel('Phone');
+    setVmId(defaultVmFor(hid));
+    setErr('');
+    setResult(null);
+    setOpen(true);
+  };
+  const close = () => {
+    turn.current++;
+    setOpen(false);
+    setBusy(false);
+    setErr('');
+    setResult(null);
+  };
+  const pickHost = (hid: string) => {
+    setHostId(hid);
+    setVmId(defaultVmFor(hid));
+    setErr('');
+  };
+  const submit = () => {
+    if (busy || !label.trim()) return;
+    const mine = ++turn.current;
+    setBusy(true);
+    setErr('');
+    void be.pairPhone(activeHostId, label.trim(), activeVmId || null).then(r => {
+      if (turn.current !== mine) return;
+      setBusy(false);
+      setResult(r);
+    }, (e: unknown) => {
+      if (turn.current !== mine) return;
+      setBusy(false);
+      setErr(e instanceof Error ? e.message : 'Could not create pairing link');
+    });
+  };
+
+  const hostLabels = Object.fromEntries(s.hosts.map(h => [h.id, h.name]));
+  const vmLabels: Record<string, string> = { '': 'None' };
+  for (const v of hostVms) vmLabels[v.id] = running(v) ? v.name : `${v.name} (stopped)`;
+
+  return (
+    <Sec title="Phones" right={!open && <Btn sm icon="phone" onClick={start}>Pair phone</Btn>}>
+      {open && !result && (
+        <div class="blk form phone-form">
+          {s.hosts.length > 1 && (
+            <Row l="Host">
+              <Seg label="Host" opts={s.hosts.map(h => h.id)} labels={hostLabels} value={activeHostId} onChange={pickHost} />
+            </Row>
+          )}
+          <Row l="Name">
+            <Field value={label} onInput={setLabel} label="Phone name" placeholder="Phone" onEnter={submit} />
+          </Row>
+          {hostVms.length > 0 && (
+            <Row l="Sign in to T3 Code">
+              <Seg label="Sign in to T3 Code" opts={['', ...hostVms.map(v => v.id)]} labels={vmLabels} value={activeVmId} onChange={setVmId} />
+            </Row>
+          )}
+          {err && <div class="line badc">{err}</div>}
+          <div class="bf">
+            <span />
+            <Btn sm onClick={close} disabled={busy}>Cancel</Btn>
+            <Btn sm kind="pri" icon="phone" disabled={busy || !label.trim()} onClick={submit}>{busy ? 'Creating…' : 'Create link'}</Btn>
+          </div>
+        </div>
+      )}
+      {open && result && (
+        <div class="blk phone-pair">
+          <QrCode value={result.url} label={`Pairing QR code for ${result.label}`} />
+          <div class="phone-pair-info">
+            <div class="bh">
+              <Icon n="phone" />
+              <b>{result.label}</b>
+              <Tag>{result.hostName}</Tag>
+              {result.vmName && <Tag>{result.vmName} · T3 Code</Tag>}
+            </div>
+            <div class="d">
+              {result.vmName
+                ? 'Scan or open on your phone to pair vault approvals and sign in to T3 Code. Valid once for 10 min.'
+                : 'Scan or open on your phone to pair vault approvals.'}
+            </div>
+            {result.note && <div class="warnc">{result.note}</div>}
+            <code class="m sel brk phone-url">{result.url}</code>
+            <div class="acts">
+              <Btn sm kind="pri" icon="copy" onClick={() => { copy(result.url); toast('Pairing link copied'); }}>Copy link</Btn>
+              <Btn sm onClick={close}>Done</Btn>
+            </div>
+          </div>
+        </div>
+      )}
+      <Table
+        cols={[{ h: 'Phone' }, { h: 'Host', cls: 'x' }, { h: 'Added', cls: 'x' }, { h: 'Seen' }, { h: '', cls: 'e' }]}
+        rows={s.phoneApprovers.map(p => [
+          p.label, p.hostName, p.added, p.seen,
+          <Confirm key={`${p.hostId}:${p.id}`} label="Revoke" onYes={() => be.revokePhone(p.hostId, p.id)} />,
+        ])}
+      />
+    </Sec>
+  );
+}
+
 export function Devices() {
   const { s, be, go } = useApp();
   return (
     <Page>
-      <Head title="Key vault" acts={<Btn sm icon="plus" onClick={() => { be.startPairing(); go({ page: 'pair' }); }}>Pair</Btn>} />
+      <Head title="Key vault" />
       <VaultTabs cur="devices" />
-      <Sec>
+      <Sec title="Construct devices" right={<Btn sm icon="plus" onClick={() => { be.startPairing(); go({ page: 'pair' }); }}>Pair PC</Btn>}>
         <Table cols={[{ h: 'Device' }, { h: 'Kind', cls: 'x' }, { h: 'Added', cls: 'x' }, { h: 'Seen' }, { h: '', cls: 'e' }]}
           rows={s.devices.map(d => [d.name, d.kind, d.added, d.revoked ? '–' : d.seen,
             d.me ? <Tag>this</Tag> : d.revoked ? <Btn sm onClick={() => { be.openRevocation(d.id); go({ page: 'revoke', arg: d.id }); }}>Revoked</Btn>
               : <Confirm key={d.id} label="Revoke" onYes={() => { be.revokeDevice(d.id); go({ page: 'revoke', arg: d.id }); }} />])} />
       </Sec>
+      <PhoneApprovers />
       {!na(s, 'vault') && s.vaultModes.length > 0 && <Sec title="Vault on each host">
         <Table cols={[{ h: 'Host' }, { h: 'Mode', cls: 'e' }]} rows={s.vaultModes.map(m => [m.hostName, m.problem ? <span class="badc">{m.problem}</span>
           : <Seg label={`Vault on ${m.hostName}`} opts={['available', 'locked'] as const} labels={{ available: 'Available', locked: 'Locked' }} value={m.mode ?? 'locked'} onChange={v => be.setVaultMode(m.hostId, v)} />])} />
@@ -222,14 +354,18 @@ export function Devices() {
   );
 }
 
-/** A solo host on this PC answers only this PC until LAN access is on; a second device needs it to pair. */
+/** A solo host on this PC answers only this PC until LAN access is on; a second PC on the LAN needs it to pair. */
 function LanAccess() {
   const { s, be } = useApp();
   const solo = s.hosts.filter(h => h.admin && h.lan !== undefined);
   if (!solo.length) return null;
   return (
-    <Sec title="LAN access">
-      {solo.map(h => <Row l={h.name}><Switch on={!!h.lan} onChange={v => be.setLanAccess(h.id, v)} label={`LAN access to ${h.name}`} /></Row>)}
+    <Sec title="Allow other PCs on LAN">
+      {solo.map(h => (
+        <Row l={<>{h.name} <span class="d">{h.lan ? 'reachable on LAN' : 'this PC only'}</span></>}>
+          <Switch on={!!h.lan} onChange={v => be.setLanAccess(h.id, v)} label={`LAN access to ${h.name}`} />
+        </Row>
+      ))}
     </Sec>
   );
 }
@@ -243,8 +379,11 @@ export function Pair() {
   const back = () => { be.cancelPairing(); go({ page: 'devices' }); };
   return (
     <Page>
-      <Head title="Pair a device" back={back} />
+      <Head title="Pair another PC" back={back} />
       {!p && <div class="line"><Btn kind="pri" icon="plus" onClick={() => be.startPairing()}>Start</Btn></div>}
+      {p?.state === 'code' && (
+        <div class="line">Install Construct on the other PC, choose &ldquo;Pair with a device&rdquo;, and enter the code it shows.</div>
+      )}
       {(p?.state === 'code' || p?.state === 'showing') && <LanAccess />}
       {p?.state === 'code' && (
         <div class="blk form narrow">
