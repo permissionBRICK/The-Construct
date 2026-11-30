@@ -60,6 +60,34 @@ async def read_instruction(reader):
             raise ValueError('Invalid gateway response')
 
 
+def complete_instructions_end(text):
+    """Return the end index of the last complete Guacamole instruction in text."""
+    pos = 0
+    end = 0
+    length = len(text)
+    while pos < length:
+        while True:
+            dot = text.find('.', pos)
+            if dot < 0:
+                return end
+            size_str = text[pos:dot]
+            if not size_str or len(size_str) > 8 or not size_str.isdigit():
+                raise ValueError('Invalid gateway instruction')
+            size = int(size_str)
+            pos = dot + 1
+            if pos + size >= length:
+                return end
+            pos += size
+            sep = text[pos]
+            pos += 1
+            if sep == ';':
+                end = pos
+                break
+            if sep != ',':
+                raise ValueError('Invalid gateway instruction')
+    return end
+
+
 def validate_input(text):
     """Only interactive input, acknowledgement, and keepalive instructions may reach guacd."""
     allowed = {'key', 'mouse', 'sync', 'size', 'ack', 'nop', 'disconnect'}
@@ -237,12 +265,18 @@ class Gateway:
             await ws.send_str(instruction('', ready[1]).decode())
             ticket['phase'] = 'Waiting for the guest display'
 
+            ws_send_lock = asyncio.Lock()
+
+            async def send_browser(data):
+                async with ws_send_lock:
+                    await ws.send_str(data)
+
             async def receive_browser():
                 async for message in ws:
                     if message.type != WSMsgType.TEXT:
                         return
                     if re.fullmatch(r'0\.,4\.ping,[0-9]+\.[0-9]+;', message.data):
-                        await ws.send_str(message.data)
+                        await send_browser(message.data)
                         continue
                     if not validate_input(message.data):
                         return
@@ -251,10 +285,16 @@ class Gateway:
 
             async def receive_display():
                 decoder = codecs.getincrementaldecoder('utf-8')()
+                buffer = ''
                 while chunk := await reader.read(65536):
                     text = decoder.decode(chunk)
-                    if text:
-                        await ws.send_str(text)
+                    if not text:
+                        continue
+                    buffer += text
+                    end = complete_instructions_end(buffer)
+                    if end:
+                        await send_browser(buffer[:end])
+                        buffer = buffer[end:]
 
             async def renew():
                 while True:
