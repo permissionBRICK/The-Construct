@@ -9,6 +9,7 @@ using Constructd.Api.Jobs;
 using Constructd.Core.Abstractions;
 using Constructd.Core.Configuration;
 using Constructd.Core.Domain;
+using Constructd.Core.Logic;
 using Constructd.Store.Client;
 using Constructd.Store.Records;
 using Constructd.Sync.Participation;
@@ -36,7 +37,8 @@ public abstract record ProfileWriteOutcome
 /// <summary>What a resolve came to.</summary>
 public abstract record ProfileResolveOutcome
 {
-    public sealed record Resolved(long Revision, byte[] File) : ProfileResolveOutcome;
+    /// <summary>The profile is at <paramref name="Revision"/> with <paramref name="File"/>; null when resolved as deleted.</summary>
+    public sealed record Resolved(long Revision, byte[]? File) : ProfileResolveOutcome;
 
     public sealed record AlreadyClosed : ProfileResolveOutcome;
 
@@ -80,7 +82,7 @@ public sealed class ProfileSync : IDisposable
     private readonly string _directory;
     private readonly bool _inMemory;
 
-    private readonly ConcurrentDictionary<string, EngineReplica> _replicas = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, EngineReplica> _replicas = new(Ownership.NameComparer);
     private readonly ConcurrentDictionary<string, string?> _reads = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _loop = new(1, 1);
     private readonly SemaphoreSlim _folders = new(1, 1);
@@ -141,18 +143,27 @@ public sealed class ProfileSync : IDisposable
     /// granted it <c>D</c>, or when the account's store is elsewhere and not named here (E12): a replica against this
     /// engine's own store would be a second account store.
     /// </summary>
-    public EngineReplica? Replica(string account)
+    public EngineReplica? Replica(string owner)
     {
-        if (_replicas.TryGetValue(account, out var existing)) return existing;
-        if (!_keys.GrantingAccounts(EngineGrants.Records).Contains(account, StringComparer.Ordinal) || !_stores.TakesPart(account)) return null;
+        if (_replicas.TryGetValue(owner, out var existing)) return existing;
+        if (Account(owner) is not { } account) return null;
         lock (_create)
         {
             if (_replicas.TryGetValue(account, out existing)) return existing;
+            if (!_inMemory) AdoptLegacyFile(account);
             var replica = new EngineReplica(_inMemory ? ":memory:" : ReplicaPath(account), account, EngineId, _stores.For(account), _recordKeys);
             _replicas[account] = replica;
             return replica;
         }
     }
+
+    /// <summary>
+    /// The account as it granted <c>D</c> here, for a VM owner or user name (user names compare without case, as
+    /// ownership does; <see cref="Constructd.Api.Devices.DeviceSshKeys"/> resolves it the same way). Null when no
+    /// device granted it <c>D</c> or this engine does not take part in its store.
+    /// </summary>
+    public string? Account(string owner) =>
+        _keys.GrantingAccounts(EngineGrants.Records).FirstOrDefault(a => Ownership.SameName(a, owner) && _stores.TakesPart(a));
 
     /// <summary>
     /// Forgets the replica of an account this engine does not take part in, its file included: the keys a device granted
@@ -163,19 +174,39 @@ public sealed class ProfileSync : IDisposable
     {
         lock (_create)
         {
+            // The replicas are keyed without case: any spelling of the account finds its replica.
             if (_replicas.TryRemove(account, out var replica)) replica.Dispose();
-        }
-
-        if (_inMemory) return;
-        var path = ReplicaPath(account);
-        foreach (var file in new[] { path, path + "-wal", path + "-shm" })
-        {
-            if (File.Exists(file)) File.Delete(file);
+            if (_inMemory) return;
+            foreach (var path in new[] { ReplicaPath(account), LegacyReplicaPath(account) }.Distinct(StringComparer.Ordinal))
+            {
+                foreach (var file in new[] { path, path + "-wal", path + "-shm" })
+                {
+                    if (File.Exists(file)) File.Delete(file);
+                }
+            }
         }
     }
 
-    private string ReplicaPath(string account) =>
-        Path.Combine(_directory, "replica-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(account)))[..16] + ".db");
+    /// <summary>The replica's file: named after the account without case, as ownership compares names.</summary>
+    public string ReplicaPath(string account) => FilePath(account.ToLowerInvariant());
+
+    /// <summary>Where an earlier version kept the replica: named after the account as it was spelled.</summary>
+    private string LegacyReplicaPath(string account) => FilePath(account);
+
+    private string FilePath(string name) =>
+        Path.Combine(_directory, "replica-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(name)))[..16] + ".db");
+
+    /// <summary>Moves a replica an earlier version kept under the account's spelling to its path without case (its outbox included).</summary>
+    private void AdoptLegacyFile(string account)
+    {
+        var path = ReplicaPath(account);
+        var legacy = LegacyReplicaPath(account);
+        if (legacy == path || File.Exists(path) || !File.Exists(legacy)) return;
+        foreach (var suffix in new[] { "", "-wal", "-shm" })
+        {
+            if (File.Exists(legacy + suffix)) File.Move(legacy + suffix, path + suffix);
+        }
+    }
 
     /// <summary>One pass of the loop over every account. Passes never overlap.</summary>
     public async Task SyncAsync(CancellationToken ct)
@@ -199,10 +230,39 @@ public sealed class ProfileSync : IDisposable
         finally { _loop.Release(); }
     }
 
-    private async Task SyncAccountAsync(string account, CancellationToken ct)
+    /// <summary>
+    /// Syncs the caller's account at once (<c>POST /profiles/sync</c>), and only that account: schedules a read of the
+    /// projects folder of each of its running primary VMs here, runs one pass of it (after any pass already running:
+    /// passes never overlap) and counts the profiles and open conflicts. Null when this engine holds no replica of the
+    /// account. A store that cannot be reached is not swallowed: <see cref="StoreUnavailableException"/> propagates
+    /// (the folders were read and the edits stay queued), so the caller learns the pass did not complete.
+    /// </summary>
+    public async Task<(int Vms, int Profiles, int Conflicts)?> SyncNowAsync(string owner, CancellationToken ct)
+    {
+        if (Account(owner) is not { } account || Replica(account) is not { } replica) return null;
+        var vms = (await RunningVmsAsync(account, ct)).Where(v => v.Kind == VmKind.Primary).ToList();
+        foreach (var vm in vms) _reads[vm.Name] = null;
+        await _loop.WaitAsync(ct);
+        try
+        {
+            await SyncAccountAsync(account, ct, strict: true);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new StoreUnavailableException("The store is not reachable.", ex);
+        }
+        finally { _loop.Release(); }
+
+        var profiles = (await replica.RecordsAsync(Constructd.Store.Records.RecordKinds.Profile, ct)).Count(r => !r.Deleted);
+        var conflicts = (await replica.ConflictsAsync(ct)).Count;
+        return (vms.Count, profiles, conflicts);
+    }
+
+    /// <summary>One pass of one account; <paramref name="strict"/>: a store that cannot be reached fails the pass.</summary>
+    private async Task SyncAccountAsync(string account, CancellationToken ct, bool strict = false)
     {
         var replica = Replica(account)!;
-        var vms = (await _vms.ListAsync(account, ct)).Where(v => v.Owner == account && v.State == VmState.Running && !v.Deleting).ToList();
+        var vms = (await RunningVmsAsync(account, ct)).ToList();
 
         foreach (var vm in vms)
         {
@@ -218,6 +278,12 @@ public sealed class ProfileSync : IDisposable
         catch (Exception ex) when (ex is StoreUnavailableException or HttpRequestException)
         {
             _log.LogInformation("The store of account {Account} is not reachable; edits stay queued: {Reason}", account, ex.Message);
+            if (strict)
+            {
+                // The VMs still get what the replica holds (restores), then the caller hears of it.
+                foreach (var vm in vms) await WriteBackAsync(vm, replica, ct);
+                throw;
+            }
         }
 
         // A revocation reaches this engine with the device records (8.4).
@@ -254,6 +320,19 @@ public sealed class ProfileSync : IDisposable
 
         var id = EngineReplica.ProfileId(name);
         var (found, baseValue) = baseRevision is > 0 ? await replica.ValueAtAsync(id, baseRevision.Value, ct) : (false, null);
+
+        // The writer's file is what it last saw (a fresh device, a stale client sending an unchanged file): no edit at all,
+        // even when another edit (such as a deletion) waits in the outbox. The answer is the profile as it is now (deleted
+        // included), never a conflict with a change the writer did not make.
+        if (profile is not null && found && baseValue is JsonObject && ProfileRules.Equivalent(profile, baseValue)
+            && await replica.GetAsync(id, ct) is { } now)
+        {
+            var unchanged = await WrittenAsync(replica, id, now.Revision, ct);
+            if (vm is not null && unchanged is ProfileWriteOutcome.Written u)
+                States.Set(vm.Name, new VmProfileState(name, u.Revision, u.File is null ? null : Encoding.UTF8.GetString(u.File), VmProfileFolder.Fingerprint(u.Revision, u.File, false)));
+            return unchanged;
+        }
+
         long? seq;
         try
         {
@@ -321,8 +400,11 @@ public sealed class ProfileSync : IDisposable
         return new ProfileWriteOutcome.Written(revision, value is null ? null : VmProfileFolder.Format(value), false);
     }
 
-    /// <summary>Resolves a conflict (9.6): the profile and the closing of the conflict in one batch.</summary>
-    public async Task<ProfileResolveOutcome> ResolveAsync(string account, string conflictId, JsonObject profile, string origin, Vm? vm, CancellationToken ct)
+    /// <summary>
+    /// Resolves a conflict (9.6): the profile and the closing of the conflict in one batch. A null
+    /// <paramref name="profile"/> resolves it as a deletion: the tombstone and the closing in one batch.
+    /// </summary>
+    public async Task<ProfileResolveOutcome> ResolveAsync(string account, string conflictId, JsonObject? profile, string origin, Vm? vm, CancellationToken ct)
     {
         if (Replica(account) is not { } replica)
             return new ProfileResolveOutcome.Refused(409, "not-participating", "No device has granted this engine the record key of this account yet.");
@@ -344,11 +426,11 @@ public sealed class ProfileSync : IDisposable
         switch (outcome)
         {
             case ResolveOutcome.Resolved resolved:
-                var name = ProfileRules.Text(profile["name"]);
+                var name = profile is not null ? ProfileRules.Text(profile["name"]) : resolved.ProfileId?["profile:".Length..] ?? "";
                 var written = (ProfileWriteOutcome.Written)await WrittenAsync(replica, EngineReplica.ProfileId(name), resolved.ProfileRevision, ct);
-                if (vm is not null)
+                if (vm is not null && name.Length > 0)
                     States.Set(vm.Name, new VmProfileState(name, written.Revision, written.File is null ? null : Encoding.UTF8.GetString(written.File), VmProfileFolder.Fingerprint(written.Revision, written.File, false)));
-                return new ProfileResolveOutcome.Resolved(written.Revision ?? resolved.ProfileRevision, written.File ?? []);
+                return new ProfileResolveOutcome.Resolved(written.Revision ?? resolved.ProfileRevision, profile is null ? null : written.File ?? []);
             case ResolveOutcome.AlreadyClosed:
                 return new ProfileResolveOutcome.AlreadyClosed();
             case ResolveOutcome.Recomputed recomputed:
@@ -373,9 +455,9 @@ public sealed class ProfileSync : IDisposable
         if (Replica(account) is not { } replica)
             return new UpstreamOutcome.Refused("not-participating", "No device has granted this engine the record key of this account yet.");
         var users = new List<string>();
-        foreach (var vm in await _vms.ListAsync(account, ct))
+        foreach (var vm in await _vms.ListAsync(null, ct))
         {
-            if (vm.Owner == account && (await _desired.GetDesiredAsync(vm.Name, ct))?.Desired.Projects.Contains(name, StringComparer.Ordinal) == true)
+            if (Ownership.SameName(vm.Owner, account) && (await _desired.GetDesiredAsync(vm.Name, ct))?.Desired.Projects.Contains(name, StringComparer.Ordinal) == true)
                 users.Add(VmOrigin(vm.Name));
         }
 
@@ -411,7 +493,28 @@ public sealed class ProfileSync : IDisposable
         return await ConflictsForAsync(replica, vm, ct);
     }
 
+    /// <summary>
+    /// The open conflicts for a VM's agent to resolve: those its own edits are part of and, for a primary VM, those no
+    /// running primary VM of its owner on this engine is part of (an upstream version against a device edit, an edit
+    /// of a profile no VM here selects, a conflict of VMs on another engine). Without the second kind such a conflict
+    /// would reach no agent at all; a second resolution of the same conflict writes nothing.
+    /// </summary>
     public async Task<IReadOnlyList<ConflictView>> ConflictsForAsync(EngineReplica replica, Vm vm, CancellationToken ct)
+    {
+        var origin = VmOrigin(vm.Name);
+        var conflicts = await replica.ConflictsAsync(ct);
+        if (vm.Kind != VmKind.Primary) return conflicts.Where(c => Origins(c.Value).Contains(origin, StringComparer.Ordinal)).ToList();
+
+        var primaries = (await RunningVmsAsync(vm.Owner, ct)).Where(v => v.Kind == VmKind.Primary).Select(v => VmOrigin(v.Name)).ToHashSet(StringComparer.Ordinal);
+        return conflicts.Where(c =>
+        {
+            var origins = Origins(c.Value).ToList();
+            return origins.Contains(origin, StringComparer.Ordinal) || !origins.Any(primaries.Contains);
+        }).ToList();
+    }
+
+    /// <summary>The open conflicts a VM's own edits are part of: its folder is left alone for those meanwhile.</summary>
+    private async Task<IReadOnlyList<ConflictView>> OwnConflictsAsync(EngineReplica replica, Vm vm, CancellationToken ct)
     {
         var origin = VmOrigin(vm.Name);
         return (await replica.ConflictsAsync(ct)).Where(c => Origins(c.Value).Contains(origin, StringComparer.Ordinal)).ToList();
@@ -535,7 +638,7 @@ public sealed class ProfileSync : IDisposable
             var states = States.Get(vm.Name);
             var selected = (await _desired.GetDesiredAsync(vm.Name, ct))?.Desired.Projects ?? [];
             var names = states.Keys.Concat(selected).Where(VmProfileFolder.SafeName).Distinct(StringComparer.Ordinal).ToList();
-            var conflicted = (await ConflictsForAsync(replica, vm, ct)).Select(c => c.ProfileId).ToHashSet(StringComparer.Ordinal);
+            var conflicted = (await OwnConflictsAsync(replica, vm, ct)).Select(c => c.ProfileId).ToHashSet(StringComparer.Ordinal);
 
             var writes = new List<(VmProfileWrite Write, string? Content)>();
             foreach (var name in names)
@@ -580,6 +683,10 @@ public sealed class ProfileSync : IDisposable
     }
 
     // ---- internals ------------------------------------------------------------------------------
+
+    /// <summary>The running VMs of an account on this engine, its owner names compared without case.</summary>
+    private async Task<IEnumerable<Vm>> RunningVmsAsync(string account, CancellationToken ct) =>
+        (await _vms.ListAsync(null, ct)).Where(v => Ownership.SameName(v.Owner, account) && v.State == VmState.Running && !v.Deleting);
 
     private async Task<List<string>?> RunAsync(Vm vm, string script, CancellationToken ct)
     {

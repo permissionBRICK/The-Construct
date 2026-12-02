@@ -34,7 +34,8 @@ public static class ProfileEndpoints
 
         // ---- a device ----
         api.MapGet("/profiles", ListAsync)
-            .RequireAuthorization(Policies.User).WithName("ListProfiles").Produces<List<ProfileSummary>>();
+            .RequireAuthorization(Policies.User).WithName("ListProfiles").Produces<List<ProfileSummary>>()
+            .WithDescription("The account's profiles with their revisions. With includeDeleted=true the deleted ones too, as tombstones (deleted: true) at the revision of their deletion, so a client can tell a deletion from a profile it has not heard of.");
         api.MapGet("/profiles/{profile}", GetAsync)
             .RequireAuthorization(Policies.User).WithName("GetProfile").Produces<ProfileResponse>();
         api.MapPut("/profiles/{profile}", PutFromDeviceAsync)
@@ -44,10 +45,14 @@ public static class ProfileEndpoints
         api.MapPost("/profiles/{profile}/upstream", UpstreamFromDeviceAsync)
             .RequireAuthorization(Policies.User).Audited("profile.upstream", "profile").WithName("ApplyUpstreamProfile").Produces<UpstreamApplyResponse>()
             .WithDescription("A device's new version of the file an upstream config repo tracks for this profile (design 9.7): merged with the stored base, written with the new base in one batch, or held as a conflict. A retry of the same operation or commit changes nothing.");
+        api.MapPost("/profiles/sync", SyncFromDeviceAsync)
+            .RequireAuthorization(Policies.User).Audited("profile.sync").WithName("SyncProfiles").Produces<ProfileSyncResponse>()
+            .WithDescription("Syncs the calling device's account at once, and no other account: reads the projects folders of its running primary VMs on this engine, pushes and pulls the store, writes changed profiles back, and counts the profiles and open conflicts. 409 not-participating when this engine holds no replica of the account; 503 store-unavailable when the account's store could not be reached (the edits read stay queued).");
         api.MapGet("/profile-conflicts", DeviceConflictsAsync)
             .RequireAuthorization(Policies.User).WithName("ListProfileConflicts").Produces<List<ProfileConflictResponse>>();
         api.MapPost("/profile-conflicts/{id}/resolve", ResolveFromDeviceAsync)
-            .RequireAuthorization(Policies.User).Audited("profile.resolve", "id").WithName("ResolveProfileConflict").Produces<ProfileWriteResponse>();
+            .RequireAuthorization(Policies.User).Audited("profile.resolve", "id").WithName("ResolveProfileConflict").Produces<ProfileWriteResponse>()
+            .WithDescription("Resolves an open conflict with the resolved profile, or with delete: true in favour of the deletion (the profile's tombstone and the closing of the conflict in one batch). Exactly one of profile and delete.");
         return api;
     }
 
@@ -93,8 +98,8 @@ public static class ProfileEndpoints
     {
         var (vm, failure) = await OwnVmAsync(http, name, vms, authorization, ct);
         if (vm is null) return failure!;
-        if (request?.Profile is null) return CodedProblems.Validation("profile", "A body with the resolved profile is required.");
-        return Answer(await sync.ResolveAsync(vm.Owner, id, request.Profile, sync.VmOrigin(vm.Name), vm, ct));
+        if (ResolveBodyProblem(request) is { } problem) return problem;
+        return Answer(await sync.ResolveAsync(vm.Owner, id, request!.Profile, sync.VmOrigin(vm.Name), vm, ct));
     }
 
     // ---- device routes --------------------------------------------------------------------------
@@ -105,12 +110,12 @@ public static class ProfileEndpoints
 
     private static IResult DevicesOnly() => CodedProblems.Create(403, "devices-only", "Profiles are read and written by devices.");
 
-    private static async Task<IResult> ListAsync(HttpContext http, ProfileSync sync, CancellationToken ct)
+    private static async Task<IResult> ListAsync(bool? includeDeleted, HttpContext http, ProfileSync sync, CancellationToken ct)
     {
         if (Device(http) is not { } device) return DevicesOnly();
         if (sync.Replica(device.Account) is not { } replica) return TypedResults.Ok(new List<ProfileSummary>());
-        return TypedResults.Ok((await replica.RecordsAsync(RecordKinds.Profile, ct)).Where(r => !r.Deleted)
-            .Select(r => new ProfileSummary(r.Id["profile:".Length..], r.Revision)).ToList());
+        return TypedResults.Ok((await replica.RecordsAsync(RecordKinds.Profile, ct)).Where(r => includeDeleted == true || !r.Deleted)
+            .Select(r => new ProfileSummary(r.Id["profile:".Length..], r.Revision, r.Deleted)).ToList());
     }
 
     private static async Task<IResult> GetAsync(string profile, HttpContext http, ProfileSync sync, CancellationToken ct)
@@ -134,6 +139,24 @@ public static class ProfileEndpoints
         return Answer(await sync.SubmitAsync(device.Account, profile, null, baseRevision, ProfileSync.DeviceOrigin(device.DeviceId), null, ct));
     }
 
+    private static async Task<IResult> SyncFromDeviceAsync(HttpContext http, ProfileSync sync, CancellationToken ct)
+    {
+        if (Device(http) is not { } device) return DevicesOnly();
+        (int Vms, int Profiles, int Conflicts)? done;
+        try
+        {
+            done = await sync.SyncNowAsync(device.Account, ct);
+        }
+        catch (Constructd.Store.Client.StoreUnavailableException)
+        {
+            return CodedProblems.Create(503, "store-unavailable", "The account's store is not reachable; the edits read stay queued. Sync again later.");
+        }
+
+        if (done is not { } result)
+            return CodedProblems.Create(409, "not-participating", "No device has granted this engine the record key of this account, or its store is elsewhere.");
+        return TypedResults.Ok(new ProfileSyncResponse(result.Vms, result.Profiles, result.Conflicts));
+    }
+
     private static async Task<IResult> DeviceConflictsAsync(HttpContext http, ProfileSync sync, CancellationToken ct)
     {
         if (Device(http) is not { } device) return DevicesOnly();
@@ -144,8 +167,17 @@ public static class ProfileEndpoints
     private static async Task<IResult> ResolveFromDeviceAsync(string id, [FromBody] ProfileResolveRequest? request, HttpContext http, ProfileSync sync, CancellationToken ct)
     {
         if (Device(http) is not { } device) return DevicesOnly();
-        if (request?.Profile is null) return CodedProblems.Validation("profile", "A body with the resolved profile is required.");
-        return Answer(await sync.ResolveAsync(device.Account, id, request.Profile, ProfileSync.DeviceOrigin(device.DeviceId), null, ct));
+        if (ResolveBodyProblem(request) is { } problem) return problem;
+        return Answer(await sync.ResolveAsync(device.Account, id, request!.Profile, ProfileSync.DeviceOrigin(device.DeviceId), null, ct));
+    }
+
+    /// <summary>A resolve names exactly one of the resolved profile and <c>delete: true</c>.</summary>
+    private static IResult? ResolveBodyProblem(ProfileResolveRequest? request)
+    {
+        var delete = request?.Delete == true;
+        if (request?.Profile is null && !delete) return CodedProblems.Validation("profile", "A body with the resolved profile, or delete: true, is required.");
+        if (request!.Profile is not null && delete) return CodedProblems.Validation("delete", "Send either the resolved profile or delete: true, not both.");
+        return null;
     }
 
     private static async Task<IResult> UpstreamFromDeviceAsync(string profile, [FromBody] UpstreamApplyRequest? request, HttpContext http, ProfileSync sync, CancellationToken ct)
@@ -200,7 +232,7 @@ public static class ProfileEndpoints
 
     private static IResult Answer(ProfileResolveOutcome outcome) => outcome switch
     {
-        ProfileResolveOutcome.Resolved r => TypedResults.Ok(new ProfileWriteResponse("written", r.Revision, Encoding.UTF8.GetString(r.File), null, null)),
+        ProfileResolveOutcome.Resolved r => TypedResults.Ok(new ProfileWriteResponse("written", r.Revision, r.File is null ? null : Encoding.UTF8.GetString(r.File), null, null)),
         ProfileResolveOutcome.AlreadyClosed => TypedResults.Ok(new ProfileWriteResponse("closed", null, null, null, null)),
         ProfileResolveOutcome.Recomputed c => TypedResults.Ok(new ProfileWriteResponse("recomputed", null, null, c.ConflictId, null)),
         ProfileResolveOutcome.Refused r => CodedProblems.Create(r.Status, r.Code, r.Message),

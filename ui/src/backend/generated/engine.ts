@@ -2532,6 +2532,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @description The account's profiles with their revisions. With includeDeleted=true the deleted ones too, as tombstones (deleted: true) at the revision of their deletion, so a client can tell a deletion from a profile it has not heard of. */
         get: operations["ListProfiles"];
         put?: never;
         post?: never;
@@ -2574,6 +2575,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/profiles/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Syncs the calling device's account at once, and no other account: reads the projects folders of its running primary VMs on this engine, pushes and pulls the store, writes changed profiles back, and counts the profiles and open conflicts. 409 not-participating when this engine holds no replica of the account; 503 store-unavailable when the account's store could not be reached (the edits read stay queued). */
+        post: operations["SyncProfiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/profile-conflicts": {
         parameters: {
             query?: never;
@@ -2599,6 +2617,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @description Resolves an open conflict with the resolved profile, or with delete: true in favour of the deletion (the profile's tombstone and the closing of the conflict in one batch). Exactly one of profile and delete. */
         post: operations["ResolveProfileConflict"];
         delete?: never;
         options?: never;
@@ -5608,6 +5627,7 @@ export interface components {
         };
         ProfileResolveRequest: {
             profile: null | components["schemas"]["JsonObject"];
+            delete?: null | boolean;
         };
         ProfileResponse: {
             name: string;
@@ -5619,6 +5639,16 @@ export interface components {
             name: string;
             /** Format: int64 */
             revision: number;
+            /** @default false */
+            deleted: boolean;
+        };
+        ProfileSyncResponse: {
+            /** Format: int32 */
+            vms: number;
+            /** Format: int32 */
+            profiles: number;
+            /** Format: int32 */
+            conflicts: number;
         };
         ProfileWriteRequest: {
             profile: null | components["schemas"]["JsonObject"];
@@ -12259,7 +12289,9 @@ export interface operations {
     };
     ListProfiles: {
         parameters: {
-            query?: never;
+            query?: {
+                includeDeleted?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -12407,6 +12439,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpstreamApplyResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    SyncProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileSyncResponse"];
                 };
             };
             /** @description An error, as a Problem document. */

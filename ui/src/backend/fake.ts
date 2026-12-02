@@ -126,7 +126,15 @@ export class FakeBackend implements Backend {
           }],
           when: '14:05', running: false, problem: 'webshop: changed here and upstream; an agent resolves it',
         };
-        d.projects.find(p => p.name === 'webshop')!.conflict = true;
+        {
+          const web = d.projects.find(p => p.name === 'webshop')!;
+          web.conflict = true;
+          const doc = { name: web.name, repos: web.repos.map(r => ({ url: r.url })), sdks: { ...web.sdks } };
+          d.conflicts = [{
+            id: 'conflict:5e1f', profile: 'webshop', fields: ['sdks.node'], base: doc,
+            ours: { ...doc, sdks: { ...doc.sdks, node: '24' } }, theirs: { ...doc, sdks: { ...doc.sdks, node: '20' } }, merged: doc, dispatch: null,
+          }];
+        }
         break;
       case 'changed': this.vm(d, 'atlas').changeWaits = 'webshop'; break;
       case 'lease': d.vaultRequests.push({ id: 'r1', kind: 'lease', secret: 'forge-token', vmId: 'atlas', vmName: 'atlas', hostName: 'This PC', reason: 'Push the release', span: '2 h', ttlSeconds: 7200 }); break;
@@ -702,7 +710,50 @@ export class FakeBackend implements Backend {
     this.set(d => { d.projects = d.projects.filter(p => p.name !== name); for (const v of d.vms) v.projectsOn = v.projectsOn.filter(p => p !== name); }, `Deleted ${name}`);
   }
 
-  syncProjects() { this.set(d => { d.sync.when = 'just now'; }, 'Synced'); }
+  syncProjects() { this.set(d => { d.sync.when = 'just now'; }, 'Synced profiles'); }
+
+  /** The agent in the VM works a few ticks, then resolves the conflict with its merge (or fails once with failNext). */
+  dispatchConflict(id: string, vmId?: string) {
+    const vm = this.s.vms.find(v => v.id === vmId) ?? this.s.vms.find(v => v.power === 'on') ?? this.s.vms[0];
+    const c = this.s.conflicts?.find(x => x.id === id);
+    if (!c || !vm) { this.set(() => {}, 'No running primary VM is reachable to resolve this conflict in'); return; }
+    const fail = this.failNext;
+    this.failNext = false;
+    const host = this.s.hosts.find(h => h.id === vm.hostId)?.name ?? vm.hostId;
+    const status = (state: 'running' | 'resolved' | 'failed', message: string | null) => this.set(d => {
+      const x = d.conflicts?.find(y => y.id === id);
+      if (x) x.dispatch = { state, vm: vm.name, host, message, automatic: false };
+    });
+    status('running', null);
+    this.after(3, () => {
+      if (fail) { status('failed', `The agent in ${vm.name} wrote no resolution (exit 1).`); return; }
+      void this.resolveConflict(id, c.merged ?? c.ours ?? c.theirs ?? { name: c.profile });
+    });
+  }
+
+  async resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave> {
+    const c = this.s.conflicts?.find(x => x.id === id);
+    if (!c) return { ok: true, text: 'Already resolved elsewhere' };
+    this.set(d => {
+      d.conflicts = (d.conflicts ?? []).filter(x => x.id !== id);
+      if (profile === null) {
+        // In favour of the deletion: the profile is gone, and so is its place on the VMs.
+        d.projects = d.projects.filter(x => x.name !== c.profile);
+        for (const v of d.vms) v.projectsOn = v.projectsOn.filter(x => x !== c.profile);
+      }
+      const p = profile === null ? undefined : d.projects.find(x => x.name === c.profile);
+      if (p && profile) {
+        p.conflict = false;
+        p.revision = (p.revision ?? 0) + 1;
+        p.doc = structuredClone(profile);
+        const sdks = profile.sdks && typeof profile.sdks === 'object' ? profile.sdks as Record<string, string> : null;
+        if (sdks) p.sdks = { ...sdks };
+      }
+      for (const r of d.upstream?.repos ?? []) for (const f of r.files) if (f.profile === c.profile && (f.state === 'conflict' || f.state === 'waiting')) { f.state = 'merged'; f.message = null; }
+      if (d.upstream) d.upstream.problem = null;
+    });
+    return { ok: true, text: profile === null ? `Resolved: ${c.profile} is deleted` : 'Resolved' };
+  }
   refreshUpstream() { this.set(d => { if (d.upstream) d.upstream.when = 'just now'; }, 'Checked the upstream repos'); }
 
   async addUpstreamRepo(url: string, ref?: string) {

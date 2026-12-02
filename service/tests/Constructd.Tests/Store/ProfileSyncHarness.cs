@@ -28,6 +28,9 @@ public sealed class FolderGuests : ISshRunner, IProvisionTargets, IDisposable
 
     public List<string> Scripts { get; } = [];
 
+    /// <summary>The VM each script in <see cref="Scripts"/> ran in.</summary>
+    public List<string> Hosts { get; } = [];
+
     public Task ForgetHostKeyAsync(SshTarget target, CancellationToken ct) => Task.CompletedTask;
 
     /// <summary>VMs that do not answer.</summary>
@@ -113,7 +116,12 @@ public sealed class FolderGuests : ISshRunner, IProvisionTargets, IDisposable
         }
 
         Assert.Equal("bash -s", command);
-        lock (Scripts) Scripts.Add(standardInput ?? "");
+        lock (Scripts)
+        {
+            Scripts.Add(standardInput ?? "");
+            Hosts.Add(target.Host);
+        }
+
         if (Down.Contains(target.Host)) return 255;
         var start = new ProcessStartInfo("bash", "-s") { RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false };
         start.Environment["CONSTRUCT_PROJECTS_STORE"] = Folder(target.Host);
@@ -167,11 +175,18 @@ public sealed class ProfileSyncHarness : IAsyncDisposable
     public TestDevice? Laptop { get; private set; }
     public Dictionary<string, string> VmTokens { get; } = new(StringComparer.Ordinal);
 
-    private ProfileSyncHarness(IDictionary<string, string?>? settings, FolderGuests guests)
+    private ProfileSyncHarness(IDictionary<string, string?>? settings, FolderGuests guests, bool background = true)
     {
         Guests = guests;
         App = new TestApp(settings, services =>
         {
+            // Without the loop: only the passes a test runs touch the VMs.
+            if (!background)
+            {
+                foreach (var hosted in services.Where(d => d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
+                    && d.ImplementationType == typeof(ProfileSyncService)).ToList()) services.Remove(hosted);
+            }
+
             services.AddSingleton<ISshRunner>(guests);
             services.AddSingleton<IProvisionTargets>(guests);
             services.AddSingleton<StoreHttpHandler>(RemoteStores);
@@ -183,9 +198,9 @@ public sealed class ProfileSyncHarness : IAsyncDisposable
     public ProfileSync Sync => App.Service<ProfileSync>();
 
     /// <summary>An engine with its own store: alice's first device enrols there, creates the keys, grants the engine D and enrols at the engine.</summary>
-    public static async Task<ProfileSyncHarness> StartAsync()
+    public static async Task<ProfileSyncHarness> StartAsync(IDictionary<string, string?>? settings = null, bool background = true)
     {
-        var harness = new ProfileSyncHarness(null, new FolderGuests());
+        var harness = new ProfileSyncHarness(settings, new FolderGuests(), background);
         harness.Alice = await harness.App.CreateUserClientAsync(User);
         var laptop = new TestDevice("laptop", () => harness.App.Server.CreateHandler(), StoreBase);
         using (var signedIn = await harness.App.CreateTokenClientAsync(User))

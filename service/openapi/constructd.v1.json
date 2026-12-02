@@ -7499,7 +7499,17 @@
         "tags": [
           "ProfileEndpoints"
         ],
+        "description": "The account's profiles with their revisions. With includeDeleted=true the deleted ones too, as tombstones (deleted: true) at the revision of their deletion, so a client can tell a deletion from a profile it has not heard of.",
         "operationId": "ListProfiles",
+        "parameters": [
+          {
+            "name": "includeDeleted",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "OK",
@@ -7724,6 +7734,37 @@
         }
       }
     },
+    "/api/v1/profiles/sync": {
+      "post": {
+        "tags": [
+          "ProfileEndpoints"
+        ],
+        "description": "Syncs the calling device's account at once, and no other account: reads the projects folders of its running primary VMs on this engine, pushes and pulls the store, writes changed profiles back, and counts the profiles and open conflicts. 409 not-participating when this engine holds no replica of the account; 503 store-unavailable when the account's store could not be reached (the edits read stay queued).",
+        "operationId": "SyncProfiles",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileSyncResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/profile-conflicts": {
       "get": {
         "tags": [
@@ -7762,6 +7803,7 @@
         "tags": [
           "ProfileEndpoints"
         ],
+        "description": "Resolves an open conflict with the resolved profile, or with delete: true in favour of the deletion (the profile's tombstone and the closing of the conflict in one batch). Exactly one of profile and delete.",
         "operationId": "ResolveProfileConflict",
         "parameters": [
           {
@@ -14508,6 +14550,12 @@
                 "$ref": "#/components/schemas/JsonObject"
               }
             ]
+          },
+          "delete": {
+            "type": [
+              "null",
+              "boolean"
+            ]
           }
         }
       },
@@ -14544,6 +14592,32 @@
           "revision": {
             "type": "integer",
             "format": "int64"
+          },
+          "deleted": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "ProfileSyncResponse": {
+        "required": [
+          "vms",
+          "profiles",
+          "conflicts"
+        ],
+        "type": "object",
+        "properties": {
+          "vms": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "profiles": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "conflicts": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },

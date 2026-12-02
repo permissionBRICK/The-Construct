@@ -144,6 +144,10 @@ public sealed class HttpStoreClient(HttpClient http) : IStoreClient
         {
             throw new StoreUnavailableException("The store is not reachable.", ex);
         }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new StoreUnavailableException("The store timed out.", ex);
+        }
 
         using (response)
         {
