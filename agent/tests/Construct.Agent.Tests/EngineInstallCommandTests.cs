@@ -43,7 +43,24 @@ public sealed class EngineInstallCommandTests : IDisposable
 
         public string ProgramData { get; } = programData;
 
-        public void Protect(string directory) => Calls.Add("protect " + Path.GetRelativePath(ProgramData, directory));
+        /// <summary>Runs as the protection starts: what another process could do right after the early link check.</summary>
+        public Action<string>? BeforeEnsure { get; set; }
+
+        /// <summary>The portable shape of the Windows walk: one folder at a time, created if missing, a link or file refused.</summary>
+        public void EnsureProtectedDirectory(string parentRoot, string directory)
+        {
+            BeforeEnsure?.Invoke(directory);
+            Calls.Add("ensure " + Path.GetRelativePath(ProgramData, directory));
+            foreach (var at in EngineInstallCommand.Components(parentRoot, directory))
+            {
+                if (File.Exists(at) && !Directory.Exists(at)) throw new IOException($"{at} is a file; remove it, then retry.");
+                if (!Directory.Exists(at) && new FileInfo(at).LinkTarget is null) Directory.CreateDirectory(at);
+                var info = new DirectoryInfo(at);
+                if (info.LinkTarget is not null || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    throw new IOException($"{at} is a link; remove it, then retry.");
+                Calls.Add("protect " + Path.GetRelativePath(ProgramData, at));
+            }
+        }
 
         public void StopService(string name) => Calls.Add("stop " + name);
 
@@ -144,7 +161,8 @@ public sealed class EngineInstallCommandTests : IDisposable
         Assert.Equal(0, await EngineInstallCommand.RunAsync(Args(zip) with { BootstrapKey = At("key") }, system, CancellationToken.None));
 
         // The service stops before its folder goes; both folders are protected before anything lands in them.
-        Assert.Equal(["protect Construct", "stop constructd", $"protect {Path.Combine("Construct", "host")}",
+        var host = Path.Combine("Construct", "host");
+        Assert.Equal(["ensure Construct", "protect Construct", "stop constructd", $"ensure {host}", "protect Construct", $"protect {host}",
             $"run {Path.Combine("Construct", "host", "scripts", "service", "host", "Install-ConstructHost.ps1")}"], system.Calls);
         Assert.False(File.Exists(Path.Combine(old, "stale.txt")));
         Assert.Equal("binary", File.ReadAllText(Path.Combine(old, "service", "constructd.exe")));
@@ -203,6 +221,37 @@ public sealed class EngineInstallCommandTests : IDisposable
         Assert.DoesNotContain("stop constructd", system.Calls);
         Assert.Empty(Directory.EnumerateFileSystemEntries(elsewhere));
         Assert.Throws<IOException>(() => EngineInstallCommand.RefuseLinks(system.ProgramData, Path.Combine(system.ProgramData, "Construct", "host", "x")));
+    }
+
+    [Fact]
+    public async Task A_folder_swapped_for_a_link_after_the_early_check_is_refused_by_the_protection_itself()
+    {
+        var zip = Package((EngineInstallCommand.InstallerEntry, "x"));
+        var system = System_();
+        var elsewhere = At("elsewhere");
+        Directory.CreateDirectory(elsewhere);
+        var host = Path.Combine(system.ProgramData, "Construct", "host");
+        // host\ does not exist at the early check; another process puts a link there before the protection runs.
+        system.BeforeEnsure = directory =>
+        {
+            if (directory == host && !Directory.Exists(host)) Directory.CreateSymbolicLink(host, elsewhere);
+        };
+        Assert.Equal(1, await EngineInstallCommand.RunAsync(Args(zip), system, CancellationToken.None));
+        Assert.DoesNotContain(system.Calls, c => c.StartsWith("run ", StringComparison.Ordinal));
+        Assert.DoesNotContain($"protect {Path.Combine("Construct", "host")}", system.Calls);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(elsewhere));
+        Assert.Contains("is a link", Result()["message"]!.GetValue<string>(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_protected_walk_covers_each_folder_under_ProgramData_outermost_first_and_nothing_outside()
+    {
+        var top = At("ProgramData");
+        Assert.Equal([Path.Combine(top, "Construct"), Path.Combine(top, "Construct", "host")],
+            EngineInstallCommand.Components(top, Path.Combine(top, "Construct", "host") + Path.DirectorySeparatorChar));
+        Assert.Throws<IOException>(() => EngineInstallCommand.Components(top, top));
+        Assert.Throws<IOException>(() => EngineInstallCommand.Components(top, Path.Combine(top, "..", "elsewhere")));
+        Assert.Throws<IOException>(() => EngineInstallCommand.Components(top, top + "-sibling"));
     }
 
     [Fact]

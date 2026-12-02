@@ -87,8 +87,13 @@ public interface IEngineInstallSystem
     /// <summary><c>%ProgramData%</c>: the engine goes to <c>Construct\host</c> under it.</summary>
     string ProgramData { get; }
 
-    /// <summary>Makes <paramref name="directory"/> writable by SYSTEM and Administrators only (inheritance off, owner Administrators).</summary>
-    void Protect(string directory);
+    /// <summary>
+    /// Creates <paramref name="directory"/> and each folder between it and <paramref name="parentRoot"/> that is missing,
+    /// and makes every one of them writable by SYSTEM and Administrators only (inheritance off, owner Administrators),
+    /// refusing a link or a file on the way. Check and change happen on one open handle per folder, so nobody can swap
+    /// a folder for a link between the check and the ACL change (see <see cref="EngineInstallCommand.Components"/>).
+    /// </summary>
+    void EnsureProtectedDirectory(string parentRoot, string directory);
 
     /// <summary>Stops the engine service if it runs, waiting up to a minute.</summary>
     void StopService(string name);
@@ -122,9 +127,10 @@ public static class EngineInstallCommand
             {
                 var hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false));
                 if (!hash.Equals(args.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("The host package changed after it was checked.");
+                // The early check only gives a clear error before anything is touched; the protection itself checks
+                // each folder again on the handle it changes.
                 RefuseLinks(system.ProgramData, root);
-                EnsureDirectory(root);
-                system.Protect(root);
+                system.EnsureProtectedDirectory(system.ProgramData, root);
                 if (Directory.Exists(dir) || File.Exists(dir))
                 {
                     RefuseLinks(system.ProgramData, dir);
@@ -143,9 +149,7 @@ public static class EngineInstallCommand
                     }
                 }
 
-                EnsureDirectory(dir);
-                RefuseLinks(system.ProgramData, dir);
-                system.Protect(dir);
+                system.EnsureProtectedDirectory(system.ProgramData, dir);
                 stream.Position = 0;
                 using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
                 Extract(archive, dir);
@@ -207,6 +211,23 @@ public static class EngineInstallCommand
         }
     }
 
+    /// <summary>
+    /// The folders from the first one under <paramref name="top"/> down to <paramref name="path"/>, outermost first: the
+    /// ones <see cref="IEngineInstallSystem.EnsureProtectedDirectory"/> creates, checks and protects one at a time.
+    /// <paramref name="path"/> must lie strictly inside <paramref name="top"/>.
+    /// </summary>
+    public static IReadOnlyList<string> Components(string top, string path)
+    {
+        var stop = Path.TrimEndingDirectorySeparator(Path.GetFullPath(top));
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (full.Length <= stop.Length || !full.StartsWith(stop + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new IOException($"{path} is not inside {top}.");
+        var list = new List<string>();
+        for (var at = full; at.Length > stop.Length; at = Path.GetDirectoryName(at) ?? stop) list.Add(at);
+        list.Reverse();
+        return list;
+    }
+
     /// <summary>Unpacks every entry inside <paramref name="dir"/>; an entry that would land outside it (zip slip) stops the install.</summary>
     public static void Extract(ZipArchive archive, string dir)
     {
@@ -230,12 +251,6 @@ public static class EngineInstallCommand
 
     public static void WriteResult(string file, string result, string message) =>
         File.WriteAllText(file, new JsonObject { ["result"] = result, ["message"] = message }.ToJsonString(), new UTF8Encoding(false));
-
-    private static void EnsureDirectory(string path)
-    {
-        if (File.Exists(path)) throw new IOException($"{path} is a file; remove it, then retry.");
-        Directory.CreateDirectory(path);
-    }
 
     private static StreamWriter OpenLog(string path)
     {
