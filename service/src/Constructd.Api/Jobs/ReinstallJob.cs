@@ -253,15 +253,25 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
         {
             if (state.StoredHostKey is { } stored)
             {
-                File.Delete(WindowKnownHosts(stored.KnownHostsFile!, run.JobId));
+                try { File.Delete(WindowKnownHosts(stored.KnownHostsFile!, run.JobId)); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { }
                 // Failed past the create: whichever key the VM presents now, the next connection learns it.
-                if (!succeeded) await targets.ForgetHostKeyAsync(stored, CancellationToken.None);
+                if (!succeeded)
+                {
+                    try { await targets.ForgetHostKeyAsync(stored, CancellationToken.None); }
+                    catch (Exception ex) when (ex is not OutOfMemoryException) { }
+                }
             }
 
-            if (!succeeded) await AfterFailureAsync(run, state, progress);
-            else keys.Drop(vm.Name);
+            try
+            {
+                if (!succeeded) await AfterFailureAsync(run, state, progress);
+                else keys.Drop(vm.Name);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { }
             await disk.ReleaseGrowthAsync(state.Growth, succeeded ? "reinstall-finished" : "reinstall-failed");
-            await ReleaseBackupAsync(state, keepPin: !succeeded && state.Deleted);
+            try { await ReleaseBackupAsync(state, keepPin: !succeeded && state.Deleted); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { state.Reservation?.Dispose(); state.Reservation = null; }
             run.Secrets.Clear();
             state.PrivatePem = null;
         }
@@ -401,10 +411,13 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
         }
         if (mark.BackupId is null)
             throw Fail("backup", "backup-missing", "an earlier attempt deleted the VM without a backup id on record; nothing is restored automatically.");
-        var backup = await backups.Store.GetAsync(mark.BackupId, CancellationToken.None);
-        if (backup is null || !backup.IsComplete)
+        var (backup, reservation) = BackupScript.IsBackupId(mark.BackupId)
+            ? await backups.TryReserveCompleteAsync(vm, mark.BackupId!, CancellationToken.None)
+            : (null, null);
+        if (backup is null || reservation is null)
             throw Fail("backup", "backup-missing", $"backup {mark.BackupId}, which this reinstall relies on, is no longer on the host.");
-        state.Reservation ??= backups.Reserve(backup.Id);
+        if (state.Reservation is null) state.Reservation = reservation;
+        else reservation.Dispose();
         // A stored backup's key came with the retry: it must open the backup before anything more is removed.
         if (state.Mode == ReinstallBackupModes.Existing && run.Secrets.Get(ProvisionJob.BackupKeySecret) is { } given)
             CheckOpens(backup, given, "the rebuilt VM is not removed again");
@@ -430,15 +443,18 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
         if (state.Mode == ReinstallBackupModes.Existing)
         {
             var id = run.ExistingBackupId;
-            var backup = BackupScript.IsBackupId(id) ? await backups.Store.GetAsync(id!, CancellationToken.None) : null;
-            if (backup is null || !BackupCoordinator.Belongs(backup, vm) || !backup.IsComplete)
+            var (backup, reservation) = BackupScript.IsBackupId(id)
+                ? await backups.TryReserveCompleteAsync(vm, id!, CancellationToken.None)
+                : (null, null);
+            if (backup is null || reservation is null)
                 throw Fail("backup", "backup-missing", $"backup {id} is not a complete backup of this VM on the host; the VM is not deleted.");
+            // Held under the pair lock from here: rotation, a slot upload or a delete cannot take it away while the VM goes and comes back.
+            if (state.Reservation is null) state.Reservation = reservation;
+            else reservation.Dispose();
             var given = run.Secrets.Get(ProvisionJob.BackupKeySecret);
             if (!BackupJobKey.IsIdentity(given))
                 throw Fail("backup", "backup-key-missing", $"the key of backup {id} did not come with the request; the VM is not deleted.");
-            // Held from here: rotation, a slot upload or a delete cannot take it away while the VM goes and comes back.
-            state.Reservation ??= backups.Reserve(backup.Id);
-            // The key must open this very backup (its header and first payload chunk) while the VM still exists.
+            // The key must open this very backup (its header and payload stream) while the VM still exists.
             CheckOpens(backup, given!, "the VM is not deleted");
             await PinAsync(backup, state);
             state.BackupId = id;

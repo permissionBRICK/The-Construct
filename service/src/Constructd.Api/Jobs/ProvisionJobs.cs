@@ -92,28 +92,57 @@ public sealed class ProvisionTargets(IHypervisorDriver driver, ConstructdOptions
 
     public Task ForgetHostKeyAsync(SshTarget target, CancellationToken ct) => ForgetAsync(target, ct);
 
+    private static readonly SemaphoreSlim KnownHostsGate = new(1, 1);
+
     /// <summary>Pins exactly <paramref name="keys"/> (<c>type base64</c>, read from the VM over an authenticated session) for the target's address.</summary>
     public static async Task PinAsync(SshTarget target, IReadOnlyList<string> keys, CancellationToken ct)
     {
         if (target.KnownHostsFile is not { Length: > 0 } file || keys.Count == 0) return;
-        var text = File.Exists(file) ? await File.ReadAllTextAsync(file, ct) : "";
-        var pinned = KnownHosts.Replace(text, target.Host, target.Port, keys);
-        if (pinned == text) return;
-        var temp = file + ".tmp";
-        await File.WriteAllTextAsync(temp, pinned, ct);
-        File.Move(temp, file, overwrite: true);
+        await KnownHostsGate.WaitAsync(ct);
+        try
+        {
+            var text = File.Exists(file) ? await File.ReadAllTextAsync(file, ct) : "";
+            var pinned = KnownHosts.Replace(text, target.Host, target.Port, keys);
+            if (pinned == text) return;
+            var temp = $"{file}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllTextAsync(temp, pinned, ct);
+                File.Move(temp, file, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(temp); } catch { }
+                throw;
+            }
+        }
+        finally { KnownHostsGate.Release(); }
     }
 
     /// <summary>Removes the stored host key of the target's address from its known_hosts file; the next connection learns the key the VM presents.</summary>
     public static async Task ForgetAsync(SshTarget target, CancellationToken ct)
     {
         if (target.KnownHostsFile is not { Length: > 0 } file || !File.Exists(file)) return;
-        var text = await File.ReadAllTextAsync(file, ct);
-        var kept = KnownHosts.Remove(text, target.Host, target.Port);
-        if (kept == text) return;
-        var temp = file + ".tmp";
-        await File.WriteAllTextAsync(temp, kept, ct);
-        File.Move(temp, file, overwrite: true);
+        await KnownHostsGate.WaitAsync(ct);
+        try
+        {
+            if (!File.Exists(file)) return;
+            var text = await File.ReadAllTextAsync(file, ct);
+            var kept = KnownHosts.Remove(text, target.Host, target.Port);
+            if (kept == text) return;
+            var temp = $"{file}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllTextAsync(temp, kept, ct);
+                File.Move(temp, file, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(temp); } catch { }
+                throw;
+            }
+        }
+        finally { KnownHostsGate.Release(); }
     }
 }
 

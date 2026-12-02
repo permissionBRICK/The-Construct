@@ -59,6 +59,15 @@ public sealed class BackupCoordinator(IBackupStore store, IBackupFiles files, IH
         return new Held(this, id);
     }
 
+    /// <summary>Reads and reserves a complete backup of <paramref name="vm"/> under the pair lock so deletion cannot race it.</summary>
+    public async Task<(ConfigBackup? Backup, IDisposable? Reservation)> TryReserveCompleteAsync(Vm vm, string id, CancellationToken ct)
+    {
+        await using var _ = await LockAsync(vm.Owner, vm.Name, ct).ConfigureAwait(false);
+        var backup = await store.GetAsync(id, ct).ConfigureAwait(false);
+        if (backup is null || !Belongs(backup, vm) || !backup.IsComplete) return (null, null);
+        return (backup, Reserve(backup.Id));
+    }
+
     public bool IsReserved(string id) => _reserved.TryGetValue(id, out var n) && n > 0;
 
     private void Unreserve(string id)

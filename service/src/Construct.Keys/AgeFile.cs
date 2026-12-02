@@ -28,7 +28,7 @@ public static class AgeFile
     public static string? Check(string identity, Stream payload)
     {
         ArgumentNullException.ThrowIfNull(payload);
-        if (!ChaCha20Poly1305.IsSupported) return null;
+        if (!ChaCha20Poly1305.IsSupported) return "crypto-unsupported";
         if (DecodeIdentity(identity) is not { } secret) return "not-an-identity";
         var header = ReadHeader(payload);
         if (header is null) return "not-an-age-file";

@@ -877,7 +877,7 @@ export function toProfile(r: ProfileResponse, conflict: boolean): Profile {
 function vscodeWebLive(w: VmVsCodeWeb | null | undefined): Vm['vscodeWebLive'] {
   if (!w) return null;
   if (w.applied != null) return { applied: w.applied, problem: w.problem ?? null, port: w.port };
-  if (w.active == null || w.installed == null) return { applied: true, problem: null, port: w.port };
+  if (w.active == null || w.installed == null) return w.problem ? { applied: false, problem: w.problem, port: w.port } : null;
   const applied = w.active === w.wanted;
   return { applied, problem: applied ? null : w.wanted && !w.installed ? 'not-installed' : 'apply-failed', port: w.port };
 }
