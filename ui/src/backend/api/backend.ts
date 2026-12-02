@@ -1678,7 +1678,7 @@ export class ApiBackend implements Backend {
       const host = this.s.hosts.find(h => h.id === ref.engine)?.name ?? ref.engine;
       const r = await this.saveText(`${ref.name}-token-usage.json`, JSON.stringify({ vm: ref.name, host, exportedAt: new Date().toISOString(), windows: u.raw }, null, 2),
         { label: 'JSON file', extension: 'json', type: 'application/json' });
-      if (r.saved) this.note(r.path ? `Usage saved to ${r.path}` : 'Usage downloaded');
+      if (r.saved) this.note(r.path ? `Usage saved to ${r.path}` : 'Usage download requested');
     });
   }
 
