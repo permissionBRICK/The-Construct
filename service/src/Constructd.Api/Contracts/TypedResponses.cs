@@ -130,6 +130,8 @@ public sealed record VaultActivityEvent(long At, string Vm, string Text, bool Wa
 
 public sealed record VaultApprovalsResponse(IReadOnlyList<Constructd.Core.Services.VaultApprovalView> Approvals);
 
+public sealed record VaultScrubsResponse(IReadOnlyList<Constructd.Core.Services.VaultPendingScrubView> Vms);
+
 public sealed record VaultFilesResponse(IReadOnlyList<Constructd.Core.Services.VaultFileView> Files);
 
 /// <param name="Mode"><c>available</c>, <c>locked</c>, or null while a Companion vault is not set up.</param>

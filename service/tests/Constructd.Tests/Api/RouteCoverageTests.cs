@@ -253,6 +253,8 @@ public class RouteCoverageTests
         "PUT /api/v1/vms/{name}/disk",
         "GET /api/v1/vms/{name}/vscode-web",
         "PUT /api/v1/vms/{name}/vscode-web",
+        "GET /api/v1/vault/scrubs",
+        "DELETE /api/v1/vault/scrubs/{vm}",
     ];
 
     // The key vault's phone pages: anonymous static files, outside /api/v1.

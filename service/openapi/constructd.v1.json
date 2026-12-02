@@ -6557,6 +6557,69 @@
         }
       }
     },
+    "/api/v1/vault/scrubs": {
+      "get": {
+        "tags": [
+          "VaultEndpoints"
+        ],
+        "operationId": "GetVaultPendingScrubs",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultScrubsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vault/scrubs/{vm}": {
+      "delete": {
+        "tags": [
+          "VaultEndpoints"
+        ],
+        "operationId": "ForgetVaultScrubs",
+        "parameters": [
+          {
+            "name": "vm",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/vault/device": {
       "get": {
         "tags": [
@@ -17126,6 +17189,38 @@
           }
         }
       },
+      "VaultPendingScrubView": {
+        "required": [
+          "vm",
+          "count",
+          "names",
+          "since",
+          "delivered"
+        ],
+        "type": "object",
+        "properties": {
+          "vm": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "since": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "delivered": {
+            "type": "boolean"
+          }
+        }
+      },
       "VaultPromptFact": {
         "required": [
           "label",
@@ -17174,6 +17269,20 @@
           "applied": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "VaultScrubsResponse": {
+        "required": [
+          "vms"
+        ],
+        "type": "object",
+        "properties": {
+          "vms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VaultPendingScrubView"
+            }
           }
         }
       },

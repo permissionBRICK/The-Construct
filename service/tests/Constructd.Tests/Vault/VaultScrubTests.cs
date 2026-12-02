@@ -25,6 +25,32 @@ public sealed class VaultScrubTests
         (await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/activity"))!["events"]!.AsArray().Select(e => e!["text"]!.GetValue<string>()).ToArray();
 
     [Fact]
+    public async Task Pending_scrubs_are_listed_without_values_and_can_be_forgotten()
+    {
+        using var h = await VaultHarness.CreateAsync();
+        await h.PutEntriesAsync(h.Entry("github-token", "ghp_secret_value_1", "bot"));
+        await h.ApprovedAsync(h.Request("request", ["github-token"], new { ttl = 600 }));
+        Assert.Empty((await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray());
+
+        h.App.Clock.Advance(TimeSpan.FromMinutes(11));
+        await h.Vault.TickAsync(default);
+        using (var raw = await h.Bob.GetAsync("/api/v1/vault/scrubs"))
+            Assert.DoesNotContain("ghp_secret_value_1", await raw.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        var pending = (await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray().Single()!;
+        Assert.Equal("dev", pending["vm"]!.GetValue<string>());
+        Assert.Equal(["github-token"], pending["names"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.True(pending["count"]!.GetValue<int>() >= 1);
+
+        using (var forget = await h.Bob.DeleteAsync("/api/v1/vault/scrubs/dev"))
+            Assert.Equal(HttpStatusCode.NoContent, forget.StatusCode);
+        Assert.Empty((await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray());
+        Assert.Empty(await JobsAsync(h));
+        Assert.Contains(await ActivityAsync(h), t => t.StartsWith("Forgot ", StringComparison.Ordinal) && t.Contains("may stay on that VM", StringComparison.Ordinal));
+        using (var again = await h.Bob.DeleteAsync("/api/v1/vault/scrubs/dev"))
+            Assert.Equal(HttpStatusCode.NotFound, again.StatusCode);
+    }
+
+    [Fact]
     public async Task A_finished_lease_is_scanned_agent_logs_are_redacted_and_other_files_wait_for_the_user()
     {
         using var h = await VaultHarness.CreateAsync();

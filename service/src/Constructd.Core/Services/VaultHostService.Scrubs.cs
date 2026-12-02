@@ -8,6 +8,12 @@ namespace Constructd.Core.Services;
 /// <summary>A file waiting for the user's keep/redact/delete, as <c>GET /vault/files</c> shows it.</summary>
 public sealed record VaultFileView(string Id, string Vm, string Path, IReadOnlyList<string> Names, string Type, long Size, long CreatedAt);
 
+/// <summary>
+/// The scrubs that wait on one VM, as <c>GET /vault/scrubs</c> shows them: how many, the secrets' names (never a value), and
+/// the time the oldest was queued. <paramref name="Delivered"/>: the VM fetched one already and has not answered yet.
+/// </summary>
+public sealed record VaultPendingScrubView(string Vm, int Count, IReadOnlyList<string> Names, long Since, bool Delivered);
+
 public sealed partial class VaultHostService
 {
     public const int MaxHits = 10000;
@@ -321,6 +327,45 @@ public sealed partial class VaultHostService
             await RecordAsync(vm.Owner, vm.Name, $"Some data may stay in the write-ahead log of {string.Join(", ", partial)} until that app checkpoints it.", true, ct).ConfigureAwait(false);
         if (failures.Count > 0)
             await RecordAsync(vm.Owner, vm.Name, $"Could not clean {string.Join(", ", failures)}.", true, ct).ConfigureAwait(false);
+    }
+
+    // ── pending scrubs ──────────────────────────────────────────────────────────
+
+    /// <summary>The cleanups and scrub jobs that wait for each of the owner's VMs (a VM that is off, locked or gone).</summary>
+    public async Task<IReadOnlyList<VaultPendingScrubView>> PendingScrubsAsync(string owner, CancellationToken ct)
+    {
+        var cleanups = await store.ListAsync<VaultCleanup>(owner, ct).ConfigureAwait(false);
+        var jobs = await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false);
+        var byVm = cleanups.Select(c => (c.Vm, Names: (IEnumerable<string>)[c.Copy.Name], At: c.DueAt, Delivered: false))
+            .Concat(jobs.Select(j => (j.Vm, Names: j.Items.Select(i => i.Name), At: j.CreatedAt, Delivered: j.DeliveredAt is not null)))
+            .GroupBy(x => x.Vm, StringComparer.OrdinalIgnoreCase);
+        return byVm.Select(g => new VaultPendingScrubView(g.First().Vm, g.Count(),
+                g.SelectMany(x => x.Names).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray(),
+                g.Min(x => x.At).ToUnixTimeMilliseconds(), g.Any(x => x.Delivered)))
+            .OrderBy(v => v.Vm, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    /// <summary>
+    /// <c>DELETE /vault/scrubs/{vm}</c>: forgets every scrub that waits for the VM (one the user removed, or will never start
+    /// again). Copies of those secrets may stay on that VM; the activity says so. 404 when none waits.
+    /// </summary>
+    public async Task<int> ForgetScrubsAsync(string owner, string vm, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        int forgotten;
+        try
+        {
+            var cleanups = (await store.ListAsync<VaultCleanup>(owner, ct).ConfigureAwait(false)).Where(c => Ownership.SameName(c.Vm, vm)).ToArray();
+            var jobs = (await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false)).Where(j => Ownership.SameName(j.Vm, vm)).ToArray();
+            forgotten = cleanups.Length + jobs.Length;
+            if (forgotten == 0) throw NotFound("No scrub waits for this VM.");
+            foreach (var cleanup in cleanups) await store.DeleteAsync<VaultCleanup>(cleanup.Id, ct).ConfigureAwait(false);
+            foreach (var job in jobs) await store.DeleteAsync<VaultScrubJob>(job.Id, ct).ConfigureAwait(false);
+        }
+        finally { gate.Release(); }
+
+        await RecordAsync(owner, vm, $"Forgot {forgotten} pending scrub{(forgotten == 1 ? "" : "s")}; copies of those secrets may stay on that VM.", true, ct).ConfigureAwait(false);
+        return forgotten;
     }
 
     // ── file decisions ──────────────────────────────────────────────────────────
