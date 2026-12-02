@@ -752,9 +752,26 @@ export interface paths {
             cookie?: never;
         };
         get: operations["GetDeviceSettings"];
-        /** @description Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS. */
+        /** @description Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS, desktop notifications from the VMs. */
         put: operations["SetDeviceSettings"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/device/log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Shows the agent's log file in the file manager of this device (selected in its folder where the platform can); 501 not-available where it has none. */
+        post: operations["OpenDeviceLog"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1043,6 +1060,23 @@ export interface paths {
         put?: never;
         /** @description Opens the VM: `t3` (the patched T3 Code desktop app Construct installed here, else T3 Code's pairing link in the browser), `vscode` (Remote-SSH), `ssh` (a terminal). With `threadId` (and `environmentId`, the VM's T3 environment) T3 Desktop opens on that thread (`threadOpened`); the web UI opens without it. */
         post: operations["OpenVm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/connections/{engine}/{vm}/console": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. 409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links. */
+        post: operations["OpenVmConsole"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1359,6 +1393,12 @@ export interface components {
             sshConfig: null | string;
             publicHost?: null | string;
         };
+        ConsoleOpenRequest: {
+            child?: null | string;
+        };
+        ConsoleOpenResult: {
+            url: string;
+        };
         ConvertRequest: {
             from?: null | string;
         };
@@ -1384,11 +1424,13 @@ export interface components {
             channel?: null | string;
             autoUpdate?: null | boolean;
             startWithOs?: null | boolean;
+            notifications?: null | boolean;
         };
         DeviceSettingsView: {
             channel: string;
             autoUpdate: boolean;
             startWithOs: null | boolean;
+            notifications: boolean;
         };
         DeviceView: {
             id: string;
@@ -3511,6 +3553,33 @@ export interface operations {
             };
         };
     };
+    OpenDeviceLog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
     GetDeviceSshKey: {
         parameters: {
             query?: never;
@@ -4145,6 +4214,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OpenResult"];
+                };
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
+    OpenVmConsole: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                engine: string;
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConsoleOpenRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConsoleOpenResult"];
                 };
             };
             /** @description An error. */
