@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { Agent, ChildVm, Profile, SettingsPatch, Upstream, UpstreamRepoFiles, Vm, VmSettings, VmUsage } from '../../backend/types';
+import type { Agent, ChildVm, Profile, ProfileConflict, SettingsPatch, Upstream, UpstreamRepoFiles, Vm, VmSettings, VmUsage } from '../../backend/types';
 import { activeJob, running, vmDot, vmWord, newer, vmUpdateTarget, warnedJob } from '../../model/vm';
 import { AGENTS, groupApplies, hwChange, swapSize } from '../../model/settings';
 import { profileError } from '../../model/profile';
 import { aliasWritten, proxySubmission, PROXY_URL_ERROR, UPSTREAM_SAYS } from '../../backend/api/map';
 import { Icon } from '../icons';
-import { Btn, Confirm, Dot, Field, Head, KV, NotYet, Page, Row, Sec, Seg, Switch, Table, Tabs, Tag, UpTag } from '../kit';
+import { Btn, Confirm, Dot, Field, Head, KV, NotYet, Page, Row, Sec, Seg, Select, Switch, Table, Tabs, Tag, UpTag } from '../kit';
 import { copy, na, useApp } from '../ctx';
 import { ActionButtons, JobBlock, MoveDiskRow, MovedNotes, NEEDS_RUNNING, PowerBtn, ReinstallConfirm, SignInBlock, SignInCards, VaultCards, WarnedBlock } from '../blocks';
 import { signInState } from '../../model/signin';
@@ -184,17 +184,20 @@ export function Projects({ vm }: { vm: Vm }) {
       )}
       <div class="line"><span>Synced {s.sync.when}</span><code>{s.sync.remote}</code>{s.sync.rev && <code>{s.sync.rev}</code>}</div>
       {s.problems.projects && <div class="line badc">{s.problems.projects}</div>}
+      {(s.conflicts?.length ?? 0) > 0 && (
+        <Sec title="Conflicts">{s.conflicts!.map(c => <ConflictPanel key={c.id} c={c} vm={vm} compact />)}</Sec>
+      )}
       <Sec>
         <Table
           cols={[{ h: 'Project' }, { h: 'Repos', cls: 'x m' }, { h: 'SDKs', cls: 'x m' }, { h: 'MCP', cls: 'x m' }, { h: na(s, 'project-on') ? '' : `On ${vm.name}`, cls: 'e' }]}
           rows={s.projects.map(p => [
-            <>{p.name}{p.conflict && <> <Tag>an agent is resolving this</Tag></>}</>, p.repos.length, Object.entries(p.sdks).map(e => e.join(' ')).join(', ') || '–', p.mcp.length || '–',
+            <>{p.name}{p.conflict && <> <Tag warn>{conflictWord(s.conflicts?.find(c => c.profile === p.name))}</Tag></>}</>, p.repos.length, Object.entries(p.sdks).map(e => e.join(' ')).join(', ') || '–', p.mcp.length || '–',
             na(s, 'project-on') ? '' : <span onClick={e => e.stopPropagation()}><Switch on={vm.projectsOn.includes(p.name)} onChange={on => be.setProjectOn(vm.id, p.name, on)} label={`${p.name} on ${vm.name}`} /></span>,
           ])}
           onRow={i => go({ page: 'project', arg: s.projects[i].name })}
         />
       </Sec>
-      <UpstreamRepos u={s.upstream ?? null} />
+      <UpstreamRepos u={s.upstream ?? null} vm={vm} />
     </Page>
   );
 }
@@ -209,7 +212,7 @@ function freeName(base: string, existing: Set<string>): string {
 }
 
 /** Remote upstream config repos (design 9.7): add/remove git URLs, import profiles, and check for updates. */
-function UpstreamRepos({ u }: { u: Upstream | null }) {
+function UpstreamRepos({ u, vm }: { u: Upstream | null; vm: Vm }) {
   const { s, be } = useApp();
   const [adding, setAdding] = useState(false);
   const [url, setUrl] = useState('');
@@ -418,6 +421,15 @@ function UpstreamRepos({ u }: { u: Upstream | null }) {
               <Confirm label="Remove" verb="Remove" onYes={() => void removeRepo(r.id)} />
             </Row>
             {issue && <div class="line"><span class="badc">{issue}</span></div>}
+            {r.files.filter(f => f.state === 'conflict' || f.state === 'waiting').map(f => {
+              const c = s.conflicts?.find(x => x.profile === f.profile);
+              return (
+                <div key={f.profile} class="upfile">
+                  <div class="line"><code>{f.path ?? f.profile}</code><Tag warn>{f.state}</Tag>{!c && <span class="d">{f.message ?? UPSTREAM_SAYS[f.state]}</span>}</div>
+                  {c && <ConflictPanel c={c} vm={vm} compact />}
+                </div>
+              );
+            })}
             {pushed[r.id] && <div class="line" role="status"><span class={pushed[r.id].ok ? 'okc' : 'badc'}>{pushed[r.id].text}</span></div>}
           </div>
         );
@@ -434,9 +446,95 @@ function ProjHead({ p, vm, cur }: { p: Profile; vm: Vm; cur: 'project' | 'file' 
   return (
     <>
       <Head title={p.name} back={() => go({ page: 'projects' })} acts={<>{!na(s, 'project-on') && <><span class="d">On {vm.name}</span><Switch on={vm.projectsOn.includes(p.name)} onChange={on => be.setProjectOn(vm.id, p.name, on)} label={`${p.name} on ${vm.name}`} /></>}{del}</>} />
-      {p.conflict && <div class="line"><Tag>an agent is resolving this</Tag></div>}
+      {s.conflicts?.filter(c => c.profile === p.name).map(c => <ConflictPanel key={c.id} c={c} vm={vm} />)}
+      {p.conflict && !s.conflicts?.some(c => c.profile === p.name) && <div class="line"><Tag warn>in conflict</Tag></div>}
       <Tabs items={[['project', 'Overview'], ['file', 'File']]} value={cur} onChange={t => go({ page: t, arg: p.name })} />
     </>
+  );
+}
+
+/** How a conflict stands in a list: what the agent on it is doing, else that it waits. */
+function conflictWord(c: ProfileConflict | undefined): string {
+  if (c?.dispatch?.state === 'running') return `resolving in ${c.dispatch.vm}`;
+  if (c?.dispatch?.state === 'failed') return 'conflict: the agent did not resolve it';
+  return 'conflict';
+}
+
+/**
+ * An open profile conflict: the fields in conflict, local, remote and the automatic merge side by side, and its
+ * resolution: by the agent of a running VM (this VM by default; another can be picked), or by hand: keep local, take
+ * remote, or edit the merge.
+ */
+function ConflictPanel({ c, vm, compact }: { c: ProfileConflict; vm?: Vm; compact?: boolean }) {
+  const { s, be, toast } = useApp();
+  const [open, setOpen] = useState(!compact);
+  const [edit, setEdit] = useState<string | null>(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const vms = s.vms.filter(v => running(v));
+  const [pick, setPick] = useState<string | null>(vm && running(vm) ? vm.id : null);
+  const d = c.dispatch;
+  const resolving = d?.state === 'running';
+  const resolve = (profile: Record<string, unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    void be.resolveConflict(c.id, profile).then(r => {
+      setBusy(false);
+      if (r.ok) { setEdit(null); setErr(''); toast(r.text); } else setErr(r.text);
+    });
+  };
+  const submit = () => {
+    if (edit === null) return;
+    let o: unknown;
+    try { o = JSON.parse(edit); } catch (e) { setErr(`Not valid JSON: ${(e as Error).message}`); return; }
+    const bad = profileError(o);
+    if (bad) { setErr(bad); return; }
+    if ((o as { name?: unknown }).name !== c.profile) { setErr(`The name stays ${c.profile}`); return; }
+    resolve(o as Record<string, unknown>);
+  };
+  const json = (v: Record<string, unknown> | null) => (v ? JSON.stringify(v, null, 2) : 'null');
+  return (
+    <div class="conflict" role="group" aria-label={`Conflict in ${c.profile}`}>
+      <div class="line">
+        <b>{c.profile}</b><span class="d">conflict in</span>{c.fields.map(f => <Tag warn>{f}</Tag>)}
+        <span class="grow" />
+        <Btn sm onClick={() => setOpen(!open)}>{open ? 'Hide sides' : 'Show sides'}</Btn>
+      </div>
+      {d && (
+        <div class="line" role="status">
+          {d.state === 'running' ? <><Dot s="busy" /><span>Resolving in {d.vm}…</span></>
+            : d.state === 'resolved' ? <span class="okc">{d.message ?? `Resolved in ${d.vm}`}</span>
+            : d.state === 'failed' ? <span class="badc">{d.message ?? `The agent in ${d.vm} did not resolve it`}</span>
+            : <span class="d">{d.message ?? `An agent in ${d.vm} works on it`}</span>}
+        </div>
+      )}
+      {open && (
+        <div class="sides">
+          <div><div class="side-h">Local{c.ours === null && <span class="d"> (deleted)</span>}</div><JsonView text={json(c.ours)} /></div>
+          <div><div class="side-h">Remote{c.theirs === null && <span class="d"> (deleted)</span>}</div><JsonView text={json(c.theirs)} /></div>
+          <div><div class="side-h">Auto-merged</div><JsonView text={json(c.merged)} /></div>
+        </div>
+      )}
+      {err && <div class="blk bad row"><Icon n="x" /><span>{err}</span></div>}
+      {edit !== null ? (
+        <>
+          <textarea class="code edit" spellcheck={false} aria-label={`Resolved ${c.profile} JSON`} value={edit} onInput={e => setEdit(e.currentTarget.value)}
+            rows={Math.max(10, edit.split('\n').length + 1)} />
+          <div class="line"><span class="grow" /><Btn sm onClick={() => { setEdit(null); setErr(''); }}>Cancel</Btn><Btn sm kind="pri" disabled={busy} onClick={submit}>Resolve</Btn></div>
+        </>
+      ) : (
+        <div class="line wrap">
+          {vms.length > 1 && <Select value={pick} opts={vms.map(v => ({ value: v.id, label: v.name }))} onChange={setPick} label="VM to resolve in" none="Any running VM" />}
+          <Btn sm icon="fix" disabled={resolving || vms.length === 0} title={vms.length === 0 ? 'No VM is running' : undefined}
+            onClick={() => be.dispatchConflict(c.id, pick ?? undefined)}>
+            {resolving ? `Resolving in ${d!.vm}…` : d?.state === 'failed' ? 'Retry with agent' : 'Resolve with agent'}
+          </Btn>
+          <Btn sm disabled={!c.ours || busy || resolving} onClick={() => c.ours && resolve(c.ours)}>Keep local</Btn>
+          <Btn sm disabled={!c.theirs || busy || resolving} onClick={() => c.theirs && resolve(c.theirs)}>Take remote</Btn>
+          <Btn sm icon="edit" disabled={busy || resolving} onClick={() => { setErr(''); setEdit(json(c.merged ?? c.ours ?? c.theirs ?? { name: c.profile })); }}>Edit &amp; resolve</Btn>
+        </div>
+      )}
+    </div>
   );
 }
 

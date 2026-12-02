@@ -1,7 +1,7 @@
 import type { components as E } from '../generated/engine';
 import type { components as A } from '../generated/agent';
 import { AGENTS, agentSwitches, DEFAULT_AGENTS } from '../../model/settings';
-import type { Agent, Backup, Device, Everything, Forward, Host, HostJob, HostUpdate, HostUser, HostVm, HostVmAdmin, Job, JobKind, Lease, PhoneApprover, Power, Profile, Repair, RepairMessage, Secret, SettingsPatch, State, Upgrade, Upstream, VaultEvent, VaultFile, VaultRequest, Vm, VmSettings, VmUsage, WinGuest, WinKey } from '../types';
+import type { Agent, Backup, ConflictDispatch, Device, Everything, Forward, Host, HostJob, HostUpdate, HostUser, HostVm, HostVmAdmin, Job, JobKind, Lease, PhoneApprover, Power, Profile, ProfileConflict, Repair, RepairMessage, Secret, SettingsPatch, State, Upgrade, Upstream, VaultEvent, VaultFile, VaultRequest, Vm, VmSettings, VmUsage, WinGuest, WinKey } from '../types';
 
 /* From what the agent and the engines report to the pieces of `State`. Pure functions, no I/O: each takes
    the responses it needs and leaves out what they do not say. */
@@ -31,6 +31,8 @@ export type ApprovalItem = A['schemas']['VaultApprovalItem'];
 export type EntryRequestItem = A['schemas']['VaultEntryRequestItem'];
 export type VaultFileItem = A['schemas']['VaultFileItem'];
 export type ProfileResponse = E['schemas']['ProfileResponse'];
+export type ProfileConflictResponse = E['schemas']['ProfileConflictResponse'];
+export type ConflictDispatchStatus = A['schemas']['ConflictDispatchStatus'];
 export type DesiredResponse = E['schemas']['VmDesiredStateResponse'];
 export type DesiredState = E['schemas']['VmDesiredState'];
 export type ProvisionSettings = E['schemas']['ProvisionSettings'];
@@ -850,6 +852,22 @@ export function toEntryRequest(r: EntryRequestItem, vmId: string): VaultRequest 
 const arr = (v: unknown) => (Array.isArray(v) ? v : []);
 
 /** A profile document as the screens show it; `doc` keeps the document itself for the editor. */
+const DISPATCH_STATES: readonly ConflictDispatch['state'][] = ['running', 'resolved', 'failed', 'skipped'];
+
+/** A JSON object side of a conflict; anything else (a deletion, a missing side) is null. */
+const side = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null);
+
+/** What the agent says about a dispatch, with the host's name for its engine id. */
+export function toDispatch(d: ConflictDispatchStatus, hostName: (engine: string) => string): ConflictDispatch {
+  const state = DISPATCH_STATES.includes(d.state as ConflictDispatch['state']) ? d.state as ConflictDispatch['state'] : 'failed';
+  return { state, vm: d.vm, host: hostName(d.engine), message: d.message ?? null, automatic: d.automatic };
+}
+
+/** An open conflict as the engine lists it, with the latest dispatch of it this device started. */
+export function toConflict(c: ProfileConflictResponse, dispatch: ConflictDispatch | null): ProfileConflict {
+  return { id: c.id, profile: c.profile, fields: c.fields ?? [], base: side(c.base), ours: side(c.ours), theirs: side(c.theirs), merged: side(c.merged), dispatch };
+}
+
 export function toProfile(r: ProfileResponse, conflict: boolean): Profile {
   const d = (r.profile ?? {}) as Loose;
   const sdks = d.sdks && typeof d.sdks === 'object' && !Array.isArray(d.sdks) ? d.sdks as Loose : {};

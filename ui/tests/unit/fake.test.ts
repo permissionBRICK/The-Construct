@@ -8,6 +8,25 @@ afterEach(() => vi.useRealTimers());
 const run = (ms: number) => vi.advanceTimersByTime(ms);
 
 describe('FakeBackend', () => {
+  it('resolves a profile conflict with an agent in a VM, or by hand', async () => {
+    const be = new FakeBackend({ scene: 'upstream', tick: 10 });
+    const c = be.snapshot().conflicts![0];
+    expect(c).toMatchObject({ profile: 'webshop', fields: ['sdks.node'], dispatch: null });
+    be.dispatchConflict(c.id, 'atlas');
+    expect(be.snapshot().conflicts![0].dispatch).toMatchObject({ state: 'running', vm: 'atlas' });
+    run(40);
+    await Promise.resolve();
+    expect(be.snapshot().conflicts).toEqual([]);
+    expect(be.snapshot().projects.find(p => p.name === 'webshop')!.conflict).toBe(false);
+    expect(be.snapshot().upstream!.repos[0].files[0].state).toBe('merged');
+
+    const other = new FakeBackend({ scene: 'upstream', timers: false });
+    const open = other.snapshot().conflicts![0];
+    expect(await other.resolveConflict(open.id, open.theirs!)).toEqual({ ok: true, text: 'Resolved' });
+    expect(other.snapshot().projects.find(p => p.name === 'webshop')!.sdks.node).toBe('20');
+    expect(await other.resolveConflict(open.id, open.theirs!)).toEqual({ ok: true, text: 'Already resolved elsewhere' });
+  });
+
   it('builds every scene without throwing', () => {
     for (const scene of SCENES) expect(() => new FakeBackend({ scene, timers: false }).snapshot()).not.toThrow();
   });

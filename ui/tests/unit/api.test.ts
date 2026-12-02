@@ -1278,6 +1278,92 @@ describe('ApiBackend profiles', () => {
     expect(await be.saveProfile('web', doc('web'), 6)).toEqual({ ok: false, changed: false, text: 'repos[0].url is missing' });
   });
 
+  it('keeps the open conflicts with both sides and what the agent started on each did', async () => {
+    const { be, on, p, settle } = profileWorld();
+    on('GET', `${p}/profile-conflicts`, { json: [{ id: 'conflict:c1', profile: 'tools', profileRevision: 2, fields: ['repos'],
+      base: doc('tools'), ours: { ...doc('tools'), repos: [] }, theirs: doc('tools'), merged: doc('tools') }] });
+    on('GET', '/api/profiles/conflicts/status', { json: [{ id: 'conflict:c1', profile: 'tools', engine: E1, vm: 'harbor', state: 'failed',
+      message: 'The agent in harbor wrote no resolution (exit 1).', startedAt: '2026-11-21T14:00:00Z', finishedAt: '2026-11-21T14:01:00Z', automatic: true }] });
+    await be.start();
+    await settle();
+    const c = be.snapshot().conflicts!;
+    expect(c).toHaveLength(1);
+    expect(c[0]).toMatchObject({ id: 'conflict:c1', profile: 'tools', fields: ['repos'], ours: { repos: [] }, theirs: { name: 'tools' }, merged: { name: 'tools' } });
+    expect(c[0].dispatch).toEqual({ state: 'failed', vm: 'harbor', host: 'orchard', message: 'The agent in harbor wrote no resolution (exit 1).', automatic: true });
+  });
+
+  it('syncs through the agent, then reads profiles, conflicts and the upstream repos again', async () => {
+    const { be, calls, on, settle } = profileWorld();
+    await be.start();
+    await settle();
+    on('POST', '/api/profiles/sync', { json: { syncedVms: 1, updated: 2, conflicts: 1, errors: [] } });
+    const reads = (path: string) => calls.filter(c => c.method === 'GET' && c.path.endsWith(path)).length;
+    const [profiles, upstream, statuses] = [reads('/api/v1/profiles'), reads('/api/upstream'), reads('/api/profiles/conflicts/status')];
+    be.syncProjects();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toContain('/api/profiles/sync');
+    expect(be.snapshot().notice?.text).toBe('Synced profiles; 1 conflict open');
+    expect(reads('/api/v1/profiles')).toBeGreaterThan(profiles);
+    expect(reads('/api/upstream')).toBeGreaterThan(upstream);
+    expect(reads('/api/profiles/conflicts/status')).toBeGreaterThan(statuses);
+
+    on('POST', '/api/profiles/sync', { json: { syncedVms: 1, updated: 0, conflicts: 0, errors: ['lab-vm: broken.json is not a valid profile; it is skipped until it is.', 'other'] } });
+    be.syncProjects();
+    await settle();
+    expect(be.snapshot().notice?.text).toBe('Synced profiles; lab-vm: broken.json is not a valid profile; it is skipped until it is. (and 1 more)');
+
+    on('POST', '/api/profiles/sync', { status: 409, json: { title: 'No store', status: 409, code: 'no-store' } });
+    be.syncProjects();
+    await settle();
+    expect(be.snapshot().notice?.text).toMatch(/^Sync failed: /);
+  });
+
+  it('starts an agent in the chosen VM and follows it to the resolution', async () => {
+    const { be, calls, on, p, settle } = profileWorld();
+    await be.start();
+    await settle();
+    const atlas = be.snapshot().vms.find(v => v.name === 'atlas')!;
+    const running = { id: 'c1', profile: 'tools', engine: E1, vm: 'atlas', state: 'running', message: null, startedAt: '2026-11-21T14:00:00Z', finishedAt: null, automatic: false };
+    on('POST', '/api/profiles/conflicts/c1/dispatch', { status: 202, json: running });
+    be.dispatchConflict('c1', atlas.id);
+    await settle();
+    expect(posts(calls).at(-1)).toMatchObject({ path: '/api/profiles/conflicts/c1/dispatch', body: { engineId: E1, vmName: 'atlas' } });
+    expect(be.snapshot().conflicts![0].dispatch).toMatchObject({ state: 'running', vm: 'atlas', host: 'orchard' });
+
+    // The agent resolved it: the profiles event brings the status and the closed conflict.
+    on('GET', '/api/profiles/conflicts/status', { json: [{ ...running, state: 'resolved', message: 'Resolved by the agent in atlas.', finishedAt: '2026-11-21T14:02:00Z' }] });
+    on('GET', `${p}/profile-conflicts`, { json: [] });
+    be.onEvent('profiles', { seq: 9, type: 'profiles', engine: null, data: { conflict: 'c1', state: 'resolved' } });
+    await settle();
+    expect(be.snapshot().conflicts).toEqual([]);
+    expect(be.snapshot().projects.find(x => x.name === 'tools')!.conflict).toBe(false);
+
+    // Without a VM the device picks one; a refusal is the notice.
+    on('POST', '/api/profiles/conflicts/c1/dispatch', { status: 409, json: { title: 'No running primary VM is reachable', status: 409, code: 'no-running-vm' } });
+    be.dispatchConflict('c1');
+    await settle();
+    expect(posts(calls).at(-1)).toMatchObject({ path: '/api/profiles/conflicts/c1/dispatch', body: {} });
+    expect(be.snapshot().notice?.text).toBeTruthy();
+  });
+
+  it('resolves a conflict by hand at the store\'s engine and reads the profiles again', async () => {
+    const { be, calls, on, p, settle } = profileWorld();
+    await be.start();
+    await settle();
+    on('POST', `${p}/profile-conflicts/c1/resolve`, { json: { status: 'written', revision: 3, file: '{}', conflictId: null, fields: null } });
+    const reads = calls.filter(c => c.path.endsWith('/api/v1/profiles')).length;
+    expect(await be.resolveConflict('c1', doc('tools'))).toEqual({ ok: true, text: 'Resolved' });
+    expect(posts(calls).at(-1)).toMatchObject({ path: `${p}/profile-conflicts/c1/resolve`, body: { profile: doc('tools') } });
+    expect(calls.filter(c => c.path.endsWith('/api/v1/profiles')).length).toBeGreaterThan(reads);
+
+    on('POST', `${p}/profile-conflicts/c1/resolve`, { json: { status: 'recomputed', revision: null, file: null, conflictId: 'c9', fields: null } });
+    expect(await be.resolveConflict('c1', doc('tools'))).toEqual({ ok: false, changed: true, text: 'tools changed meanwhile; it is in conflict again' });
+    on('POST', `${p}/profile-conflicts/c1/resolve`, { json: { status: 'closed', revision: null, file: null, conflictId: null, fields: null } });
+    expect(await be.resolveConflict('c1', doc('tools'))).toEqual({ ok: true, text: 'Already resolved elsewhere' });
+    on('POST', `${p}/profile-conflicts/c1/resolve`, { status: 400, json: { title: 'invalid-profile', status: 400, code: 'invalid-profile', detail: 'repos[0].url is missing' } });
+    expect(await be.resolveConflict('c1', doc('tools'))).toEqual({ ok: false, changed: false, text: 'repos[0].url is missing' });
+  });
+
   it('keeps a failing profile route to the projects page', async () => {
     const { be, on, p } = profileWorld();
     on('GET', `${p}/profiles`, { status: 403, json: { title: 'devices-only', status: 403, code: 'devices-only' } });
