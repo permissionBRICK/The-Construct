@@ -189,6 +189,26 @@ public sealed class UpgradeTests
         await rig.EngineStepAsync();
     }
 
+    [Theory]
+    [InlineData("win32", "Windows error 5: Access is denied.")]
+    [InlineData("invalid", "InvalidOperationException: No process is associated with this object.")]
+    [InlineData("other", "NotSupportedException: odd")]
+    public async Task An_engine_step_that_throws_shows_its_error_instead_of_going_back_to_Continue(string kind, string expected)
+    {
+        await using var rig = await UpgradeRig.CreateAsync(SingleVm);
+        rig.Agent.Host.Upgrade.EngineInstaller = _ => throw (kind switch
+        {
+            "win32" => new System.ComponentModel.Win32Exception(5, "Access is denied."),
+            "invalid" => new InvalidOperationException("No process is associated with this object."),
+            _ => (Exception)new NotSupportedException("odd"),
+        });
+        await rig.Agent.PostAsync("api/upgrade/engine", null, HttpStatusCode.Accepted);
+        await rig.Agent.Host.Upgrade.Work;
+        var view = await rig.Agent.GetAsync("api/upgrade");
+        Assert.Contains(expected, view["error"]?.GetValue<string>() ?? "", StringComparison.Ordinal);
+        Assert.Equal("todo", view["steps"]![0]!["state"]!.GetValue<string>());
+    }
+
     [Fact]
     public async Task A_single_local_VM_install_arrives_whole_and_a_second_run_changes_nothing()
     {

@@ -28,11 +28,17 @@ internal static class Program
             return 1;
         }
 
+        // The elevated part of the engine setup (LocalEngineSetup): nothing of the tray, no mutex, no state.
+        if (args.FirstOrDefault() == Construct.Agent.Engines.EngineInstallArgs.Command) return InstallEngine(args);
+
         var executable = Environment.ProcessPath!;
         var dataDirectory = AgentOptions.DefaultDataDirectory();
         var install = new AgentInstall(dataDirectory, "construct-agent.exe");
         var running = install.RunningVersion(executable, AgentOptions.CurrentVersion);
-        var upgrade = new WindowsUpgradePlatform(Path.Combine(dataDirectory, "legacy_known_hosts"));
+        var upgrade = new WindowsUpgradePlatform(Path.Combine(dataDirectory, "legacy_known_hosts"))
+        {
+            Log = line => ShellLog.Note(Path.Combine(dataDirectory, "shell.log"), "engine: " + line),
+        };
         var platformOptions = new AgentOptions { DataDirectory = dataDirectory, UiDirectory = AgentOptions.DefaultUiDirectory(), Upgrade = upgrade };
         var background = args.Contains("--background");
         var command = args.FirstOrDefault(a => a is "repair" or "version" or "open" or "convert");
@@ -106,6 +112,22 @@ internal static class Program
         {
             mutex.ReleaseMutex();
         }
+    }
+
+    /// <summary>
+    /// <c>construct-agent.exe install-engine --zip ... --sha256 ... --token-file ... --result-file ... --log ...
+    /// --admin-user ... --channel ... [--bootstrap-key ...]</c>, started elevated by the agent itself.
+    /// </summary>
+    internal static int InstallEngine(string[] args)
+    {
+        if (Construct.Agent.Engines.EngineInstallArgs.Parse(args, out var error) is not { } parsed)
+        {
+            ParentConsole.Attach();
+            Console.Error.WriteLine("install-engine: " + error);
+            return 2;
+        }
+
+        return Construct.Agent.Engines.EngineInstallCommand.RunAsync(parsed, new WindowsEngineInstall(), CancellationToken.None).GetAwaiter().GetResult();
     }
 
     /// <summary>The surfaces <c>--open</c> names (<c>pop</c>, <c>win</c>), in order.</summary>

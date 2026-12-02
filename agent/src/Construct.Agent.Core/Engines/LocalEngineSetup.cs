@@ -1,6 +1,5 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Construct.Agent.Device;
@@ -18,7 +17,7 @@ public sealed record EngineSetupView(bool Available, string State, string? Messa
 /// <summary>
 /// The engine on this PC (5.3), set up the same way for a first run and for the one-time upgrade's engine step:
 /// the host package from this device's channel, checked against the manifest's SHA-256, installed by
-/// <c>Install-ConstructHost.ps1 -Solo</c> with one elevation prompt, unattended and without a window: what the
+/// <c>Install-ConstructHost.ps1 -Solo</c> with one elevation prompt (this agent's own <c>install-engine</c>), unattended: what the
 /// installer prints goes to <c>engine-install.log</c>, its outcome to <c>engine-install.json</c> (done, failed
 /// with the reason, or restart). The installer writes the user's admin token into a file only this user can
 /// read; it is taken into the state (protected) and deleted. Nothing restarts Windows but <see cref="RestartAsync"/>,
@@ -56,6 +55,9 @@ public sealed class LocalEngineSetup : IDisposable
 
     /// <summary>Replaces download and installer with a function that leaves the token file and returns its path; the upgrade's tests use it.</summary>
     public Func<CancellationToken, Task<string>>? Installer { get; set; }
+
+    /// <summary>The program run elevated as <c>install-engine</c> (<see cref="EngineInstallCommand"/>): this agent's own executable.</summary>
+    public string AgentExecutable { get; set; } = Environment.ProcessPath ?? "construct-agent.exe";
 
     /// <summary>Sees each change of the progress; tests record it.</summary>
     public Action<StepProgress>? Progressed { get; set; }
@@ -270,7 +272,16 @@ public sealed class LocalEngineSetup : IDisposable
         lock (_gate) { _state = state; _message = message; _engine = engine; }
     }
 
-    private static string Reason(Exception ex) => ex is AgentFailure ? ex.Message : $"Setting up the engine failed ({ex.GetType().Name}); retry.";
+    /// <summary>The reason the view shows: a declined prompt in plain words, and otherwise what actually went wrong.</summary>
+    internal static string Reason(Exception ex) => ex switch
+    {
+        AgentFailure => ex.Message,
+        System.ComponentModel.Win32Exception { NativeErrorCode: 1223 } => "The administrator prompt was declined; the engine was not installed.",
+        System.ComponentModel.Win32Exception win32 => $"Setting up the engine failed (Windows error {win32.NativeErrorCode}: {OneLine(win32.Message)}); retry.",
+        _ => $"Setting up the engine failed ({ex.GetType().Name}: {OneLine(ex.Message)}); retry.",
+    };
+
+    private static string OneLine(string text) => text.Split('\n', 2)[0].Trim();
 
     /// <summary>Restarts Windows, at the user's click, when the installer said Hyper-V needs it.</summary>
     public async Task RestartAsync(CancellationToken ct)
@@ -361,13 +372,8 @@ public sealed class LocalEngineSetup : IDisposable
 
             File.Delete(ResultFile);
             File.Delete(LogFile);
-            var payload = new JsonObject
-            {
-                ["zip"] = zip, ["sha256"] = sha.ToLowerInvariant(), ["tokenFile"] = TokenFile, ["resultFile"] = ResultFile, ["log"] = LogFile,
-                ["adminUser"] = Environment.UserDomainName + "\\" + Environment.UserName, ["bootstrapKeyPath"] = bootstrapKey ?? "",
-                // The engine updates on the device's channel (F17).
-                ["channel"] = channel,
-            };
+            var install = new EngineInstallArgs(zip, sha.ToLowerInvariant(), TokenFile, ResultFile, LogFile,
+                Environment.UserDomainName + "\\" + Environment.UserName, channel, bootstrapKey);
             Report(Downloaded, "Installing");
             int exit;
             using (var follow = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -375,7 +381,8 @@ public sealed class LocalEngineSetup : IDisposable
                 var log = FollowLogAsync(follow.Token);
                 try
                 {
-                    exit = await _platform.RunElevatedAsync("powershell.exe", ElevatedArguments(payload), ct).ConfigureAwait(false);
+                    // The agent's own executable, elevated, with short explicit arguments (EngineInstallCommand).
+                    exit = await _platform.RunElevatedAsync(AgentExecutable, install.ToArguments(), ct).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -417,89 +424,4 @@ public sealed class LocalEngineSetup : IDisposable
                     : $"The engine installer ended with exit code {exit}; see engine-install.log in the agent's folder.");
         }
     }
-
-    /// <summary>
-    /// PowerShell's arguments for the elevated run: hidden, never asking (<c>-NonInteractive</c> makes any prompt fail
-    /// instead of waiting), and the script itself on the command line (<c>-EncodedCommand</c>) with its values as inert
-    /// base64 inside it, so no file this user can write is run elevated.
-    /// </summary>
-    public static IReadOnlyList<string> ElevatedArguments(JsonObject payload)
-    {
-        var values = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.ToJsonString()));
-        var script = ElevatedScript.Replace("__PAYLOAD__", values, StringComparison.Ordinal);
-        return ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script))];
-    }
-
-    /// <summary>
-    /// The elevated part. It opens the package once, denying writes, checks the hash on that handle and unpacks from it,
-    /// into <c>%ProgramData%\Construct\host</c>, which it first makes writable by SYSTEM and Administrators only (as is
-    /// <c>%ProgramData%\Construct</c>), and runs the solo install unattended. Its output goes to the log, its outcome to
-    /// the result file; an error of its own is written there as <c>failed</c> when the installer wrote nothing.
-    /// </summary>
-    private const string ElevatedScript = """
-        $ErrorActionPreference = 'Stop'
-        $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PAYLOAD__')) | ConvertFrom-Json
-        function Write-Result([string]$Result, [string]$Message) {
-            $json = [ordered]@{ result = $Result; message = $Message } | ConvertTo-Json -Compress
-            [IO.File]::WriteAllText($p.resultFile, $json, (New-Object Text.UTF8Encoding($false)))
-        }
-        function Protect-Directory([string]$Path) {
-            # A junction (anyone may create one under ProgramData) would put the tree under a parent this user controls.
-            $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-            if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$Path is a link; remove it, then retry." }
-            if (-not $item) { New-Item -ItemType Directory -Path $Path | Out-Null }
-            $acl = New-Object Security.AccessControl.DirectorySecurity
-            $acl.SetAccessRuleProtection($true, $false)
-            $admins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
-            foreach ($rule in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
-                $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $rule[0]), $rule[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
-            }
-            $acl.SetOwner($admins)
-            Set-Acl -LiteralPath $Path -AclObject $acl
-        }
-        try {
-            $root = Join-Path $env:ProgramData 'Construct'
-            $dir = Join-Path $root 'host'
-            Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-            $stream = [IO.File]::Open($p.zip, 'Open', 'Read', 'Read')
-            try {
-                $sha = [Security.Cryptography.SHA256]::Create()
-                $hash = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
-                if ($hash -ne $p.sha256) { throw 'The host package changed after it was checked.' }
-                Protect-Directory $root
-                $old = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
-                if ($old -and ($old.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$dir is a link; remove it, then retry." }
-                if ($old) {
-                    $svc = Get-Service -Name 'constructd' -ErrorAction SilentlyContinue
-                    if ($svc -and $svc.Status -ne 'Stopped') {
-                        Stop-Service -Name 'constructd' -Force
-                        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
-                    }
-                    for ($try = 1; $try -le 10; $try++) {
-                        try { Remove-Item -LiteralPath $dir -Recurse -Force; break }
-                        catch { if ($try -eq 10) { throw }; Start-Sleep -Milliseconds 500 }
-                    }
-                }
-                Protect-Directory $dir
-                $stream.Position = 0
-                $archive = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Read, $true)
-                try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive, $dir) } finally { $archive.Dispose() }
-            } finally { $stream.Dispose() }
-            $installer = Join-Path $dir 'scripts\service\host\Install-ConstructHost.ps1'
-            $arguments = @{ Solo = $true; SkipIsoBuild = $true; TokenFile = $p.tokenFile; ResultFile = $p.resultFile; AdminUser = $p.adminUser
-                            ScriptsDir = (Join-Path $dir 'scripts'); PublishDir = (Join-Path $dir 'service') }
-            if ($p.bootstrapKeyPath) { $arguments.BootstrapKeyPath = $p.bootstrapKeyPath }
-            # An installer from before the channel setting has no -Channel.
-            if ($p.channel -and (Get-Command -Name $installer).Parameters.ContainsKey('Channel')) { $arguments.Channel = $p.channel }
-            $global:LASTEXITCODE = 0
-            & $installer @arguments *>&1 | Out-File -LiteralPath $p.log -Encoding utf8
-            $code = $LASTEXITCODE
-            if (-not (Test-Path -LiteralPath $p.resultFile)) { Write-Result 'failed' "The installer ended with exit code $code and no result." }
-            exit $code
-        } catch {
-            try { ($_ | Out-String) | Out-File -LiteralPath $p.log -Append -Encoding utf8 } catch { }
-            if (-not (Test-Path -LiteralPath $p.resultFile)) { Write-Result 'failed' (($_.Exception.Message -split "`r?`n")[0]) }
-            exit 1
-        }
-        """;
 }

@@ -571,9 +571,18 @@ public sealed class UpgradeService
                 {
                     lock (_gate) _error = failure.Message;
                 }
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    lock (_gate) _error = $"The step '{step}' failed (Windows error {ex.NativeErrorCode}: {OneLine(ex.Message)}); retry.";
+                }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or InvalidDataException or UnauthorizedAccessException or TaskCanceledException)
                 {
                     lock (_gate) _error = $"The step '{step}' failed ({ex.GetType().Name}); retry.";
+                }
+                catch (Exception ex)
+                {
+                    // Anything else (InvalidOperationException, a bug): still shown, never a silent way back to Continue.
+                    lock (_gate) _error = $"The step '{step}' failed ({ex.GetType().Name}: {OneLine(ex.Message)}); retry.";
                 }
                 finally
                 {
@@ -586,4 +595,6 @@ public sealed class UpgradeService
         _agent.Events.Publish("upgrade");
         return View();
     }
+
+    private static string OneLine(string text) => text.Split('\n', 2)[0].Trim();
 }
