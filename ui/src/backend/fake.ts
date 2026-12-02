@@ -1000,10 +1000,10 @@ export class FakeBackend implements Backend {
     if (!a) {
       a = {
         overrides: child ? null : {
-          allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeHours: null, allowNeverLifetime: null, allowSharing: null,
+          allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeHours: null, maxChildLifetimeSeconds: null, allowNeverLifetime: null, allowSharing: null,
           effective: { allowChildCreation: true, maxRetainedChildren: 3, maxChildLifetimeHours: 72, allowNeverLifetime: false, allowSharing: true },
         },
-        network: child ? null : { address: '', gateway: '', dns: [], maySetAddress: true, pending: false, appliesOn: 'restart' },
+        network: child ? null : { address: '', applied: '192.0.2.40', gateway: '', dns: [], maySetAddress: true, pending: false, appliesOn: 'restart' },
         memoryFloor: child ? null : { minimumGb: null, effectiveMb: 2048, source: 'host', mayEdit: true },
         nested: child ? null : { desired: false, current: false, pending: false, selectable: true, appliesOn: 'restart' },
         idle: { timeoutMinutes: 60, action: 'save', maxTimeoutMinutes: 1440, forced: false },
@@ -1016,7 +1016,7 @@ export class FakeBackend implements Backend {
 
   async saveHostVmAdmin(hostId: string, vm: string, patch: HostVmAdminPatch): Promise<HostVmAdmin> {
     const a = await this.hostVmAdmin(hostId, vm);
-    if (patch.part === 'overrides' && a.overrides) Object.assign(a.overrides, patch.value ?? { allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeHours: null, allowNeverLifetime: null, allowSharing: null });
+    if (patch.part === 'overrides' && a.overrides) Object.assign(a.overrides, patch.value ?? { allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeHours: null, maxChildLifetimeSeconds: null, allowNeverLifetime: null, allowSharing: null });
     if (patch.part === 'network' && a.network) Object.assign(a.network, patch.value, { pending: true });
     if (patch.part === 'memoryFloor' && a.memoryFloor) a.memoryFloor.minimumGb = patch.value;
     if (patch.part === 'nested' && a.nested) Object.assign(a.nested, { desired: patch.value, pending: patch.value !== a.nested.current });

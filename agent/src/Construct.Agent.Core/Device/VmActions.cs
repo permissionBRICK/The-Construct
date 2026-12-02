@@ -14,9 +14,6 @@ public sealed record OpenResult(string What, string Alias, string? Kind = null, 
 
 public sealed record ShareView(string Unc, string? Letter);
 
-/// <summary>The console link that opened in the browser; it carries a one-time ticket in its fragment.</summary>
-public sealed record ConsoleOpenResult(string Url);
-
 /// <summary>
 /// A one-time T3 Code pairing link for T3 Desktop (11.4): <c>pairUrl</c> (the forwarded one), every link the VM
 /// offers in its order, and the scope set it carries (<c>administrative</c> on Construct's T3 build, else <c>standard</c>).
@@ -271,11 +268,13 @@ public sealed partial class VmActions(VmLinks links, IDevicePlatform platform)
     /// <summary>
     /// Opens the browser console of the user's own primary VM <paramref name="vm"/>, or of its child <paramref name="child"/>:
     /// the VM's console gateway is checked and installed on first use (<c>console-ensure</c>), a fresh viewer link is minted
-    /// there (<c>construct vm console &lt;self|child&gt; --web</c>, which exposes the viewer to this device), and once the link's
-    /// forward answers here it opens in the browser. A forward that does not open is closed on the VM and the link minted
-    /// once more. Raw output of the VM never reaches an error: it can hold a ticket.
+    /// there (<c>console-mint</c>: <c>construct vm console &lt;self|child&gt; --web</c>, which exposes the viewer to this
+    /// device), and once the link's forward answers here it opens in the browser. A forward that does not open is closed on
+    /// the VM and the link minted once more. Whatever fails after that (a second timeout, a cancel, the browser) closes the
+    /// console forwards this call created, never one it reused. The link carries a reusable ticket, so it is not returned.
+    /// Raw output of the VM never reaches an error: it can hold a ticket.
     /// </summary>
-    public async Task<ConsoleOpenResult> OpenConsoleAsync(string engine, string vm, string? child, CancellationToken ct)
+    public async Task OpenConsoleAsync(string engine, string vm, string? child, CancellationToken ct)
     {
         if (child is not null && !VmNamePattern().IsMatch(child)) throw new AgentFailure(400, "invalid-request", "Not a VM name.");
         links.Target(engine, vm);
@@ -284,27 +283,86 @@ public sealed partial class VmActions(VmLinks links, IDevicePlatform platform)
         var gateway = EnsureOutcome(ensured.Stdout);
         if (ensured.Code != 0 || gateway is not ("ready" or "installed")) throw ConsoleFailure("ensure", ensured);
 
-        var mint = $"construct vm console {child ?? "self"} --web\n";
-        for (var attempt = 0; attempt < 2; attempt++)
+        var mint = GuestScripts.Render("console-mint", new Dictionary<string, string> { ["target"] = child ?? "self" });
+        var created = new HashSet<string>(StringComparer.Ordinal);
+        try
         {
-            var minted = await ssh.RunRemoteScriptAsync(mint, TimeSpan.FromSeconds(90), ct).ConfigureAwait(false);
-            if (minted.Code != 0) throw ConsoleFailure("mint", minted);
-            var link = ParseConsoleLink(minted.Stdout);
-            if (await ForwardAnswersAsync(link, ct).ConfigureAwait(false))
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                await platform.OpenAsync(link.AbsoluteUri, ct).ConfigureAwait(false);
-                return new ConsoleOpenResult(link.AbsoluteUri);
+                var minted = await ssh.RunRemoteScriptAsync(mint, TimeSpan.FromSeconds(90), ct).ConfigureAwait(false);
+                var forwards = ConsoleForwards(minted.Stderr);
+                created.UnionWith(forwards.Created);
+                if (minted.Code != 0) throw ConsoleFailure("mint", minted);
+                var link = ParseConsoleLink(minted.Stdout);
+                if (await ForwardAnswersAsync(link, ct).ConfigureAwait(false))
+                {
+                    await platform.OpenAsync(link.AbsoluteUri, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (attempt == 0)
+                {
+                    // The link's forward does not answer, reused or not: it is closed (with any this call created) and the
+                    // link minted once more.
+                    var dead = forwards.After.Where(f => f.Port == link.Port).Select(f => f.Id).Concat(created).Distinct(StringComparer.Ordinal).ToArray();
+                    if (dead.Length == 0 || !await CloseForwardsAsync(ssh, dead, ct).ConfigureAwait(false)) break;
+                    created.ExceptWith(dead);
+                }
             }
 
-            if (attempt == 0)
+            throw new AgentFailure(409, "console-forward", ConsoleForwardFailure);
+        }
+        catch when (created.Count > 0)
+        {
+            // Best effort and not cancellable: the call itself may have been cancelled.
+            try { await CloseForwardsAsync(ssh, created, CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { /* the original failure is what the user sees */ }
+            throw;
+        }
+    }
+
+    /// <summary>One console forward <c>console-mint</c> listed after minting: its id and the client port of its link (0: none yet).</summary>
+    public sealed record ConsoleForward(string Id, int Port);
+
+    /// <summary>The console forwards <c>console-mint</c> named on stderr: those after minting, and those among them it created.</summary>
+    public sealed record ConsoleForwardList(IReadOnlyList<ConsoleForward> After, IReadOnlyList<string> Created);
+
+    [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z0-9_-]{1,64}$")]
+    private static partial System.Text.RegularExpressions.Regex ForwardIdPattern();
+
+    /// <summary>Reads the <c>CONSOLE_FORWARD_BEFORE=</c> and <c>CONSOLE_FORWARD=</c> lines; ids unfit for a shell are left out.</summary>
+    public static ConsoleForwardList ConsoleForwards(string? stderr)
+    {
+        var before = new HashSet<string>(StringComparer.Ordinal);
+        var after = new List<ConsoleForward>();
+        foreach (var raw in (stderr ?? "").Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (line.StartsWith("CONSOLE_FORWARD_BEFORE=", StringComparison.Ordinal))
             {
-                var closed = await ssh.RunRemoteScriptAsync(GuestScripts.Render("console-close",
-                    new Dictionary<string, string> { ["clientPort"] = link.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) }), TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
-                if (closed.Code != 0) break;
+                var id = line["CONSOLE_FORWARD_BEFORE=".Length..].Trim();
+                if (ForwardIdPattern().IsMatch(id)) before.Add(id);
+            }
+            else if (line.StartsWith("CONSOLE_FORWARD=", StringComparison.Ordinal))
+            {
+                var parts = line["CONSOLE_FORWARD=".Length..].Split(' ', 2, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0 || !ForwardIdPattern().IsMatch(parts[0])) continue;
+                var port = parts.Length > 1 && Uri.TryCreate(parts[1], UriKind.Absolute, out var url) && url.Scheme is "http" or "https" ? url.Port : 0;
+                after.Add(new ConsoleForward(parts[0], port));
             }
         }
 
-        throw new AgentFailure(409, "console-forward", ConsoleForwardFailure);
+        return new ConsoleForwardList(after, after.Select(f => f.Id).Where(id => !before.Contains(id)).Distinct(StringComparer.Ordinal).ToArray());
+    }
+
+    /// <summary>Closes console forwards by id on the VM (<c>console-close</c>); false when one could not be closed.</summary>
+    private static async Task<bool> CloseForwardsAsync(ISshTransport ssh, IEnumerable<string> ids, CancellationToken ct)
+    {
+        var safe = ids.Where(id => ForwardIdPattern().IsMatch(id)).ToArray();
+        if (safe.Length == 0) return true;
+        var closed = await ssh.RunRemoteScriptAsync(GuestScripts.Render("console-close",
+            new Dictionary<string, string> { ["forwardIds"] = string.Join(' ', safe) }), TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        return closed.Code == 0;
     }
 
     /// <summary>A link on this device's loopback answers once its forward is open (waited for a moment); one elsewhere is not probed.</summary>

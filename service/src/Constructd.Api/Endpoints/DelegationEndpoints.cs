@@ -2,10 +2,12 @@ using System.Text.RegularExpressions;
 using Constructd.Api.Auth;
 using Constructd.Api.Contracts;
 using Constructd.Api.Infrastructure;
+using Constructd.Api.Jobs;
 using Constructd.Core.Abstractions;
 using Constructd.Core.Configuration;
 using Constructd.Core.Domain;
 using Constructd.Core.Logic;
+using Constructd.Core.Services;
 using Microsoft.AspNetCore.Authorization;
 namespace Constructd.Api.Endpoints;
 
@@ -15,7 +17,10 @@ public static class DelegationEndpoints
     {
         api.MapGet("/vms/{name}/identity", IdentityAsync).RequireAuthorization(Policies.VmScoped).WithName("VmIdentity").Produces<VmIdentityResponse>();
         api.MapPost("/vms/{name}/guest-report", ReportAsync).RequireAuthorization(Policies.VmScoped).Audited("vm.guest-report").WithName("VmGuestReport");
-        api.MapPost("/vms/{name}/token", RotateAsync).RequireAuthorization(Policies.User).Audited("vm.token.rotate").WithName("RotateVmToken").Produces<VmTokenIssuedResponse>();
+        api.MapPost("/vms/{name}/token", RotateAsync).RequireAuthorization(Policies.User).Audited("vm.token.rotate").WithName("RotateVmToken").Produces<VmTokenIssuedResponse>()
+            .Produces<VmTokenRotatedResponse>(StatusCodes.Status202Accepted)
+            .WithDescription("Issues a new VM token; the old one stops working. With `reprovision` the token is not returned: it is rotated only once a provision job " +
+                "that hands it to the VM was admitted (202 with the job), and a refusal (another operation, maintenance, no SSH endpoint) leaves the old token working.");
         api.MapDelete("/vms/{name}/token", RevokeAsync).RequireAuthorization(Policies.User).Audited("vm.token.revoke").WithName("RevokeVmToken").Produces(StatusCodes.Status204NoContent);
         api.MapGet("/vms/{name}/overrides", OverridesAsync).RequireAuthorization(Policies.Admin).WithName("GetVmOverrides").Produces<VmOverridesResponse>();
         api.MapPut("/vms/{name}/overrides", SetOverridesAsync).RequireAuthorization(Policies.Admin).Audited("vm.overrides").WithName("SetVmOverrides").Produces<VmOverridesResponse>();
@@ -67,10 +72,11 @@ public static class DelegationEndpoints
         return Results.Ok(GuestReportRules.ForPresentation((await vms.GetAsync(name, ct))!.Guest));
     }
     private static async Task<IResult> RotateAsync(string name, VmTokenRequest request, HttpContext http, IVmRepository vms, IAuthorizationService authorization,
-        IVmTokenIssuer tokens, IConsoleSessionStore sessions, IVmOperationGate gate, IClock clock, CancellationToken ct)
+        IVmTokenIssuer tokens, IConsoleSessionStore sessions, IVmOperationGate gate, IClock clock, ProvisionJobs provisioning, CancellationToken ct)
     {
         var lookup = await ApiHelpers.ResolveVmAsync(http, vms, authorization, name, Policies.VmOwnerOrAdmin, ct);
         if (!lookup.Ok) return lookup.Failure!;
+        if (request.Reprovision == true) return await RotateWithProvisionAsync(lookup.Vm!, request, http, sessions, clock, provisioning, ct);
         await using var handle = await gate.AcquireAsync(name, http.TraceIdentifier, ct);
         var vm = await vms.GetAsync(name, ct); if (vm is null) return Problems.NotFound("Unknown VM.");
         if (vm.Deleting) return CodedProblems.Create(409, "vm-deleting", "VM is being deleted.");
@@ -81,6 +87,32 @@ public static class DelegationEndpoints
         CodedProblems.Audit(http, "vm.token.rotate", vm.Owner, target: vm.Name, extra: "kind=" + kind.ToString().ToLowerInvariant());
         http.Response.Headers.CacheControl = "no-store";
         return Results.Ok(new VmTokenIssuedResponse(token, kind, clock.UtcNow));
+    }
+    /// <summary>
+    /// The rotation inside a provision's admission (<see cref="ProvisionSubmission.RotateVmToken"/>): the provision job holds the
+    /// VM's gate, so this does not take it first. The new token reaches only the job.
+    /// </summary>
+    private static async Task<IResult> RotateWithProvisionAsync(Vm vm, VmTokenRequest request, HttpContext http, IConsoleSessionStore sessions, IClock clock,
+        ProvisionJobs provisioning, CancellationToken ct)
+    {
+        if (vm.Deleting) return CodedProblems.Create(409, "vm-deleting", "VM is being deleted.");
+        if (vm.Kind == VmKind.Child) return CodedProblems.Create(409, "child-has-no-token", "A child never receives a credential.");
+        var kind = VmTokenKind.Primary;
+        if (request.Kind is not null && (!ApiHelpers.TryParseEnum(request.Kind, out kind) || request.Kind is not ("primary" or "legacy"))) return CodedProblems.Validation("kind", "Expected primary or legacy.");
+        var requestId = request.RequestId ?? "token-" + Guid.NewGuid().ToString("n");
+        if (!ProvisionEndpoints.ValidRequestId(requestId)) return CodedProblems.Validation("requestId", "Expected 1-128 letters, digits, '.', '_', ':' or '-'.");
+        try
+        {
+            var (job, replayed) = await provisioning.SubmitAsync(vm, http.User.Actor(),
+                new ProvisionSubmission(requestId, null, null, false, new JobSecretBag(), Device: http.User.DeviceId(), StartStopped: true, RotateVmToken: kind), ct);
+            if (!replayed) sessions.RemoveForPrincipal("vm:" + vm.Name);
+            CodedProblems.Audit(http, "vm.token.rotate", vm.Owner, target: vm.Name, extra: $"kind={kind.ToString().ToLowerInvariant()}; job={job.Id}; replayed={replayed}");
+            return Results.Accepted("/api/v1/jobs/" + job.Id, new VmTokenRotatedResponse(job.Id, kind, replayed, clock.UtcNow));
+        }
+        catch (ProvisionRequestException ex)
+        {
+            return await ProvisionEndpoints.RefusedAsync(http, ex);
+        }
     }
     private static async Task<IResult> RevokeAsync(string name, HttpContext http, IVmRepository vms, IAuthorizationService authorization, IVmTokenIssuer tokens, IConsoleSessionStore sessions, CancellationToken ct)
     {

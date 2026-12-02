@@ -73,6 +73,9 @@ config set t3-proxy-url 'https://t3.example.net:8443/'
 ok "one trailing slash is dropped" test "$(line_of T3CODE_PROXY_URL)" = "T3CODE_PROXY_URL=https://t3.example.net:8443"
 config set t3-proxy-url 'https://[2001:db8::7]:8443'
 ok "an IPv6 literal is stored quoted (config-set.sh's renderer)" test "$(line_of T3CODE_PROXY_URL)" = "T3CODE_PROXY_URL='https://[2001:db8::7]:8443'"
+for good in 'https://[::1]' 'https://[::ffff:192.0.2.1]:8443' 'https://[1:2:3:4:5:6:7:8]' 'https://[2001:db8::7]:8443'; do
+  ok "set accepts the IPv6 literal ${good}" test "$(status_of set t3-proxy-url "${good}")" = 0
+done
 config get t3-proxy-url
 ok "get unquotes it" test "$(cat "${out}")" = 'https://[2001:db8::7]:8443'
 config list
@@ -95,6 +98,8 @@ cp "${cfg}" "${tmp}/before"
 for bad in 'https://t3.example.net:8443/app' 'https://t3.example.net/?x=1' 'https://t3.example.net#frag' \
            'ftp://t3.example.net' 't3.example.net:8443' 'https://t3.example.net:0' 'https://t3.example.net:70000' \
            'https://user@t3.example.net' 'https://t3 example.net' "https://t3.example.net'" '' 'https://' \
+           '/' ' / ' 'https://[:::]' 'https://[1::2::3]' 'https://[12345::1]' 'https://[192.0.2.1]' 'https://[]' \
+           'https://[1:2:3:4:5:6:7:8:9]' 'https://[::1.2.3.256]' \
            "$(printf 'https://t3.example.net\nT3CODE=false')"; do
   ok "set refuses $(printf '%q' "${bad}") with exit 2" test "$(status_of set t3-proxy-url "${bad}")" = 2
   ok "  ...and leaves config.env unchanged" unchanged

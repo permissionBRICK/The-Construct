@@ -21,7 +21,12 @@ public sealed record UserUpdateRequest(string? Role = null, bool? Enabled = null
 }
 public sealed record VmOverrideRequest(bool? AllowChildCreation = null, int? MaxRetainedChildren = null, long? MaxChildLifetimeSeconds = null,
     bool? AllowNeverLifetime = null, bool? AllowSharing = null);
-public sealed record VmTokenRequest(string? Kind = null);
+/// <summary>
+/// <c>POST /vms/{name}/token</c>. With <paramref name="Reprovision"/> the token is rotated only once a provision job that hands
+/// it to the VM was admitted (no other operation, no maintenance): a refusal leaves the old token working. <paramref name="RequestId"/>
+/// makes that request repeatable (a repeat answers the same job and rotates nothing again).
+/// </summary>
+public sealed record VmTokenRequest(string? Kind = null, bool? Reprovision = null, string? RequestId = null);
 public sealed record GuestReportRequest(string? Event, string? Outcome, string? ConstructCommit, DateTimeOffset? At, string? Reporter);
 public sealed record LeaseResponse(string Requested, DateTimeOffset? ActivatedAt, DateTimeOffset? ExpiresAt, LeaseState State,
     bool Overdue, long Version, DateTimeOffset? LastAttemptAt, string? LastOutcome);

@@ -2082,6 +2082,47 @@
         }
       }
     },
+    "/api/device/save-file": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "description": "Saves a text file the UI made (an export) on this device: the OS save dialog asks where, starting with `fileName`. `saved` with its `path`, or `cancelled` when the user closed the dialog. 400 for a name with a path or an oversized file; 501 not-available where this device has no save dialog (a browser then downloads it itself).",
+        "operationId": "SaveDeviceFile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveFileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveFileView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/device/ssh-key": {
       "get": {
         "tags": [
@@ -2914,7 +2955,7 @@
         "tags": [
           "device"
         ],
-        "description": "Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. 409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links.",
+        "description": "Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. 204 once it opened: the link carries a reusable ticket, so it never leaves this device's browser. A failure closes the console forwards this call created. 409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links.",
         "operationId": "OpenVmConsole",
         "parameters": [
           {
@@ -2945,15 +2986,8 @@
           "required": true
         },
         "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ConsoleOpenResult"
-                }
-              }
-            }
+          "204": {
+            "description": "No Content"
           },
           "default": {
             "description": "An error.",
@@ -3934,17 +3968,6 @@
           }
         }
       },
-      "ConsoleOpenResult": {
-        "required": [
-          "url"
-        ],
-        "type": "object",
-        "properties": {
-          "url": {
-            "type": "string"
-          }
-        }
-      },
       "ConvertRequest": {
         "type": "object",
         "properties": {
@@ -4707,6 +4730,55 @@
             "items": {
               "$ref": "#/components/schemas/RevocationEngine"
             }
+          }
+        }
+      },
+      "SaveFileRequest": {
+        "required": [
+          "fileName",
+          "content"
+        ],
+        "type": "object",
+        "properties": {
+          "fileName": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "filterLabel": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "extension": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "SaveFileView": {
+        "required": [
+          "saved",
+          "cancelled",
+          "path"
+        ],
+        "type": "object",
+        "properties": {
+          "saved": {
+            "type": "boolean"
+          },
+          "cancelled": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },

@@ -2802,6 +2802,13 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "applyT3CodeProxyUrl",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {
@@ -4086,6 +4093,7 @@
         "tags": [
           "DelegationEndpoints"
         ],
+        "description": "Issues a new VM token; the old one stops working. With `reprovision` the token is not returned: it is rotated only once a provision job that hands it to the VM was admitted (202 with the job), and a refusal (another operation, maintenance, no SSH endpoint) leaves the old token working.",
         "operationId": "RotateVmToken",
         "parameters": [
           {
@@ -4114,6 +4122,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VmTokenIssuedResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmTokenRotatedResponse"
                 }
               }
             }
@@ -17843,6 +17861,42 @@
               "null",
               "string"
             ]
+          },
+          "reprovision": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "requestId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "VmTokenRotatedResponse": {
+        "required": [
+          "jobId",
+          "kind",
+          "replayed",
+          "issuedAt"
+        ],
+        "type": "object",
+        "properties": {
+          "jobId": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/VmTokenKind"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "issuedAt": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },

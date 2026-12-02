@@ -1066,6 +1066,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @description Issues a new VM token; the old one stops working. With `reprovision` the token is not returned: it is rotated only once a provision job that hands it to the VM was admitted (202 with the job), and a refusal (another operation, maintenance, no SSH endpoint) leaves the old token working. */
         post: operations["RotateVmToken"];
         delete: operations["RevokeVmToken"];
         options?: never;
@@ -6394,6 +6395,15 @@ export interface components {
         VmTokenKind: "legacy" | "primary";
         VmTokenRequest: {
             kind?: null | string;
+            reprovision?: null | boolean;
+            requestId?: null | string;
+        };
+        VmTokenRotatedResponse: {
+            jobId: string;
+            kind: components["schemas"]["VmTokenKind"];
+            replayed: boolean;
+            /** Format: date-time */
+            issuedAt: string;
         };
         VmUpdateResponse: {
             jobId: null | string;
@@ -8609,7 +8619,9 @@ export interface operations {
     };
     SetVmDesiredState: {
         parameters: {
-            query?: never;
+            query?: {
+                applyT3CodeProxyUrl?: boolean;
+            };
             header?: never;
             path: {
                 name: string;
@@ -9583,6 +9595,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VmTokenIssuedResponse"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmTokenRotatedResponse"];
                 };
             };
             /** @description An error, as a Problem document. */

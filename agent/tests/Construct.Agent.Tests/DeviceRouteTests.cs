@@ -74,4 +74,44 @@ public sealed class DeviceRouteTests
         await agent.PostAsync("api/device/log", null, HttpStatusCode.NoContent);
         Assert.Equal(["folder:" + Path.Combine(agent.Directory, "shell.log")], agent.Platform.Opened);
     }
+
+    [Fact]
+    public async Task Save_file_saves_through_the_device_dialog_says_cancelled_or_answers_not_available()
+    {
+        await using var agent = await TestAgent.StartAsync();
+        var body = new { fileName = "work-token-usage.json", content = "{\"vm\":\"work\"}", filterLabel = "JSON file", extension = "json" };
+
+        // No dialog on this device: 501, and the UI downloads it in its browser.
+        var missing = await agent.PostAsync("api/device/save-file", body, HttpStatusCode.NotImplemented);
+        Assert.Equal("not-available", missing["code"]!.GetValue<string>());
+
+        var target = Path.Combine(agent.Directory, "chosen.json");
+        agent.Platform.SaveDialog = _ => target;
+        var saved = await agent.PostAsync("api/device/save-file", body, HttpStatusCode.OK);
+        Assert.True(saved["saved"]!.GetValue<bool>());
+        Assert.False(saved["cancelled"]!.GetValue<bool>());
+        Assert.Equal(target, saved["path"]!.GetValue<string>());
+        Assert.Equal(("work-token-usage.json", "{\"vm\":\"work\"}", "JSON file", "json"), Assert.Single(agent.Platform.Saved) is var f ? (f.Name, f.Content, f.FilterLabel, f.Extension) : default);
+
+        agent.Platform.SaveDialog = _ => null;
+        var cancelled = await agent.PostAsync("api/device/save-file", body, HttpStatusCode.OK);
+        Assert.False(cancelled["saved"]!.GetValue<bool>());
+        Assert.True(cancelled["cancelled"]!.GetValue<bool>());
+        Assert.Single(agent.Platform.Saved);
+    }
+
+    [Theory]
+    [InlineData("../evil.json")]
+    [InlineData("C:\\evil.json")]
+    [InlineData("")]
+    [InlineData("a|b.json")]
+    public async Task Save_file_refuses_a_name_with_a_folder(string name)
+    {
+        await using var agent = await TestAgent.StartAsync();
+        agent.Platform.SaveDialog = _ => Path.Combine(agent.Directory, "x");
+        var refused = await agent.PostAsync("api/device/save-file", new { fileName = name, content = "x" }, HttpStatusCode.BadRequest);
+        Assert.Equal("invalid-request", refused["code"]!.GetValue<string>());
+        Assert.Empty(agent.Platform.Saved);
+        Assert.Equal("Not a file extension.", Http.SaveFileRules.Problem(new Http.SaveFileRequest("a.json", "x", null, "j/s")) ?? "");
+    }
 }

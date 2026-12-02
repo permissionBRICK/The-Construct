@@ -42,6 +42,9 @@ public sealed record VmIdentityResponse(string VmName, VmKind Kind, VmTokenKind?
     EffectiveAllowanceResponse? Delegation, string ServiceCommit, IReadOnlyList<string> ApiFeatures, CapacityMode CapacityMode);
 
 /// <param name="VmToken">The VM's new credential, shown once.</param>
+/// <summary>A rotation with a reprovision: the job that hands the new token to the VM (the token itself never leaves the engine).</summary>
+public sealed record VmTokenRotatedResponse(string JobId, VmTokenKind Kind, bool Replayed, DateTimeOffset IssuedAt);
+
 public sealed record VmTokenIssuedResponse([property: ConstructSecret] string VmToken, VmTokenKind Kind, DateTimeOffset IssuedAt);
 
 public sealed record VmOverridesResponse(VmOverride? Stored, EffectiveAllowanceResponse Effective);

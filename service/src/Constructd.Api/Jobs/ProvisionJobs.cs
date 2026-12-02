@@ -120,9 +120,12 @@ public sealed class ProvisionRequestException(int status, string code, string me
 /// the job (<see cref="JobDevices"/>), null for any other caller and for the engine itself. <paramref name="StartStopped"/>: a
 /// provision a user asked for starts its VM first when the VM is off, saved or paused (<see cref="ProvisionStart"/>); without it
 /// (the engine's own provisions) a stopped VM is provisioned as it is, so its chains skip it before they submit.
+/// <paramref name="RotateVmToken"/>: a new VM token of that kind is issued once the job is admitted (the VM's gate held, not in
+/// maintenance, no other job), and the job hands it to the guest; a refused request never revokes the old one.
 /// </summary>
 public sealed record ProvisionSubmission(string RequestId, string? Commit, VmDesiredState? Desired, bool DeferProjectCommands, JobSecretBag Secrets,
-    string Kind = JobKinds.Provision, string? BackupId = null, bool FreshImage = false, string? Device = null, bool StartStopped = false);
+    string Kind = JobKinds.Provision, string? BackupId = null, bool FreshImage = false, string? Device = null, bool StartStopped = false,
+    VmTokenKind? RotateVmToken = null);
 
 /// <summary>
 /// Accepts <c>provision</c>, <c>reinstall</c> and <c>restore</c> jobs (design 7.1): a repeated <c>requestId</c> returns the job it started,
@@ -334,6 +337,15 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
                 state = state with { Desired = enriched, Hash = ProvisionScript.DesiredHash(enriched) };
             if (request.Desired is not null || enrichedChanged)
                 await desired.SetDesiredAsync(vm.Name, state, ct);
+            // A rotation that goes with this provision: only now, admitted, is the old token replaced, so the guest is never left
+            // holding a revoked one because the provision was refused.
+            if (request.RotateVmToken is { } rotate)
+            {
+                if (request.Kind != JobKinds.Provision || vmTokens is null)
+                    throw new ProvisionRequestException(409, "unsupported-capability", "This engine cannot rotate a VM token with a provision.");
+                var rotated = await vmTokens.IssueVmTokenAsync(vm.Name, rotate, ct);
+                request.Secrets.Set(ProvisionScript.VmTokenVariable, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(rotated)));
+            }
             if (missingServiceUrl && !string.IsNullOrWhiteSpace(state.Desired.Settings.ServiceUrl)
                 && request.Kind == JobKinds.Provision
                 && !request.Secrets.Has(ProvisionScript.VmTokenVariable)

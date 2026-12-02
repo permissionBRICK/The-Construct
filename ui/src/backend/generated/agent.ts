@@ -778,6 +778,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/device/save-file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Saves a text file the UI made (an export) on this device: the OS save dialog asks where, starting with `fileName`. `saved` with its `path`, or `cancelled` when the user closed the dialog. 400 for a name with a path or an oversized file; 501 not-available where this device has no save dialog (a browser then downloads it itself). */
+        post: operations["SaveDeviceFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/device/ssh-key": {
         parameters: {
             query?: never;
@@ -1075,7 +1092,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. 409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links. */
+        /** @description Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. 204 once it opened: the link carries a reusable ticket, so it never leaves this device's browser. A failure closes the console forwards this call created. 409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links. */
         post: operations["OpenVmConsole"];
         delete?: never;
         options?: never;
@@ -1396,9 +1413,6 @@ export interface components {
         ConsoleOpenRequest: {
             child?: null | string;
         };
-        ConsoleOpenResult: {
-            url: string;
-        };
         ConvertRequest: {
             from?: null | string;
         };
@@ -1577,6 +1591,17 @@ export interface components {
         RevocationView: {
             deviceId: string;
             engines: components["schemas"]["RevocationEngine"][];
+        };
+        SaveFileRequest: {
+            fileName: string;
+            content: string;
+            filterLabel?: null | string;
+            extension?: null | string;
+        };
+        SaveFileView: {
+            saved: boolean;
+            cancelled: boolean;
+            path: null | string;
         };
         SecretChange: {
             description?: null | string;
@@ -3580,6 +3605,39 @@ export interface operations {
             };
         };
     };
+    SaveDeviceFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveFileRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SaveFileView"];
+                };
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
     GetDeviceSshKey: {
         parameters: {
             query?: never;
@@ -4243,14 +4301,12 @@ export interface operations {
             };
         };
         responses: {
-            /** @description OK */
-            200: {
+            /** @description No Content */
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content: {
-                    "application/json": components["schemas"]["ConsoleOpenResult"];
-                };
+                content?: never;
             };
             /** @description An error. */
             default: {

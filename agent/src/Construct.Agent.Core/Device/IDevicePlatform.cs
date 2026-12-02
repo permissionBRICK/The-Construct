@@ -59,6 +59,16 @@ public interface IDevicePlatform
     /// </summary>
     Task OpenFolderAsync(string path, CancellationToken ct) => Task.FromException(NotAvailable.Feature("Opening the log"));
 
+    /// <summary>
+    /// Saves <paramref name="content"/> (UTF-8) where the user picks in the OS save dialog, which starts with
+    /// <paramref name="suggestedName"/> and, when given, a filter <paramref name="filterLabel"/> for <c>*.extension</c>.
+    /// Answers <see cref="SaveFileResult.Cancel"/> when the user closes the dialog. Platforms without a save dialog
+    /// answer <see cref="NotAvailable"/>, and the UI downloads the file through its browser instead. Exports (token usage,
+    /// later the recovery code and backups) all go through here.
+    /// </summary>
+    Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct) =>
+        Task.FromException<SaveFileResult>(NotAvailable.Feature("Saving a file"));
+
     /// <summary>Whether the agent starts with the user's session; null when this platform cannot say.</summary>
     bool? StartWithOs { get; }
 
@@ -98,6 +108,14 @@ public interface IShareMapper
     Task<string> MapAsync(string unc, string user, string password, CancellationToken ct);
 
     Task UnmapAsync(string unc, CancellationToken ct);
+}
+
+/// <summary>The outcome of a save dialog: saved at <paramref name="Path"/>, or cancelled by the user.</summary>
+public sealed record SaveFileResult(bool Saved, bool Cancelled, string? Path)
+{
+    public static SaveFileResult Cancel { get; } = new(false, true, null);
+
+    public static SaveFileResult At(string path) => new(true, false, path);
 }
 
 /// <summary>A feature this platform does not have; the route answers 501 <c>not-available</c>.</summary>

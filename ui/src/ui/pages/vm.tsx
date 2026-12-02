@@ -3,7 +3,7 @@ import type { Agent, ChildVm, Profile, SettingsPatch, Upstream, UpstreamRepoFile
 import { activeJob, running, vmDot, vmWord, newer, vmUpdateTarget, warnedJob } from '../../model/vm';
 import { AGENTS, groupApplies, hwChange, swapSize } from '../../model/settings';
 import { profileError } from '../../model/profile';
-import { aliasWritten, normalizeProxyUrl, PROXY_URL_ERROR, UPSTREAM_SAYS } from '../../backend/api/map';
+import { aliasWritten, proxySubmission, PROXY_URL_ERROR, UPSTREAM_SAYS } from '../../backend/api/map';
 import { Icon } from '../icons';
 import { Btn, Confirm, Dot, Field, Head, KV, NotYet, Page, Row, Sec, Seg, Switch, Table, Tabs, Tag, UpTag } from '../kit';
 import { copy, na, useApp } from '../ctx';
@@ -686,19 +686,23 @@ export function Settings({ vm }: { vm: Vm }) {
   );
 }
 
-/** The T3 Code proxy address, saved on blur or Enter; red with the rule in its tooltip while it is not an http(s)
-    origin. Empty removes it. */
+/** The T3 Code proxy address: Apply (or Enter) writes what the field holds into the VM, even when it is the stored address
+    (a retry after a write that failed); Clear removes it, also one the VM holds on its own. Red with the rule in its tooltip
+    while it is not an http(s) origin. */
 function ProxyUrl({ value, onSave }: { value: string; onSave: (v: string) => void }) {
   const [typed, setTyped] = useState<string | null>(null);
-  const bad = typed !== null && normalizeProxyUrl(typed) === null;
-  const commit = () => {
-    if (typed === null || bad) return;
-    const v = normalizeProxyUrl(typed)!;
-    setTyped(null);
-    if (v !== value) onSave(v);
-  };
-  return <input class={`in m ${bad ? 'bad' : ''}`} aria-label="T3 Code address via your own proxy" aria-invalid={bad} placeholder="https://t3.example.net:8443"
-    title={PROXY_URL_ERROR} value={typed ?? value} onInput={e => setTyped(e.currentTarget.value)} onBlur={commit} onKeyDown={e => { if (e.key === 'Enter') commit(); }} />;
+  const send = proxySubmission(typed, value);
+  const bad = send === null;
+  const dirty = typed !== null && send !== value;
+  const apply = (v: string | null) => { if (v === null) return; setTyped(null); onSave(v); };
+  return (
+    <span class="acts one">
+      <input class={`in m ${bad ? 'bad' : ''}`} aria-label="T3 Code address via your own proxy" aria-invalid={bad} placeholder="https://t3.example.net:8443"
+        title={PROXY_URL_ERROR} value={typed ?? value} onInput={e => setTyped(e.currentTarget.value)} onKeyDown={e => { if (e.key === 'Enter') apply(send); if (e.key === 'Escape') setTyped(null); }} />
+      <Btn sm kind={dirty ? 'pri' : undefined} disabled={bad} title="Writes it into the running VM now" onClick={() => apply(send)}>Apply</Btn>
+      <Btn sm disabled={!(typed ?? value)} title="Removes the address, also one the VM holds on its own" onClick={() => apply('')}>Clear</Btn>
+    </span>
+  );
 }
 
 /** Deleting the user's own VM, in place: with child VMs they are named and the VM's name is typed. */

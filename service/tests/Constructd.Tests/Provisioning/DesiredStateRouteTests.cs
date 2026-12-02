@@ -173,6 +173,37 @@ public sealed class DesiredStateRouteTests
     }
 
     [Fact]
+    public async Task An_explicitly_submitted_t3_proxy_address_reaches_the_running_vm_even_when_it_is_the_stored_one()
+    {
+        await using var h = await ProvisionHarness.StartAsync();
+        static bool Live(SshCall c) => c.StandardInput?.Contains("t3-proxy-url", StringComparison.Ordinal) == true;
+        var empty = new { projects = Array.Empty<string>(), settings = new { t3CodeProxyUrl = "" } };
+
+        // Nothing stored, but the guest holds an address on its own: an explicit clear still reaches it.
+        var cleared = await (await h.Client.PutJsonAsync(Url + "?applyT3CodeProxyUrl=true", empty)).ReadAsync<VmDesiredStateResponse>();
+        Assert.True(cleared.T3CodeProxyUrlApplied);
+        Assert.Contains("url=''", Assert.Single(h.Ssh.Calls, Live).StandardInput, StringComparison.Ordinal);
+
+        // An omitted address with the flag is a clear too.
+        var omitted = await (await h.Client.PutJsonAsync(Url + "?applyT3CodeProxyUrl=true", new { projects = Array.Empty<string>(), settings = new { } }))
+            .ReadAsync<VmDesiredStateResponse>();
+        Assert.Equal("", omitted.Desired!.Settings.T3CodeProxyUrl);
+        Assert.Equal(2, h.Ssh.Calls.Count(Live));
+
+        // A retry of the same address (after a write that failed) is written again; without the flag it is not.
+        var set = new { projects = Array.Empty<string>(), settings = new { t3CodeProxyUrl = "https://t3.example.test" } };
+        Assert.True((await (await h.Client.PutJsonAsync(Url, set)).ReadAsync<VmDesiredStateResponse>()).T3CodeProxyUrlApplied);
+        Assert.Null((await (await h.Client.PutJsonAsync(Url, set)).ReadAsync<VmDesiredStateResponse>()).T3CodeProxyUrlApplied);
+        Assert.Equal(3, h.Ssh.Calls.Count(Live));
+        Assert.True((await (await h.Client.PutJsonAsync(Url + "?applyT3CodeProxyUrl=true", set)).ReadAsync<VmDesiredStateResponse>()).T3CodeProxyUrlApplied);
+        Assert.Equal(4, h.Ssh.Calls.Count(Live));
+
+        // An unrelated save without the flag and without the address never touches the VM.
+        await h.Client.PutJsonAsync(Url, new { projects = new[] { "web" }, settings = new { } });
+        Assert.Equal(4, h.Ssh.Calls.Count(Live));
+    }
+
+    [Fact]
     public async Task An_invalid_t3_proxy_address_is_refused()
     {
         await using var h = await ProvisionHarness.StartAsync();

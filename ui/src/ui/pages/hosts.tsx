@@ -306,6 +306,7 @@ function NetworkPart({ net, onSave }: { net: NonNullable<HostVmAdmin['network']>
   return (
     <>
       <div class="cap"><span>Static address</span>{net.pending && <Tag warn>applies at the next {net.appliesOn || 'restart'}</Tag>}</div>
+      {net.applied && net.applied !== address.split('/')[0] && <Row l={<>Address now <span class="d">read only</span></>}><span class="m">{net.applied}</span></Row>}
       <Row l={<>IPv4 <span class="d">with prefix; empty is DHCP</span></>}><Field value={address} onInput={setAddress} label="Static IPv4 address" placeholder="192.0.2.20/24" mono /></Row>
       <Row l="Gateway"><Field value={gateway} onInput={setGateway} label="Gateway" placeholder="192.0.2.1" mono /></Row>
       <Row l="DNS servers"><Field value={dns} onInput={setDns} label="DNS servers" placeholder="192.0.2.53, 198.51.100.53" mono /></Row>
@@ -315,7 +316,7 @@ function NetworkPart({ net, onSave }: { net: NonNullable<HostVmAdmin['network']>
 }
 
 function OverridesPart({ o, onSave }: { o: NonNullable<HostVmAdmin['overrides']>; onSave: (v: Omit<NonNullable<HostVmAdmin['overrides']>, 'effective'> | null) => void }) {
-  const init = { allowChildCreation: o.allowChildCreation, maxRetainedChildren: o.maxRetainedChildren, maxChildLifetimeHours: o.maxChildLifetimeHours, allowNeverLifetime: o.allowNeverLifetime, allowSharing: o.allowSharing };
+  const init = { allowChildCreation: o.allowChildCreation, maxRetainedChildren: o.maxRetainedChildren, maxChildLifetimeHours: o.maxChildLifetimeHours, maxChildLifetimeSeconds: o.maxChildLifetimeSeconds, allowNeverLifetime: o.allowNeverLifetime, allowSharing: o.allowSharing };
   const [d, setD] = useState(init);
   const [kept, setKept] = useState(o.maxRetainedChildren === null ? '' : String(o.maxRetainedChildren));
   const [life, setLife] = useState(o.maxChildLifetimeHours === null ? '' : String(o.maxChildLifetimeHours));

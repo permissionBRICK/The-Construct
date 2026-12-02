@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiBackend } from '../../src/backend/api/backend';
 import { SseParser } from '../../src/backend/api/events';
-import { codingAgents, consoleRoute, normalizeProxyUrl, PROXY_URL_ERROR, spanText } from '../../src/backend/api/map';
+import { codingAgents, consoleRoute, isIpv6, lifetimeSeconds, normalizeProxyUrl, proxySubmission, PROXY_URL_ERROR, spanText, toHostVmAdmin } from '../../src/backend/api/map';
 import { activeJob, repairWhen, warnedJob } from '../../src/model/vm';
 import { updateParts } from '../../src/model/update';
 
@@ -2776,12 +2776,20 @@ describe('ApiBackend: UI parity, group 1', () => {
     expect(be.snapshot().vms.find(v => v.name === 'atlas')!.settings.services.t3ProxyUrl).toBe('https://old.example.net');
     be.saveSettings('atlas', { services: { t3ProxyUrl: ' https://t3.example.net:8443/ ' } });
     await settle();
-    expect(calls.find(c => c.method === 'PUT')!.body).toEqual({ projects: [], settings: { t3CodeProxyUrl: 'https://t3.example.net:8443' } });
+    const put = calls.find(c => c.method === 'PUT')!;
+    expect(put.body).toEqual({ projects: [], settings: { t3CodeProxyUrl: 'https://t3.example.net:8443' } });
+    // The user submitted it: the engine writes it into the VM even when it is the stored one.
+    expect(put.query).toBe('?applyT3CodeProxyUrl=true');
     expect(be.snapshot().notice?.text).toBe('Saved; new pairing links use it');
     applied = false;
     be.saveSettings('atlas', { services: { t3ProxyUrl: '' } });
     await settle();
-    expect(be.snapshot().notice?.text).toBe('Saved; atlas gets the address at its next reprovision');
+    expect(calls.filter(c => c.method === 'PUT').at(-1)!.body).toEqual({ projects: [], settings: { t3CodeProxyUrl: '' } });
+    expect(be.snapshot().notice?.text).toBe('Saved; atlas gets it at its next reprovision (the VM is off or did not answer)');
+    applied = true;
+    be.saveSettings('atlas', { services: { t3ProxyUrl: '' } });
+    await settle();
+    expect(be.snapshot().notice?.text).toBe('Removed; new pairing links use the VM\'s own address');
     const before = calls.length;
     be.saveSettings('atlas', { services: { t3ProxyUrl: 'https://t3.example.net/path' } });
     await settle();
@@ -2794,6 +2802,22 @@ describe('ApiBackend: UI parity, group 1', () => {
     expect(normalizeProxyUrl('http://192.0.2.10')).toBe('http://192.0.2.10');
     expect(normalizeProxyUrl('  ')).toBe('');
     for (const bad of ['ftp://x.example', 'https://u@x.example', 'https://x.example:0', 'https://x.example:65536', 'https://x.example?q', 'https://x.example#f']) expect(normalizeProxyUrl(bad)).toBeNull();
+    // Only an empty value clears it; a lone slash is not an address.
+    expect(normalizeProxyUrl('/')).toBeNull();
+    expect(normalizeProxyUrl(' / ')).toBeNull();
+    // A bracketed host is a real IPv6 address (the engine's and the guest's rule).
+    for (const good of ['https://[::1]', 'https://[::ffff:192.0.2.1]:8443', 'https://[1:2:3:4:5:6:7:8]', 'https://[::]']) expect(normalizeProxyUrl(good)).toBe(good);
+    for (const bad of ['https://[:::]', 'https://[1::2::3]', 'https://[12345::1]', 'https://[192.0.2.1]', 'https://[]', 'https://[1:2:3:4:5:6:7:8:9]', 'https://[::1.2.3.256]', 'https://[:1::2]', 'https://[1::2:]'])
+      expect(normalizeProxyUrl(bad), bad).toBeNull();
+    expect([isIpv6('2001:db8::7'), isIpv6('1:2:3:4:5:6:1.2.3.4'), isIpv6('1:2:3:4:5:6:7:1.2.3.4')]).toEqual([true, true, false]);
+  });
+
+  it('applies the proxy field even when it holds the stored address, and clears it', () => {
+    expect(proxySubmission(null, 'https://t3.example.net')).toBe('https://t3.example.net');
+    expect(proxySubmission(' https://t3.example.net/ ', 'https://t3.example.net')).toBe('https://t3.example.net');
+    expect(proxySubmission('', 'https://t3.example.net')).toBe('');
+    expect(proxySubmission(null, '')).toBe('');
+    expect(proxySubmission('https://[:::]', '')).toBeNull();
   });
 
   it('deletes a profile at the revision it read', async () => {
@@ -2848,13 +2872,14 @@ describe('ApiBackend: UI parity, group 1', () => {
 
   it('opens the console of a VM and of a child VM through the agent', async () => {
     const { be, on, calls, settle } = world();
-    on('POST', `/api/connections/${E1}/atlas/console`, { json: { url: 'http://127.0.0.1:6080/vnc.html#t' } });
+    on('POST', `/api/connections/${E1}/atlas/console`, { status: 204 });
     await be.start();
     be.openConsole('atlas');
     be.openConsole('atlas', 'atlas-kid');
     await settle();
     expect(calls.filter(c => c.path.endsWith('/console')).map(c => c.body)).toEqual([{ child: null }, { child: 'atlas-kid' }]);
     expect(be.snapshot().na).not.toContain('console');
+    expect(be.snapshot().notice?.text).toBe('Console of atlas-kid opened in the browser');
   });
 
   it('routes a host VM\'s console through a VM of the user on that host', () => {
@@ -2869,18 +2894,28 @@ describe('ApiBackend: UI parity, group 1', () => {
     expect(consoleRoute(s, E1, 'kai-box')).toBeNull();
   });
 
-  it('rotates a VM token and reprovisions the VM with it', async () => {
+  it('rotates a VM token in one request that the engine admits with its reprovision', async () => {
     const { be, on, calls, settle } = world();
-    on('POST', `${P}/vms/kai-box/token`, { json: { vmToken: 'tok-ü', kind: 'primary', issuedAt: '' } });
-    on('POST', `${P}/vms/kai-box/jobs`, { status: 202, json: { jobId: 'j1', kind: 'provision', replayed: false } });
+    let busy = false;
+    on('POST', `${P}/vms/kai-box/token`, () => busy
+      ? { status: 409, json: { title: 'Another operation runs on this VM.', status: 409, code: 'operation-in-progress' } }
+      : { status: 202, json: { jobId: 'j1', kind: 'primary', replayed: false, issuedAt: '' } });
     await be.start();
     be.hostVmAction(E1, 'kai-box', 'rotate-token');
     await settle();
-    expect(calls.find(c => c.path === `${P}/vms/kai-box/token`)!.body).toEqual({ kind: null });
-    const job = calls.find(c => c.path === `${P}/vms/kai-box/jobs`)!.body as { kind: string; secrets: { vmTokenB64: string } };
-    expect(job.kind).toBe('provision');
-    expect(new TextDecoder().decode(Uint8Array.from(atob(job.secrets.vmTokenB64), ch => ch.charCodeAt(0)))).toBe('tok-ü');
+    const body = calls.find(c => c.path === `${P}/vms/kai-box/token`)!.body as { kind: null; reprovision: boolean; requestId: string };
+    expect([body.kind, body.reprovision]).toEqual([null, true]);
+    expect(body.requestId).toMatch(/^token-[0-9a-f-]{36}$/);
+    // No separate provision: the token never travels through this device.
+    expect(calls.some(c => c.path === `${P}/vms/kai-box/jobs`)).toBe(false);
+    expect(be.snapshot().notice?.text).toBe('New token for kai-box; reprovisioning it');
     expect(be.snapshot().na).not.toContain('vm-token');
+
+    busy = true;
+    be.hostVmAction(E1, 'kai-box', 'rotate-token');
+    await settle();
+    expect(be.snapshot().notice?.text).toBe('Another operation runs on this VM.');
+    expect(calls.some(c => c.path === `${P}/vms/kai-box/jobs`)).toBe(false);
   });
 
   it('reads and saves a VM\'s admin controls on their own routes', async () => {
@@ -2897,7 +2932,7 @@ describe('ApiBackend: UI parity, group 1', () => {
     expect(a.network).toMatchObject({ address: '192.0.2.20/24', gateway: '192.0.2.1', dns: ['192.0.2.53'] });
     expect(a.nested).toBeNull();
     expect(a.problems).toEqual([]);
-    await be.saveHostVmAdmin(E1, 'kai-box', { part: 'overrides', value: { allowChildCreation: false, maxRetainedChildren: 1, maxChildLifetimeHours: 12, allowNeverLifetime: null, allowSharing: null } });
+    await be.saveHostVmAdmin(E1, 'kai-box', { part: 'overrides', value: { allowChildCreation: false, maxRetainedChildren: 1, maxChildLifetimeHours: 12, maxChildLifetimeSeconds: null, allowNeverLifetime: null, allowSharing: null } });
     await be.saveHostVmAdmin(E1, 'kai-box', { part: 'network', value: { address: ' 192.0.2.30/24 ', gateway: '192.0.2.1', dns: ['192.0.2.53', ' '] } });
     await be.saveHostVmAdmin(E1, 'kai-box', { part: 'memoryFloor', value: 4 });
     await be.saveHostVmAdmin(E1, 'kai-box', { part: 'idle', value: { timeoutMinutes: 60, action: 'shutdown' } });
@@ -2925,6 +2960,80 @@ describe('ApiBackend: UI parity, group 1', () => {
     expect(calls.some(c => c.method === 'POST' && c.path === `${P}/media/m1/prepare-windows`)).toBe(true);
     expect(calls.find(c => c.path === `${P}/host/windows/keys`)!.body).toEqual({ product: 'Windows 11', edition: 'Pro', kind: 'MAK', key: 'AAAAA-BBBBB', budget: 5, notes: 'lab' });
     expect(calls.find(c => c.path === `${P}/host/https/certificate`)!.body).toEqual({ certificatePem: null, privateKeyPem: null, pfx: 'TUlJQkFB', password: 'secret' });
+  });
+
+  it('keeps a stored override lifetime in seconds unless its hours are changed', () => {
+    expect(lifetimeSeconds({ maxChildLifetimeHours: 1.4, maxChildLifetimeSeconds: 5000 })).toBe(5000);
+    expect(lifetimeSeconds({ maxChildLifetimeHours: 1.5, maxChildLifetimeSeconds: 5400 })).toBe(5400);
+    expect(lifetimeSeconds({ maxChildLifetimeHours: 2, maxChildLifetimeSeconds: 5000 })).toBe(7200);
+    expect(lifetimeSeconds({ maxChildLifetimeHours: 12, maxChildLifetimeSeconds: null })).toBe(43200);
+    expect(lifetimeSeconds({ maxChildLifetimeHours: null, maxChildLifetimeSeconds: 5000 })).toBeNull();
+  });
+
+  it('saves an unrelated override with the stored lifetime seconds as they are', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/vms/kai-box/overrides`, { json: { stored: { vmName: 'kai-box', allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeSeconds: 5000, allowNeverLifetime: null, allowSharing: null, updatedAt: '' },
+      effective: { maxPrimaries: 2, allowChildCreation: true, maxRetainedChildren: 3, cpuBudget: null, ramBudgetBytes: null, storageBudgetBytes: null, maxChildLifetimeSeconds: 5000, allowNeverLifetime: false, allowSharing: true, allowHostForwards: true, usage: {} } } });
+    on('PUT', `${P}/vms/kai-box/overrides`, { json: {} });
+    await be.start();
+    const o = (await be.hostVmAdmin(E1, 'kai-box')).overrides!;
+    expect([o.maxChildLifetimeHours, o.maxChildLifetimeSeconds]).toEqual([1.4, 5000]);
+    const { effective: _e, ...value } = o;
+    await be.saveHostVmAdmin(E1, 'kai-box', { part: 'overrides', value: { ...value, allowSharing: false } });
+    await settle();
+    expect(calls.find(c => c.method === 'PUT' && c.path === `${P}/vms/kai-box/overrides`)!.body).toMatchObject({ maxChildLifetimeSeconds: 5000, allowSharing: false });
+  });
+
+  it('fills the static IPv4 editor from the address the admin set only, and shows the one the VM has apart', () => {
+    const net = (desiredAddress: string | null, address: string | null) => toHostVmAdmin(null, { mode: null, effectiveMode: 'default', address, pendingMode: null, pendingAddress: null, desiredAddress,
+      gateway: null, dns: null, pending: false, maySwitchMode: true, maySetAddress: true, appliesOn: 'restart' }, null, null, null).network!;
+    expect([net(null, '192.0.2.99').address, net(null, '192.0.2.99').applied]).toEqual(['', '192.0.2.99']);
+    expect([net('192.0.2.20/24', '192.0.2.20').address, net('192.0.2.20/24', '192.0.2.20').applied]).toEqual(['192.0.2.20/24', '192.0.2.20']);
+  });
+
+  it('saves an export through the agent\'s save dialog, says nothing on a cancel and the reason on a failure', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/vms/atlas/usage`, (_b, url) => ({ json: { window: url.searchParams.get('window'), generatedAt: '', totals: { tokens: 1, costUsd: 0 }, byUser: [], byVm: [] } }));
+    let answer: { status?: number; json?: unknown } = { json: { saved: true, cancelled: false, path: 'C:\\Users\\me\\Downloads\\atlas-token-usage.json' } };
+    on('POST', '/api/device/save-file', () => answer);
+    await be.start();
+    be.exportVmUsage('atlas');
+    await settle();
+    const body = calls.find(c => c.path === '/api/device/save-file')!.body as { fileName: string; content: string; filterLabel: string; extension: string };
+    expect([body.fileName, body.filterLabel, body.extension]).toEqual(['atlas-token-usage.json', 'JSON file', 'json']);
+    expect(JSON.parse(body.content)).toMatchObject({ vm: 'atlas', host: 'orchard' });
+    expect(be.snapshot().notice?.text).toBe('Usage saved to C:\\Users\\me\\Downloads\\atlas-token-usage.json');
+
+    answer = { json: { saved: false, cancelled: true, path: null } };
+    const shown = be.snapshot().notice?.id;
+    be.exportVmUsage('atlas');
+    await settle();
+    expect(be.snapshot().notice?.id).toBe(shown);
+
+    answer = { status: 409, json: { title: 'The file could not be saved there: denied', status: 409, code: 'save-failed' } };
+    be.exportVmUsage('atlas');
+    await settle();
+    expect(be.snapshot().notice?.text).toBe('The file could not be saved there: denied');
+  });
+
+  it('downloads an export in a plain browser tab whose agent has no save dialog, never in the desktop shell', async () => {
+    const { be, on, settle } = world();
+    on('GET', `${P}/vms/atlas/usage`, (_b, url) => ({ json: { window: url.searchParams.get('window'), generatedAt: '', totals: { tokens: 1, costUsd: 0 }, byUser: [], byVm: [] } }));
+    on('POST', '/api/device/save-file', { status: 501, json: { title: 'Saving a file is not available on this device.', status: 501, code: 'not-available' } });
+    const clicked: string[] = [];
+    vi.stubGlobal('document', { createElement: () => ({ click() { clicked.push((this as unknown as { download: string }).download); }, remove() {} }), body: { appendChild() {} } });
+    await be.start();
+    be.exportVmUsage('atlas');
+    await settle();
+    expect(clicked).toEqual(['atlas-token-usage.json']);
+    expect(be.snapshot().notice?.text).toBe('Usage downloaded');
+
+    vi.stubGlobal('chrome', { webview: { postMessage() {} } });
+    be.exportVmUsage('atlas');
+    await settle();
+    expect(clicked).toHaveLength(1);
+    expect(be.snapshot().notice?.text).toBe('Saving a file is not available on this device.');
+    vi.unstubAllGlobals();
   });
 
   it('switches desktop notifications on the agent and opens the log', async () => {

@@ -94,10 +94,19 @@ public static partial class ProvisionEndpoints
         }
         catch (ProvisionRequestException ex)
         {
-            if (ex.Code == "maintenance") return await MaintenanceFilter.RefusedAsync(http);
-            return CodedProblems.Create(ex.Status, ex.Code, ex.Message, extra: ex.JobId is null ? null : new() { ["jobId"] = ex.JobId });
+            return await RefusedAsync(http, ex);
         }
     }
+
+    /// <summary>What a provision request that was refused before a job existed answers.</summary>
+    internal static async Task<IResult> RefusedAsync(HttpContext http, ProvisionRequestException ex)
+    {
+        if (ex.Code == "maintenance") return await MaintenanceFilter.RefusedAsync(http);
+        return CodedProblems.Create(ex.Status, ex.Code, ex.Message, extra: ex.JobId is null ? null : new() { ["jobId"] = ex.JobId });
+    }
+
+    /// <summary>A job request id as <c>POST /vms/{name}/jobs</c> takes it.</summary>
+    internal static bool ValidRequestId(string? id) => id is not null && RequestIdPattern().IsMatch(id);
 
     /// <summary>
     /// <c>POST /jobs/{id}/retry</c> (design 7.1): the same kind of job again for the same VM with its stored settings,
@@ -156,22 +165,27 @@ public static partial class ProvisionEndpoints
 
     /// <summary>
     /// <c>PUT /vms/{name}/desired</c>: stores the settings for the next provision and changes nothing in the VM;
-    /// <c>provision-status</c> then reports that a change waits (design 7.5).
+    /// <c>provision-status</c> then reports that a change waits (design 7.5). A changed T3 Code proxy address is written into the running VM at once (<see cref="T3ProxyUrlLive"/>). With
+    /// <paramref name="applyT3CodeProxyUrl"/> the client says the user submitted the address now (set, the same one
+    /// again, or cleared): it is written into the VM even when the stored one is the same, so clearing an address the
+    /// guest holds on its own and retrying a write that failed both reach the VM. An omitted address is then a clear.
     /// </summary>
-    /// <summary>A changed T3 Code proxy address is written into the running VM at once (<see cref="T3ProxyUrlLive"/>).</summary>
     private static async Task<IResult> SetDesiredAsync(string name, VmDesiredState body, HttpContext http, IVmRepository vms,
-        IVmDesiredStateSource desired, IClock clock, T3ProxyUrlLive t3Proxy, CancellationToken ct)
+        IVmDesiredStateSource desired, IClock clock, T3ProxyUrlLive t3Proxy,
+        bool? applyT3CodeProxyUrl, CancellationToken ct)
     {
         var (vm, denied) = await PrimaryAsync(name, http, vms, ct);
         if (vm is null) return denied!;
         if (vm.Deleting) return LifecycleEndpoints.Problem("vm-deleting");
         if (Validate(body) is { } field) return CodedProblems.Validation(field["desired.".Length..], "Invalid value.");
+        var explicitProxy = applyT3CodeProxyUrl == true;
+        if (explicitProxy && body.Settings.T3CodeProxyUrl is null) body = body with { Settings = body.Settings with { T3CodeProxyUrl = "" } };
         body = Normalized(body)!;
         var before = (await desired.GetDesiredForAsync(vm, ct))?.Desired.Settings.T3CodeProxyUrl;
         var state = new StoredDesiredState(body, ProvisionScript.DesiredHash(body), clock.UtcNow, http.User.Actor(), vm.Created);
         await desired.SetDesiredAsync(vm.Name, state, ct);
-        http.SetAuditDetail("hash=" + state.Hash[..12]);
-        bool? applied = body.Settings.T3CodeProxyUrl is { } proxy && proxy != (before ?? "")
+        http.SetAuditDetail("hash=" + state.Hash[..12] + (explicitProxy ? " t3-proxy=apply" : ""));
+        bool? applied = body.Settings.T3CodeProxyUrl is { } proxy && (explicitProxy || proxy != (before ?? ""))
             ? await t3Proxy.ApplyAsync(vm, proxy, ct)
             : null;
         return Results.Ok(VmDesiredStateResponse.From(state) with { T3CodeProxyUrlApplied = applied });

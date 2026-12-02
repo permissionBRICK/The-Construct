@@ -61,6 +61,22 @@ public sealed class FakePlatform : IDevicePlatform, IAgentLauncher, IDisposable
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// What the save dialog does: null (the default) has none (not available); else it answers the chosen path, or
+    /// null for a cancel. Saved files go to <see cref="Saved"/>.
+    /// </summary>
+    public Func<string, string?>? SaveDialog { get; set; }
+
+    public ConcurrentQueue<(string Name, string Content, string? FilterLabel, string? Extension, string Path)> Saved { get; } = new();
+
+    public Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct)
+    {
+        if (SaveDialog is null) return Task.FromException<SaveFileResult>(NotAvailable.Feature("Saving a file"));
+        if (SaveDialog(suggestedName) is not { } path) return Task.FromResult(SaveFileResult.Cancel);
+        Saved.Enqueue((suggestedName, content, filterLabel, extension, path));
+        return Task.FromResult(SaveFileResult.At(path));
+    }
+
     /// <summary>Construct's patched T3 Code desktop app is installed here.</summary>
     public bool T3Desktop { get; set; }
 
