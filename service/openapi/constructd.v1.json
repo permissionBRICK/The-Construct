@@ -14232,6 +14232,12 @@
               "string"
             ]
           },
+          "t3CodeProxyUrl": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
           "dockerRegistryMirrors": {
             "type": [
               "null",
@@ -16996,6 +17002,12 @@
             "type": [
               "null",
               "string"
+            ]
+          },
+          "t3CodeProxyUrlApplied": {
+            "type": [
+              "null",
+              "boolean"
             ]
           }
         }

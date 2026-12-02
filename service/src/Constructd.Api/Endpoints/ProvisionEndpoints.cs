@@ -61,7 +61,7 @@ public static partial class ProvisionEndpoints
         if (request.Commit is not null && !SourceZipRules.ValidCommit(request.Commit)) return CodedProblems.Validation("commit", "Expected 40 lowercase hex digits.");
         if (Validate(request.Desired) is { } field) return CodedProblems.Validation(field, "Invalid value.");
         if (SecretBag(request.Secrets, request.Kind == JobKinds.Restore, out var bag) is { } invalid) return invalid;
-        return await StartAsync(vm, http, provisioning, new ProvisionSubmission(request.RequestId, request.Commit, request.Desired,
+        return await StartAsync(vm, http, provisioning, new ProvisionSubmission(request.RequestId, request.Commit, Normalized(request.Desired),
             request.DeferProjectCommands == true, bag, request.Kind, request.Kind == JobKinds.Restore ? request.BackupId : null, request.FreshImage == true,
             StartStopped: true), ct);
     }
@@ -158,18 +158,30 @@ public static partial class ProvisionEndpoints
     /// <c>PUT /vms/{name}/desired</c>: stores the settings for the next provision and changes nothing in the VM;
     /// <c>provision-status</c> then reports that a change waits (design 7.5).
     /// </summary>
+    /// <summary>A changed T3 Code proxy address is written into the running VM at once (<see cref="T3ProxyUrlLive"/>).</summary>
     private static async Task<IResult> SetDesiredAsync(string name, VmDesiredState body, HttpContext http, IVmRepository vms,
-        IVmDesiredStateSource desired, IClock clock, CancellationToken ct)
+        IVmDesiredStateSource desired, IClock clock, T3ProxyUrlLive t3Proxy, CancellationToken ct)
     {
         var (vm, denied) = await PrimaryAsync(name, http, vms, ct);
         if (vm is null) return denied!;
         if (vm.Deleting) return LifecycleEndpoints.Problem("vm-deleting");
         if (Validate(body) is { } field) return CodedProblems.Validation(field["desired.".Length..], "Invalid value.");
+        body = Normalized(body)!;
+        var before = (await desired.GetDesiredForAsync(vm, ct))?.Desired.Settings.T3CodeProxyUrl;
         var state = new StoredDesiredState(body, ProvisionScript.DesiredHash(body), clock.UtcNow, http.User.Actor(), vm.Created);
         await desired.SetDesiredAsync(vm.Name, state, ct);
         http.SetAuditDetail("hash=" + state.Hash[..12]);
-        return Results.Ok(VmDesiredStateResponse.From(state));
+        bool? applied = body.Settings.T3CodeProxyUrl is { } proxy && proxy != (before ?? "")
+            ? await t3Proxy.ApplyAsync(vm, proxy, ct)
+            : null;
+        return Results.Ok(VmDesiredStateResponse.From(state) with { T3CodeProxyUrlApplied = applied });
     }
+
+    /// <summary>The desired state with its T3 Code proxy address in normal form; call after <see cref="Validate"/>.</summary>
+    internal static VmDesiredState? Normalized(VmDesiredState? desired) =>
+        desired?.Settings.T3CodeProxyUrl is { } proxy
+            ? desired with { Settings = desired.Settings with { T3CodeProxyUrl = T3ProxyUrl.Normalize(proxy) } }
+            : desired;
 
     /// <summary>Only what reaches a shell needs a pattern; every other value is single-quoted there.</summary>
     internal static string? Validate(VmDesiredState? desired)
@@ -182,6 +194,7 @@ public static partial class ProvisionEndpoints
         if (desired.Settings.GitCloneSkipHostsB64 is { } skip && !Base64Pattern().IsMatch(skip)) return "desired.settings.gitCloneSkipHostsB64";
         if (desired.CodingAgents is { } agents && !CodingAgents.Valid(agents)) return "desired.codingAgents";
         if (desired.Settings.SwapSizeGb is { } swap && !ProvisionScript.IsSwapSize(swap)) return "desired.settings.swapSizeGb";
+        if (desired.Settings.T3CodeProxyUrl is { } proxy && T3ProxyUrl.Normalize(proxy) is null) return "desired.settings.t3CodeProxyUrl";
         return null;
     }
 
