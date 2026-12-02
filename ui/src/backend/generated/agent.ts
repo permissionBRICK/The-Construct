@@ -363,7 +363,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description The engine's POST /vms/{name}/jobs. Credentials go with a provision or a reinstall. The agent adds secrets.gitCloneCredentialsB64 from this device's git credential helper, for the user's own VM only and unless the body carries one; everything else goes to the engine as sent. The answer is the engine's (status and body), with hostsWithoutCredential: the HTTP(S) hosts of the VM's repos that had no working credential here. */
+        /** @description The engine's POST /vms/{name}/jobs. Credentials go with a provision or a reinstall. A reinstall with backupMode existing gets the named backup's key in secrets.backupKey, unwrapped here with the account's backup key (409 backup-key-not-held when none opens it). The agent adds secrets.gitCloneCredentialsB64 from this device's git credential helper, for the user's own VM only and unless the body carries one; everything else goes to the engine as sent. The answer is the engine's (status and body), with hostsWithoutCredential: the HTTP(S) hosts of the VM's repos that had no working credential here. */
         post: operations["StartVmJobWithCredentials"];
         delete?: never;
         options?: never;
@@ -752,8 +752,25 @@ export interface paths {
             cookie?: never;
         };
         get: operations["GetDeviceSettings"];
-        /** @description Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS, desktop notifications from the VMs. */
+        /** @description Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS, desktop notifications from the VMs, the microphone passthrough's capture device (`micDevice`, an id from /api/device/microphones; an empty string is the system default; it applies from the next capture start). */
         put: operations["SetDeviceSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/device/microphones": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The capture devices the microphone passthrough can record from (WASAPI on Windows; empty where this device has no microphone support) and the chosen one (`selected`, null for the system default). */
+        get: operations["ListMicrophones"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -789,6 +806,40 @@ export interface paths {
         put?: never;
         /** @description Saves a text file the UI made (an export) on this device: the OS save dialog asks where, starting with `fileName`. `saved` with its `path`, or `cancelled` when the user closed the dialog. 400 for a name with a path or an oversized file; 501 not-available where this device has no save dialog (a browser then downloads it itself). */
         post: operations["SaveDeviceFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/engines/{engine}/vms/{vm}/backups/{backup}/save-file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Saves a stored backup of the VM on this device: the OS save dialog asks where (a `.cbak` file in Downloads to start with), then the agent streams the backup from the engine into it with a header carrying its keys file, checked against its hash. The payload stays encrypted to the account's backup key. `saved` with its `path`, or `cancelled`; 501 not-available where this device has no save dialog; 409 save-failed when the file cannot be written. */
+        post: operations["SaveBackupFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/engines/{engine}/vms/{vm}/backups/restore-file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Restores a backup file saved on this device into the VM: the OS open dialog asks which, the agent checks its header and that this account's backup key opens it, streams it to the engine under its own id (unless the host still has that backup) and starts the restore job. `started` with `jobId` and `backupId` (`imported` false when the host had it), or `cancelled`. 400 not-a-backup-file, 409 backup-key-not-held, backup-id-taken, backup-corrupt; 507 host-disk-space or backup-quota; 501 not-available where this device has no open dialog. */
+        post: operations["RestoreBackupFile"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1304,6 +1355,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/upstream/repos/{id}/push": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Publishes this account's version of tracked profiles (all, or `profiles`) to the linked repository: one commit on the fetched branch with this PC's git identity, pushed with this PC's git credentials and never forced. Per profile pushed, up-to-date, conflict (left out until resolved) or missing; 409 push-rejected when the branch moved on (refresh and push again), push-refused (protected branch or hook), not-a-branch; 422 fetch-failed or push-failed. */
+        post: operations["PushUpstream"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/upstream/repos/{id}": {
         parameters: {
             query?: never;
@@ -1385,6 +1453,21 @@ export interface components {
         AutoApproveRequest: {
             on: boolean;
         };
+        BackupFileRestore: {
+            started: boolean;
+            cancelled: boolean;
+            backupId: null | string;
+            jobId: null | string;
+            imported: boolean;
+            replayed: boolean;
+        };
+        BackupFileSaved: {
+            saved: boolean;
+            cancelled: boolean;
+            path: null | string;
+            /** Format: int64 */
+            sizeBytes: null | number;
+        };
         ConfigWrite: {
             item: string;
             status: string;
@@ -1439,12 +1522,14 @@ export interface components {
             autoUpdate?: null | boolean;
             startWithOs?: null | boolean;
             notifications?: null | boolean;
+            micDevice?: null | string;
         };
         DeviceSettingsView: {
             channel: string;
             autoUpdate: boolean;
             startWithOs: null | boolean;
             notifications: boolean;
+            micDevice?: null | string;
         };
         DeviceView: {
             id: string;
@@ -1529,6 +1614,15 @@ export interface components {
             hostsWithoutCredential: string[];
         };
         JsonObject: Record<string, never>;
+        MicrophonesView: {
+            devices: components["schemas"]["MicrophoneView"][];
+            selected: null | string;
+        };
+        MicrophoneView: {
+            id: string;
+            name: string;
+            isDefault: boolean;
+        };
         OldWritersView: {
             open: string[];
         };
@@ -1564,6 +1658,10 @@ export interface components {
         };
         ProbeRequest: {
             address: string;
+        };
+        PushUpstreamRequest: {
+            profiles?: null | string[];
+            message?: null | string;
         };
         RecoverRequest: {
             engine: string;
@@ -1816,6 +1914,14 @@ export interface components {
             commit: null | string;
             error: null | string;
             files: components["schemas"]["UpstreamFileStatus"][];
+        };
+        UpstreamPushResult: {
+            id: string;
+            url: string;
+            branch: string;
+            commit: null | string;
+            results: components["schemas"]["UpstreamFileStatus"][];
+            view: components["schemas"]["UpstreamView"];
         };
         UpstreamRepoFiles: {
             id: string;
@@ -3578,6 +3684,35 @@ export interface operations {
             };
         };
     };
+    ListMicrophones: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MicrophonesView"];
+                };
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
     OpenDeviceLog: {
         parameters: {
             query?: never;
@@ -3625,6 +3760,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SaveFileView"];
+                };
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
+    SaveBackupFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                engine: string;
+                vm: string;
+                backup: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupFileSaved"];
+                };
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
+    RestoreBackupFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                engine: string;
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": null | components["schemas"]["RestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupFileRestore"];
                 };
             };
             /** @description An error. */
@@ -4738,6 +4942,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpstreamImportResult"];
+                };
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
+    PushUpstream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": null | components["schemas"]["PushUpstreamRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamPushResult"];
                 };
             };
             /** @description An error. */

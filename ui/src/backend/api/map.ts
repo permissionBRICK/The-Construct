@@ -46,6 +46,10 @@ export type VmOverrides = E['schemas']['VmOverridesResponse'];
 export type VmNetworkView = E['schemas']['VmNetworkSettingsView'];
 export type MemoryFloorView = E['schemas']['PrimaryMemoryFloorView'];
 export type NestedView = E['schemas']['VmNestedResponse'];
+export type VmBoot = E['schemas']['VmBootResponse'];
+export type VmDisk = E['schemas']['VmDiskResponse'];
+export type VmVsCodeWeb = E['schemas']['VmVsCodeWebResponse'];
+export type PendingScrubView = E['schemas']['VaultPendingScrubView'];
 export type IdlePolicyView = E['schemas']['IdlePolicyResponse'];
 export type EverythingView = A['schemas']['EverythingView'];
 
@@ -92,6 +96,11 @@ export interface VmParts {
   backupSettings?: BackupSettings | null;
   desired?: DesiredResponse | null;
   agents?: AgentsResponse | null;
+  /** Read once per VM (the boot answer asks the hypervisor) and again after a save. */
+  disk?: VmDisk | null;
+  boot?: VmBoot | null;
+  /** The last answer to a VS Code web switch. */
+  vscodeWeb?: VmVsCodeWeb | null;
   problems?: Vm['problems'];
 }
 
@@ -174,7 +183,21 @@ export function settingsFields(patch: SettingsPatch): Partial<ProvisionSettings>
   if (patch.identity?.gitEmail !== undefined) out.gitEmail = patch.identity.gitEmail.trim() || null;
   if (patch.identity?.keepCredentials !== undefined) out.gitCredentialStore = patch.identity.keepCredentials;
   if (patch.swap?.sizeGb !== undefined) out.swapSizeGb = patch.swap.sizeGb;
+  if (patch.identity?.historyDays !== undefined) out.historyRetentionDays = historyRetention(patch.identity.historyDays);
   return out as Partial<ProvisionSettings>;
+}
+
+/** The chat history a VM's backups keep, as the page shows it: `all` (0 days, kept for good) or a day count; 30 by default. */
+export function historyDays(days: number | null | undefined): string {
+  if (days === 0) return 'all';
+  return typeof days === 'number' && days > 0 ? String(days) : '30';
+}
+
+/** The page's choice as the engine stores it: `all` is 0 (never pruned), else the number of days. */
+export function historyRetention(choice: string): number {
+  if (choice === 'all') return 0;
+  const days = Number.parseInt(choice, 10);
+  return Number.isFinite(days) && days > 0 ? days : 30;
 }
 
 /** The desired state with `fields`, `projects` and `agents` changed and everything else kept as the engine sent it. */
@@ -232,13 +255,18 @@ export function toVm(id: string, engine: string, r: VmResponse, all: VmResponse[
     version: shortCommit(applied?.commit),
     changeWaits: p.status?.settingsChanged ? 'Settings' : null,
     settings: {
-      hw: { memGb: p.status?.pendingRamGb ?? r.pendingRamGb ?? r.ramGb, cpus: p.status?.pendingCpu ?? r.pendingCpu ?? r.cpu, checkpoints: false, startWithHost: false },
-      disk: { diskGb: r.diskGb, ubuntu: '' },
+      hw: {
+        memGb: p.status?.pendingRamGb ?? r.pendingRamGb ?? r.ramGb, cpus: p.status?.pendingCpu ?? r.pendingCpu ?? r.cpu,
+        checkpoints: p.boot?.automaticCheckpoints ?? false, startWithHost: p.boot?.startsWithHost ?? false,
+      },
+      // The host pins the Ubuntu release (24.04 LTS); it is not chosen per VM.
+      disk: { diskGb: p.disk?.desired ?? r.diskGb, ubuntu: '24.04' },
       idle: { afterMin: idle.timeoutMinutes, then: idle.action === 'off' ? 'never' : idle.action },
       services: services(p.desired?.desired?.settings),
       identity: {
         gitName: p.desired?.desired?.settings.gitUserName ?? '', gitEmail: p.desired?.desired?.settings.gitEmail ?? '',
-        keepCredentials: p.desired?.desired?.settings.gitCredentialStore ?? false, historyDays: '30',
+        keepCredentials: p.desired?.desired?.settings.gitCredentialStore ?? false,
+        historyDays: historyDays(p.desired?.desired?.settings.historyRetentionDays),
       },
       agents: agentSwitches(codingAgents(p.desired?.desired)),
       swap: { sizeGb: p.desired?.desired?.settings.swapSizeGb ?? 'auto' },
@@ -258,7 +286,10 @@ export function toVm(id: string, engine: string, r: VmResponse, all: VmResponse[
     })),
     projectsOn: [...(p.desired?.desired?.projects ?? [])],
     forwards: [],
-    sharing: { vscodeWeb: false, smb: false, mic: false },
+    sharing: { vscodeWeb: services(p.desired?.desired?.settings).vscodeWeb, smb: false, mic: false },
+    vscodeWebLive: p.vscodeWeb ? { applied: p.vscodeWeb.applied === true, problem: p.vscodeWeb.problem ?? null } : null,
+    diskSize: p.disk ? { currentGb: p.disk.current, desiredGb: p.disk.desired, minGb: p.disk.minimumGb, maxGb: p.disk.maximumGb, pending: p.disk.pending } : undefined,
+    checkpointsSupported: p.boot ? p.boot.checkpointsSupported : undefined,
     backups: (p.backups ?? []).map(toBackup),
     backupSchedule: { everyH: p.backupSettings?.effective.intervalHours ?? 0, keep: p.backupSettings?.effective.keep ?? 0 },
     updateTo,

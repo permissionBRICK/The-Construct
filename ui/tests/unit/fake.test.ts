@@ -499,4 +499,24 @@ describe('VM storage relocation', () => {
     expect(be.snapshot().vms.find(v => v.id === 'atlas')!.diskPath).toBe('F:\\SingleVm\\atlas.vhdx');
     expect(be.snapshot().hosts.find(h => h.id === 'pc')!.vms.find(v => v.name === 'atlas')!.diskPath).toBe('F:\\SingleVm\\atlas.vhdx');
   });
+
+  it('reinstalls with the chosen backup mode, keeps backup files and scrubs, and pushes upstream', async () => {
+    const be = new FakeBackend({ timers: false });
+    be.reinstall('atlas', false, { mode: 'existing', backupId: 'b3' });
+    expect(be.lastReinstall).toEqual({ vmId: 'atlas', freshImage: false, backup: { mode: 'existing', backupId: 'b3' } });
+    expect(activeJob(be.snapshot(), 'atlas')?.kind).toBe('reinstall');
+
+    be.saveBackupFile('atlas', 'b4');
+    expect(be.snapshot().notice?.text).toBe('Backup saved to Downloads/atlas-backup.cbak');
+
+    expect(be.snapshot().scrubs?.map(x => x.vm)).toEqual(['harbor']);
+    be.forgetScrubs('orchard', 'harbor');
+    expect(be.snapshot().scrubs).toEqual([]);
+
+    expect((await be.microphones()).map(m => m.isDefault)).toEqual([true, false]);
+    be.setPrefs({ micDevice: 'mic-headset' });
+    expect(be.snapshot().prefs.micDevice).toBe('mic-headset');
+    await expect(be.pushUpstream('nope')).rejects.toThrow('No such linked repository.');
+  });
 });
+

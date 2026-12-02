@@ -120,6 +120,19 @@ export function Field({ value, onInput, label, type = 'text', placeholder, mono,
   );
 }
 
+/** A drop-down of choices; `null` is the option labelled by `none` (a default). */
+export function Select({ value, opts, onChange, label, none }: {
+  value: string | null; opts: readonly { value: string; label: string }[]; onChange: (v: string | null) => void; label: string; none?: string;
+}) {
+  return (
+    <select class="in" aria-label={label} value={value ?? ''}
+      onChange={(e: JSX.TargetedEvent<HTMLSelectElement>) => onChange(e.currentTarget.value === '' ? null : e.currentTarget.value)}>
+      {none !== undefined && <option value="">{none}</option>}
+      {opts.map(o => <option value={o.value}>{o.label}</option>)}
+    </select>
+  );
+}
+
 /** An action that asks first, in place: the button turns into "Cancel / <verb>". */
 export function Confirm({ label, verb, icon, danger = true, sm = true, onYes, disabled }: { label: string; verb?: string; icon?: IconName; danger?: boolean; sm?: boolean; onYes: () => void; disabled?: boolean }) {
   const [asking, setAsking] = useState(false);

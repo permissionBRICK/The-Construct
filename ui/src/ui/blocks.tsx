@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import type { AgentId, Everything, FileAction, Job, SignIn, VaultFile, VaultRequest, Vm } from '../backend/types';
+import type { AgentId, Everything, FileAction, Job, ReinstallBackup, SignIn, VaultFile, VaultRequest, Vm } from '../backend/types';
 import { spanChoices, spanText } from '../backend/api/map';
 import { doneWord, failedTitle, jobWord, mainAction, repairWhen, running } from '../model/vm';
 import { shortVersion, versionParts } from '../model/update';
@@ -9,7 +9,7 @@ import { filesByVm } from '../model/vault';
 import { openExternal } from './shell';
 import { DEFAULT_WINDOWS_DISK_DIR, dirOfWindowsPath, sameWindowsDir, windowsDirError } from '../model/storage';
 import { Icon } from './icons';
-import { Bar, Btn, Confirm, Field, Pip, Row, Switch, Tag, UpTag, useFollow } from './kit';
+import { Bar, Btn, Confirm, Field, Pip, Row, Seg, Select, Switch, Tag, UpTag, useFollow } from './kit';
 import { copy, na, useApp } from './ctx';
 
 /* The blocks that sit on the stack, in the pop-out, the window's overview and the phone. */
@@ -344,18 +344,38 @@ function SignInTerminal({ si }: { si: SignIn }) {
 export function ReinstallConfirm({ vm, onCancel }: { vm: Vm; onCancel: () => void }) {
   const { be } = useApp();
   const [fresh, setFresh] = useState(false);
+  const [mode, setMode] = useState<ReinstallBackup['mode']>('save');
+  const [pick, setPick] = useState<string | null>(vm.backups[0]?.id ?? null);
+  const backupId = vm.backups.some(b => b.id === pick) ? pick : null;
+  // A new backup needs the VM running; restoring a stored one or keeping nothing does not.
+  const needsRunning = mode === 'save';
+  const ready = (!needsRunning || running(vm)) && (mode !== 'existing' || backupId !== null);
+  const go = () => {
+    if (!ready) return;
+    be.reinstall(vm.id, fresh, mode === 'existing' ? { mode, backupId: backupId! } : { mode });
+    onCancel();
+  };
   return (
     <div class="blk bad job">
       <div class="bh"><Icon n="wipe" /><b>Wipe {vm.name}?</b></div>
       <div class="bf"><span>Fresh image</span><Switch on={fresh} onChange={setFresh} label="Fresh image" /></div>
+      <div class="bf"><span>Data</span>
+        <Seg label="Data" opts={REINSTALL_MODES} labels={{ save: 'Back up first', existing: 'Restore a backup', wipe: 'Keep nothing' }} value={mode} onChange={setMode} />
+      </div>
+      {mode === 'existing' && (vm.backups.length
+        ? <div class="bf"><span>Backup</span><Select label="Backup" value={backupId} onChange={setPick} opts={vm.backups.map(b => ({ value: b.id, label: `${b.at} · ${b.kind} · ${b.size}` }))} /></div>
+        : <div class="line badc">This VM has no stored backup.</div>)}
+      {mode === 'wipe' && <div class="line badc">Nothing on the VM is kept: no backup is made or restored.</div>}
       <div class="two">
         <Btn onClick={onCancel}>Cancel</Btn>
-        {/* Asked while it ran, then shut down: the reinstall needs it running for its backup. */}
-        <Btn kind="red" onClick={() => { if (!running(vm)) return; be.reinstall(vm.id, fresh); onCancel(); }} disabled={!running(vm)} title={running(vm) ? undefined : NEEDS_RUNNING}>Reinstall</Btn>
+        {/* Asked while it ran, then shut down: a reinstall that backs up first needs it running. */}
+        <Btn kind="red" onClick={go} disabled={!ready} title={needsRunning && !running(vm) ? NEEDS_RUNNING : undefined}>Reinstall</Btn>
       </div>
     </div>
   );
 }
+
+const REINSTALL_MODES = ['save', 'existing', 'wipe'] as const;
 
 /** One-time discovery tooltip anchored off the Update button when an update is available and auto-update is off. */
 function AutoUpdateTip() {

@@ -376,10 +376,16 @@ describe('ApiBackend', () => {
     const { be, calls, settle } = world();
     await be.start();
     const before = calls.length;
-    be.saveSettings('atlas', { identity: { historyDays: '90' } });
+    be.setVmPassword('atlas', 'secret');
     expect(be.snapshot().notice?.text).toBe('Not available yet');
-    be.saveSettings('atlas', { disk: { diskGb: 120 } });
-    be.setSharing('atlas', 'vscodeWeb', true);
+    // The host pins the Ubuntu release, and the idle policy decides whether a VM starts with its host.
+    be.saveSettings('atlas', { disk: { ubuntu: '22.04' } });
+    expect(be.snapshot().notice?.text).toBe('The host sets the Ubuntu release (24.04 LTS)');
+    be.saveSettings('atlas', { hw: { startWithHost: true } });
+    be.reinstall('atlas', false, { mode: 'existing', backupId: 'f'.repeat(32) });
+    be.saveBackupFile('atlas', 'f'.repeat(32));
+    be.forgetScrubs(E1, 'atlas');
+    be.exportRecoveryCode('file', []);
     be.takeBack('no-such-lease');
     be.closeForward('atlas', 'no-such-forward');
     be.retryHostJob(E1, 'no-such-job');
@@ -3053,5 +3059,254 @@ describe('ApiBackend: UI parity, group 1', () => {
     expect(be.snapshot().na).not.toContain('notifications');
     expect(be.snapshot().na).not.toContain('log');
     expect(be.snapshot().na).not.toContain('t3-proxy');
+  });
+});
+
+describe('ApiBackend VM settings, reinstall and backup files', () => {
+  const P = `/api/engines/${E1}/api/v1`;
+  const disk = (desired: number, current = 60) => ({ current, desired, pending: desired !== current, minimumGb: 8, maximumGb: 500, appliesOn: 'next-reinstall' });
+  const boot = (on: boolean, supported = true) => ({ checkpointsSupported: supported, automaticCheckpoints: on, startsWithHost: true, startWithHostFollows: 'idle-policy' });
+
+  it('leaves only the parts the API cannot offer as not available', async () => {
+    const { be } = world();
+    await be.start();
+    for (const f of ['sharing', 'vm-disk', 'vm-boot', 'vm-history', 'export-code'] as const) expect(be.snapshot().na).not.toContain(f);
+    for (const f of ['vm-password', 'code-reveal', 'windows-sign-in'] as const) expect(be.snapshot().na).toContain(f);
+  });
+
+  it('reads the disk and boot settings once per VM, saves them on their own routes, and shows what the engine answered', async () => {
+    const { be, calls, on, settle } = world();
+    on('GET', `${P}/vms/atlas/disk`, { json: disk(60) });
+    on('GET', `${P}/vms/atlas/boot`, { json: boot(false) });
+    on('PUT', `${P}/vms/atlas/disk`, b => ({ json: disk((b as { diskGb: number }).diskGb) }));
+    on('PUT', `${P}/vms/atlas/boot`, b => ({ json: boot((b as { automaticCheckpoints: boolean }).automaticCheckpoints) }));
+    await be.start();
+    let atlas = be.snapshot().vms.find(v => v.name === 'atlas')!;
+    expect(atlas.diskSize).toEqual({ currentGb: 60, desiredGb: 60, minGb: 8, maxGb: 500, pending: false });
+    expect(atlas.checkpointsSupported).toBe(true);
+    expect(atlas.settings.hw).toMatchObject({ checkpoints: false, startWithHost: true });
+    expect(atlas.settings.disk.ubuntu).toBe('24.04');
+    await (be as unknown as { refreshAll(): Promise<void> }).refreshAll();
+    expect(calls.filter(c => c.path === `${P}/vms/atlas/boot` && c.method === 'GET')).toHaveLength(1);
+
+    be.saveSettings('atlas', { disk: { diskGb: 200 } });
+    await settle();
+    expect(calls.find(c => c.method === 'PUT' && c.path === `${P}/vms/atlas/disk`)!.body).toEqual({ diskGb: 200 });
+    atlas = be.snapshot().vms.find(v => v.name === 'atlas')!;
+    expect(atlas.diskSize).toMatchObject({ currentGb: 60, desiredGb: 200, pending: true });
+    expect(atlas.settings.disk.diskGb).toBe(200);
+    expect(be.snapshot().notice?.text).toBe('Saved; the next reinstall builds a 200 GB disk');
+
+    be.saveSettings('atlas', { hw: { checkpoints: true } });
+    await settle();
+    expect(calls.find(c => c.method === 'PUT' && c.path === `${P}/vms/atlas/boot`)!.body).toEqual({ automaticCheckpoints: true });
+    expect(be.snapshot().vms.find(v => v.name === 'atlas')!.settings.hw.checkpoints).toBe(true);
+    // Neither went into the desired state nor restarted the VM.
+    expect(posts(calls).some(c => c.path.endsWith('/desired') || c.path.endsWith('/lifecycle'))).toBe(false);
+  });
+
+  it('shows a host without checkpoints, and an engine without the routes, as it was', async () => {
+    const { be, on } = world({ engines: [{ id: E1, name: 'orchard', url: 'https://orchard.test:8443' }, { id: E2, name: 'lab', url: 'https://lab.test:8443' }] });
+    on('GET', `/api/engines/${E2}/api/v1/vms/harbor/boot`, { json: boot(false, false) });
+    await be.start();
+    const s = be.snapshot();
+    expect(s.vms.find(v => v.name === 'harbor')!.checkpointsSupported).toBe(false);
+    const atlas = s.vms.find(v => v.name === 'atlas')!;
+    expect(atlas.checkpointsSupported).toBeUndefined();
+    expect(atlas.diskSize).toBeUndefined();
+    expect(atlas.settings.disk.diskGb).toBe(60);
+  });
+
+  it('keeps the chat history days in the desired state: all is 0, a number is days', async () => {
+    const { be, on, settle } = world();
+    const stored: { settings: Record<string, unknown> }[] = [];
+    on('GET', `${P}/vms/atlas/desired`, { json: { desired: { projects: [], settings: { historyRetentionDays: 0 } }, hash: 'h', updatedAt: null, updatedBy: null } });
+    on('PUT', `${P}/vms/atlas/desired`, b => { stored.push(b as never); return { json: { desired: b, hash: 'h2', updatedAt: null, updatedBy: null } }; });
+    on('GET', `${P}/vms/harbor/desired`, { json: { desired: { projects: [], settings: { historyRetentionDays: 365 } }, hash: 'h', updatedAt: null, updatedBy: null } });
+    await be.start();
+    expect(be.snapshot().vms.find(v => v.name === 'atlas')!.settings.identity.historyDays).toBe('all');
+    be.saveSettings('atlas', { identity: { historyDays: '90' } });
+    await settle();
+    be.saveSettings('atlas', { identity: { historyDays: 'all' } });
+    await settle();
+    expect(stored.map(d => d.settings.historyRetentionDays)).toEqual([90, 0]);
+    expect(be.snapshot().notice?.text).toBe('Saved, applies at the next reprovision');
+  });
+
+  it('switches VS Code web in the running VM and says when it applies later', async () => {
+    const { be, calls, on, settle } = world();
+    let answer: { wanted: boolean; installed: boolean | null; active: boolean | null; applied: boolean; problem: string | null; port: number } =
+      { wanted: false, installed: true, active: false, applied: true, problem: null, port: 8000 };
+    // The engine keeps the switch in the VM's desired state, which the next read shows.
+    on('PUT', `${P}/vms/atlas/vscode-web`, () => {
+      on('GET', `${P}/vms/atlas/desired`, { json: { desired: { projects: [], settings: { vsCodeServeWeb: answer.wanted ? 'true' : 'false' } }, hash: 'h', updatedAt: null, updatedBy: null } });
+      return { json: answer };
+    });
+    await be.start();
+    expect(be.snapshot().vms.find(v => v.name === 'atlas')!.sharing.vscodeWeb).toBe(true);
+    be.setSharing('atlas', 'vscodeWeb', false);
+    await settle();
+    expect(calls.find(c => c.method === 'PUT' && c.path === `${P}/vms/atlas/vscode-web`)!.body).toEqual({ on: false });
+    let atlas = be.snapshot().vms.find(v => v.name === 'atlas')!;
+    expect(atlas.sharing.vscodeWeb).toBe(false);
+    expect(atlas.vscodeWebLive).toEqual({ applied: true, problem: null });
+    expect(be.snapshot().notice?.text).toBe('VS Code web stopped');
+
+    answer = { wanted: true, installed: null, active: null, applied: false, problem: 'vm-not-running', port: 8000 };
+    be.setSharing('atlas', 'vscodeWeb', true);
+    await settle();
+    atlas = be.snapshot().vms.find(v => v.name === 'atlas')!;
+    expect(atlas.sharing.vscodeWeb).toBe(true);
+    expect(atlas.vscodeWebLive).toEqual({ applied: false, problem: 'vm-not-running' });
+    expect(be.snapshot().notice?.text).toBe('Saved; atlas starts VS Code web with it');
+  });
+
+  it('reinstalls keeping a new backup by default, a stored backup, or nothing', async () => {
+    const { be, calls, on, settle } = world();
+    let n = 0;
+    on('POST', `/api/engines/${E1}/vms/atlas/jobs`, () => ({ status: 202, json: { jobId: `r${++n}`, kind: 'reinstall', replayed: false } }));
+    for (const id of ['r1', 'r2', 'r3']) on('GET', `${P}/jobs/${id}`, { json: job(id, 'atlas', 'succeeded', 'reinstall') });
+    await be.start();
+    be.reinstall('atlas', true);
+    await settle();
+    be.reinstall('atlas', false, { mode: 'existing', backupId: 'c'.repeat(32) });
+    await settle();
+    be.reinstall('atlas', false, { mode: 'wipe' });
+    await settle();
+    const bodies = posts(calls).filter(c => c.path === `/api/engines/${E1}/vms/atlas/jobs`).map(c => c.body as Record<string, unknown>);
+    expect(bodies.map(b => [b.kind, b.freshImage, b.backupMode, b.backupId])).toEqual([
+      ['reinstall', true, undefined, undefined], ['reinstall', false, 'existing', 'c'.repeat(32)], ['reinstall', false, 'wipe', undefined],
+    ]);
+    // The agent adds the backup's key; the page never holds it.
+    expect(bodies.every(b => b.secrets === undefined)).toBe(true);
+  });
+
+  it('saves a stored backup to a file and restores one from a file through the agent\'s dialogs', async () => {
+    const { be, calls, on, settle } = world();
+    const id = 'c'.repeat(32);
+    on('POST', `/api/engines/${E1}/vms/atlas/backups/${id}/save-file`, { json: { saved: true, cancelled: false, path: '/home/u/Downloads/atlas-backup.cbak', sizeBytes: 400e6 } });
+    let restore: unknown = { started: true, cancelled: false, backupId: 'd'.repeat(32), jobId: 'rs1', imported: true, replayed: false };
+    on('POST', `/api/engines/${E1}/vms/atlas/backups/restore-file`, () => ({ json: restore }));
+    on('GET', `${P}/jobs/rs1`, { json: job('rs1', 'atlas', 'running', 'restore') });
+    on('GET', `${P}/jobs`, { json: [job('rs1', 'atlas', 'running', 'restore')] });
+    await be.start();
+    be.saveBackupFile('atlas', id);
+    await settle();
+    expect(be.snapshot().notice?.text).toBe('Backup saved to /home/u/Downloads/atlas-backup.cbak');
+    // Nothing of the backup passed through the page: the call has no body.
+    expect(calls.find(c => c.path.endsWith('/save-file'))!.body).toBeUndefined();
+
+    be.restoreBackupFile('atlas');
+    await settle();
+    expect((calls.find(c => c.path.endsWith('/restore-file'))!.body as { requestId: string }).requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(activeJob(be.snapshot(), 'atlas')).toMatchObject({ kind: 'restore', state: 'running' });
+
+    // Cancelled in the dialog: nothing is followed.
+    restore = { started: false, cancelled: true, backupId: null, jobId: null, imported: false, replayed: false };
+    const reads = calls.filter(c => c.path.startsWith(`${P}/jobs/`)).length;
+    be.restoreBackupFile('atlas');
+    await settle();
+    expect(calls.filter(c => c.path.startsWith(`${P}/jobs/`)).length).toBe(reads);
+
+    // A refusal shows the agent's reason.
+    on('POST', `/api/engines/${E1}/vms/atlas/backups/restore-file`, { status: 409, json: { title: 'Neither this account\'s backup key nor an old backup key it holds opens that backup.', status: 409, code: 'backup-key-not-held' } });
+    be.restoreBackupFile('atlas');
+    await settle();
+    expect(be.snapshot().notice?.text).toBe('Neither this account\'s backup key nor an old backup key it holds opens that backup.');
+  });
+});
+
+describe('ApiBackend recovery code, microphone, upstream push and pending scrubs', () => {
+  const P = `/api/engines/${E1}/api/v1`;
+  const CODE = ['ABCD', 'EFGH', 'JKLM', 'NPQR'];
+
+  it('saves the recovery code as a text file through the agent\'s save dialog', async () => {
+    const { be, calls, on, settle } = world();
+    on('POST', '/api/device/save-file', { json: { saved: true, cancelled: false, path: '/home/u/Downloads/construct-recovery-code.txt' } });
+    await be.start();
+    be.exportRecoveryCode('file', CODE, 'acct1');
+    await settle();
+    const body = calls.find(c => c.path === '/api/device/save-file')!.body as { fileName: string; content: string; filterLabel: string; extension: string };
+    expect([body.fileName, body.filterLabel, body.extension]).toEqual(['construct-recovery-code.txt', 'Text file', 'txt']);
+    expect(body.content).toContain('ABCD-EFGH-JKLM-NPQR');
+    expect(body.content).toContain('Account: acct1');
+    expect(be.snapshot().notice?.text).toBe('Saved to /home/u/Downloads/construct-recovery-code.txt');
+  });
+
+  it('downloads the recovery code in a plain browser tab without a save dialog, and prints it from a frame of its own', async () => {
+    const { be, on, settle } = world();
+    on('POST', '/api/device/save-file', { status: 501, json: { title: 'Saving a file is not available on this device.', status: 501, code: 'not-available' } });
+    const clicked: string[] = [];
+    let printed = '';
+    const pre = { textContent: '', style: { cssText: '' } };
+    const frame = {
+      style: { cssText: '' }, setAttribute() {}, remove() {},
+      contentWindow: {
+        document: { title: '', createElement: () => pre, body: { appendChild() {} } },
+        addEventListener() {}, focus() {}, print() { printed = pre.textContent; },
+      },
+    };
+    vi.stubGlobal('document', {
+      createElement: (tag: string) => tag === 'iframe' ? frame : ({ click() { clicked.push((this as unknown as { download: string }).download); }, remove() {} }),
+      body: { appendChild() {} },
+    });
+    await be.start();
+    be.exportRecoveryCode('file', CODE);
+    await settle();
+    expect(clicked).toEqual(['construct-recovery-code.txt']);
+    be.exportRecoveryCode('print', CODE, 'acct1');
+    expect(printed).toContain('ABCD-EFGH-JKLM-NPQR');
+    expect(frame.contentWindow.document.title).toBe('Construct recovery code');
+    vi.unstubAllGlobals();
+  });
+
+  it('lists the microphones and keeps the chosen one on the agent, empty for the system default', async () => {
+    const { be, calls, on, settle } = world();
+    let micDevice: string | null = 'mic-2';
+    on('GET', '/api/device/settings', () => ({ json: { channel: 'stable', autoUpdate: false, startWithOs: false, notifications: true, micDevice } }));
+    on('PUT', '/api/device/settings', b => { const v = (b as { micDevice: string }).micDevice; micDevice = v || null; return { json: { channel: 'stable', autoUpdate: false, startWithOs: false, notifications: true, micDevice } }; });
+    on('GET', '/api/device/microphones', { json: { devices: [{ id: 'mic-1', name: 'Built-in', isDefault: true }, { id: 'mic-2', name: 'Headset', isDefault: false }], selected: 'mic-2' } });
+    await be.start();
+    expect(be.snapshot().prefs.micDevice).toBe('mic-2');
+    expect(await be.microphones()).toEqual([{ id: 'mic-1', name: 'Built-in', isDefault: true }, { id: 'mic-2', name: 'Headset', isDefault: false }]);
+    be.setPrefs({ micDevice: null });
+    await settle();
+    expect(calls.filter(c => c.method === 'PUT' && c.path === '/api/device/settings').map(c => c.body)).toEqual([{ micDevice: '' }]);
+    expect(be.snapshot().prefs.micDevice).toBeNull();
+  });
+
+  it('pushes a linked repository\'s profiles and reports each, and a refused push as the agent said', async () => {
+    const { be, calls, on } = world();
+    const view = { running: false, refreshedAt: '2026-11-21T14:05:00Z', links: [{ id: 'r1', url: 'https://git.example.test/team/configs.git', ref: 'main', commit: 'e'.repeat(40), error: null,
+      files: [{ profile: 'webshop', path: 'projects/webshop.json', state: 'up-to-date', message: null }] }] };
+    on('POST', '/api/upstream/repos/r1/push', { json: { id: 'r1', url: 'https://git.example.test/team/configs.git', branch: 'main', commit: 'e'.repeat(40),
+      results: [{ profile: 'webshop', path: 'projects/webshop.json', state: 'pushed', message: null }, { profile: 'api', path: 'projects/api.json', state: 'conflict', message: 'Resolve the open conflict on this profile first.' }], view } });
+    await be.start();
+    const r = await be.pushUpstream('r1', undefined, ' share it ');
+    expect(calls.find(c => c.path === '/api/upstream/repos/r1/push')!.body).toEqual({ message: 'share it' });
+    expect(r).toEqual({ branch: 'main', commit: 'e'.repeat(40), results: [
+      { profile: 'webshop', path: 'projects/webshop.json', state: 'pushed', message: null },
+      { profile: 'api', path: 'projects/api.json', state: 'conflict', message: 'Resolve the open conflict on this profile first.' },
+    ] });
+    expect(be.snapshot().notice?.text).toBe('Pushed 1 profile to main');
+    expect(be.snapshot().upstream!.repos[0].files[0].state).toBe('up-to-date');
+
+    on('POST', '/api/upstream/repos/r1/push', { status: 409, json: { title: 'The branch moved on upstream since it was read; refresh and push again.', status: 409, code: 'push-rejected' } });
+    await expect(be.pushUpstream('r1', ['webshop'])).rejects.toThrow('The branch moved on upstream since it was read; refresh and push again.');
+    expect(calls.filter(c => c.path === '/api/upstream/repos/r1/push').at(-1)!.body).toEqual({ profiles: ['webshop'] });
+  });
+
+  it('lists the scrubs a VM still owes by name only and forgets them on request', async () => {
+    const { be, calls, on, settle } = world();
+    let vms = [{ vm: 'atlas', count: 2, names: ['deploy-key', 'forge-token'], since: Date.parse('2026-11-20T10:00:00Z'), delivered: true }];
+    on('GET', `${P}/vault/scrubs`, () => ({ json: { vms } }));
+    on('DELETE', `${P}/vault/scrubs/atlas`, () => { vms = []; return { status: 204 }; });
+    await be.start();
+    await settle();
+    expect(be.snapshot().scrubs).toEqual([{ hostId: E1, vm: 'atlas', count: 2, names: ['deploy-key', 'forge-token'], since: expect.any(String), delivered: true }]);
+    be.forgetScrubs(E1, 'atlas');
+    await settle();
+    expect(calls.some(c => c.method === 'DELETE' && c.path === `${P}/vault/scrubs/atlas`)).toBe(true);
+    expect(be.snapshot().scrubs).toEqual([]);
   });
 });
