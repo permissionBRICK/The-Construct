@@ -13,15 +13,20 @@ public static partial class T3ProxyUrl
 {
     public const string Error = "Enter an http(s) address without a path, query or fragment, e.g. https://t3.example.test:8443, or leave it empty.";
 
-    /// <summary>The normalized address ("" to remove it), or null when <paramref name="value"/> is not one.</summary>
+    /// <summary>
+    /// The normalized address ("" to remove it), or null when <paramref name="value"/> is not one. Only an empty (or blank)
+    /// value removes it: a lone <c>/</c> is not an address. A bracketed host must be an IPv6 address.
+    /// </summary>
     public static string? Normalize(string? value)
     {
         var v = (value ?? "").Trim(' ', '\t', '\n', '\r', '\f', '\v');
-        if (v.EndsWith('/')) v = v[..^1];
         if (v.Length == 0) return "";
+        if (v.EndsWith('/')) v = v[..^1];
         var m = Origin().Match(v);
         if (!m.Success) return null;
-        if (m.Groups[1].Success && int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) is < 1 or > 65535) return null;
+        if (m.Groups[1].Success && !(System.Net.IPAddress.TryParse(m.Groups[1].Value, out var ip) && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6))
+            return null;
+        if (m.Groups[2].Success && int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture) is < 1 or > 65535) return null;
         return v;
     }
 
@@ -49,6 +54,6 @@ public static partial class T3ProxyUrl
             "bash \"$renderer\" \"$CONFIG_FILE\" T3CODE_PROXY_URL \"$url\"\n";
     }
 
-    [GeneratedRegex(@"^https?://(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?\z", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^https?://(?:[A-Za-z0-9._-]+|\[([0-9A-Fa-f:.]+)\])(?::([0-9]{1,5}))?\z", RegexOptions.CultureInvariant)]
     private static partial Regex Origin();
 }

@@ -561,14 +561,17 @@ export interface AddHostRequest { address: string; pin: string; signIn: 'windows
 
 /** An admin's controls of one VM. A part is null when the engine does not offer it for this VM (or the read failed). */
 export interface HostVmAdmin {
-  /** Per-VM delegation overrides; null fields follow the owner's allowance (`effective`). */
+  /** Per-VM delegation overrides; null fields follow the owner's allowance (`effective`). The lifetime shows in hours
+      (`maxChildLifetimeHours`, rounded to 0.1); `maxChildLifetimeSeconds` is the stored value, kept as it is unless the
+      hours are changed. */
   overrides: {
-    allowChildCreation: boolean | null; maxRetainedChildren: number | null; maxChildLifetimeHours: number | null;
+    allowChildCreation: boolean | null; maxRetainedChildren: number | null; maxChildLifetimeHours: number | null; maxChildLifetimeSeconds: number | null;
     allowNeverLifetime: boolean | null; allowSharing: boolean | null;
     effective: { allowChildCreation: boolean; maxRetainedChildren: number; maxChildLifetimeHours: number | null; allowNeverLifetime: boolean; allowSharing: boolean };
   } | null;
-  /** The VM's own address (Proxmox): a static IPv4 with prefix, its gateway and DNS servers; empty is DHCP. */
-  network: { address: string; gateway: string; dns: string[]; maySetAddress: boolean; pending: boolean; appliesOn: string } | null;
+  /** The VM's own address (Proxmox): the static IPv4 with prefix the admin set (`address`, empty is DHCP), its gateway and
+      DNS servers; `applied` is the address the VM has now (DHCP's or the static one), shown only. */
+  network: { address: string; applied: string; gateway: string; dns: string[]; maySetAddress: boolean; pending: boolean; appliesOn: string } | null;
   /** The VM's memory floor in GB; null follows the host's. */
   memoryFloor: { minimumGb: number | null; effectiveMb: number | null; source: string; mayEdit: boolean } | null;
   nested: { desired: boolean; current: boolean; pending: boolean; selectable: boolean; appliesOn: string } | null;

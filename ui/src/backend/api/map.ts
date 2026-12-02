@@ -116,15 +116,51 @@ function services(p: ProvisionSettings | null | undefined): VmSettings['services
 export const PROXY_URL_ERROR = 'Enter an http(s) address without a path, query or fragment, e.g. https://t3.example.net:8443, or leave it empty.';
 
 /** The T3 Code proxy address in the form the engine and `construct config set t3-proxy-url` store it: an http(s)
-    origin (host name, IPv4 or bracketed IPv6, optional port 1-65535), one trailing slash dropped; "" removes it.
-    Null when it is not one. */
+    origin (host name, IPv4 or bracketed IPv6, optional port 1-65535), one trailing slash dropped; only an empty value
+    removes it (""), a lone "/" is not one. Null when it is not one. */
 export function normalizeProxyUrl(value: string): string | null {
   let v = value.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, '');
-  if (v.endsWith('/')) v = v.slice(0, -1);
   if (v === '') return '';
-  const m = /^https?:\/\/(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::(\d{1,5}))?$/.exec(v);
-  if (!m || (m[1] !== undefined && (Number(m[1]) < 1 || Number(m[1]) > 65535))) return null;
+  if (v.endsWith('/')) v = v.slice(0, -1);
+  const m = /^https?:\/\/(?:[A-Za-z0-9._-]+|\[([0-9A-Fa-f:.]+)\])(?::(\d{1,5}))?$/.exec(v);
+  if (!m || (m[1] !== undefined && !isIpv6(m[1])) || (m[2] !== undefined && (Number(m[2]) < 1 || Number(m[2]) > 65535))) return null;
   return v;
+}
+
+const hexGroups = (text: string, min: number, max: number) => {
+  if (text === '') return min === 0;
+  const groups = text.split(':');
+  return groups.length >= min && groups.length <= max && groups.every(g => /^[0-9A-Fa-f]{1,4}$/.test(g));
+};
+
+/** An IPv6 address as it goes between brackets: eight groups, or fewer around one "::", the last 32 bits optionally as
+    dotted IPv4 (the rule of the engine's IPAddress parse and the guest's `construct config`). */
+export function isIpv6(text: string): boolean {
+  let a = text;
+  let groups = 8;
+  if (!/^[0-9A-Fa-f:.]+$/.test(a) || !a.includes(':')) return false;
+  if (a.includes('.')) {
+    const tail = a.slice(a.lastIndexOf(':') + 1);
+    const parts = tail.split('.');
+    if (parts.length !== 4 || !parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255)) return false;
+    const head = a.slice(0, a.length - tail.length);
+    a = head.endsWith('::') ? head : head.slice(0, -1);
+    groups = 6;
+  }
+  if (a.includes(':::')) return false;
+  const at = a.indexOf('::');
+  if (at < 0) return hexGroups(a, groups, groups);
+  const left = a.slice(0, at);
+  const right = a.slice(at + 2);
+  if (right.includes('::')) return false;
+  const count = (t: string) => (t === '' ? 0 : t.split(':').length);
+  return hexGroups(left, 0, groups - 1) && hexGroups(right, 0, groups - 1) && count(left) + count(right) <= groups - 1;
+}
+
+/** What the proxy field sends when the user applies it: the typed address (or, untouched, the stored one) in normal
+    form, "" to remove it; null while it is not an address. Sent even when it equals the stored one. */
+export function proxySubmission(typed: string | null, stored: string): string | null {
+  return normalizeProxyUrl(typed ?? stored);
 }
 
 /** A Services, Identity or swap patch as the fields of ProvisionSettings it changes; fields the page does not show are not named.
@@ -418,20 +454,30 @@ export function toVmUsage(read: Partial<Record<'today' | 'month' | 'all', UsageS
 
 const hours = (s: number | null | undefined) => (s === null || s === undefined ? null : Math.round((s / 3600) * 10) / 10);
 
+/** The override lifetime in seconds to store: the stored seconds while the hours shown for them are unchanged (an edit of
+    another override keeps 90 minutes at 90 minutes, not 1.5 h rounded), else the hours entered. */
+export function lifetimeSeconds(v: { maxChildLifetimeHours: number | null; maxChildLifetimeSeconds?: number | null }): number | null {
+  if (v.maxChildLifetimeHours === null) return null;
+  const stored = v.maxChildLifetimeSeconds ?? null;
+  return stored !== null && hours(stored) === v.maxChildLifetimeHours ? stored : Math.round(v.maxChildLifetimeHours * 3600);
+}
+
 /** The admin controls of one VM from what each route answered; a part whose route failed (or does not apply) is null. */
 export function toHostVmAdmin(o: VmOverrides | null, n: VmNetworkView | null, m: MemoryFloorView | null, x: NestedView | null, i: IdlePolicyView | null,
   problems: string[] = []): HostVmAdmin {
   return {
     overrides: o && {
       allowChildCreation: o.stored?.allowChildCreation ?? null, maxRetainedChildren: o.stored?.maxRetainedChildren ?? null,
-      maxChildLifetimeHours: hours(o.stored?.maxChildLifetimeSeconds), allowNeverLifetime: o.stored?.allowNeverLifetime ?? null, allowSharing: o.stored?.allowSharing ?? null,
+      maxChildLifetimeHours: hours(o.stored?.maxChildLifetimeSeconds), maxChildLifetimeSeconds: o.stored?.maxChildLifetimeSeconds ?? null, allowNeverLifetime: o.stored?.allowNeverLifetime ?? null, allowSharing: o.stored?.allowSharing ?? null,
       effective: {
         allowChildCreation: o.effective.allowChildCreation, maxRetainedChildren: o.effective.maxRetainedChildren, maxChildLifetimeHours: hours(o.effective.maxChildLifetimeSeconds),
         allowNeverLifetime: o.effective.allowNeverLifetime, allowSharing: o.effective.allowSharing,
       },
     },
     network: n && {
-      address: n.desiredAddress ?? n.address ?? '', gateway: n.gateway ?? '', dns: [...(n.dns ?? [])], maySetAddress: n.maySetAddress, pending: n.pending, appliesOn: n.appliesOn ?? '',
+      // The editor holds only the static address the admin set: the one the VM has now (from DHCP, without a prefix)
+      // would come back after a clear.
+      address: n.desiredAddress ?? '', applied: n.address ?? '', gateway: n.gateway ?? '', dns: [...(n.dns ?? [])], maySetAddress: n.maySetAddress, pending: n.pending, appliesOn: n.appliesOn ?? '',
     },
     memoryFloor: m && { minimumGb: m.minimumRamGb ?? null, effectiveMb: m.effectiveMinimumRamMb ?? null, source: m.source, mayEdit: m.mayEdit },
     nested: x && { desired: x.desired, current: x.current, pending: x.pending, selectable: x.selectable && x.available, appliesOn: x.appliesOn },

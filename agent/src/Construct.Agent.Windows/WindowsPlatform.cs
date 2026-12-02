@@ -80,6 +80,53 @@ internal sealed partial class WindowsPlatform : IDevicePlatform, IAgentLauncher
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// The Windows save dialog on its own STA thread, owned by an invisible top-most form so it shows in front of the
+    /// agent's window; the file is written as UTF-8 without a BOM. Closing the dialog is a cancel.
+    /// </summary>
+    public Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct)
+    {
+        var done = new TaskCompletionSource<SaveFileResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var owner = new System.Windows.Forms.Form
+                {
+                    TopMost = true, ShowInTaskbar = false, FormBorderStyle = System.Windows.Forms.FormBorderStyle.None, Opacity = 0,
+                    StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen, Size = new System.Drawing.Size(1, 1),
+                };
+                owner.Show();
+                owner.Activate();
+                using var dialog = new System.Windows.Forms.SaveFileDialog
+                {
+                    FileName = suggestedName,
+                    InitialDirectory = DownloadsFolder(),
+                    OverwritePrompt = true,
+                    AddExtension = extension is not null,
+                    DefaultExt = extension ?? "",
+                    Filter = extension is null ? "All files (*.*)|*.*" : $"{filterLabel ?? extension.ToUpperInvariant() + " file"} (*.{extension})|*.{extension}|All files (*.*)|*.*",
+                };
+                if (dialog.ShowDialog(owner) != System.Windows.Forms.DialogResult.OK || string.IsNullOrEmpty(dialog.FileName)) { done.TrySetResult(SaveFileResult.Cancel); return; }
+                File.WriteAllText(dialog.FileName, content, new UTF8Encoding(false));
+                done.TrySetResult(SaveFileResult.At(dialog.FileName));
+            }
+            catch (Exception ex)
+            {
+                done.TrySetException(ex is IOException or UnauthorizedAccessException
+                    ? new AgentFailure(409, "save-failed", "The file could not be saved there: " + ex.Message)
+                    : ex);
+            }
+        }) { IsBackground = true, Name = "save-dialog" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return done.Task.WaitAsync(ct);
+    }
+
+    /// <summary>The user's Downloads folder (its known-folder path under the profile), else Documents.</summary>
+    private string DownloadsFolder() =>
+        Path.Combine(Home, "Downloads") is var downloads && Directory.Exists(downloads) ? downloads : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+
     public Task OpenTerminalAsync(string alias, CancellationToken ct)
     {
         // A console window running ssh with the alias from ~/.ssh/config.

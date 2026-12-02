@@ -75,6 +75,16 @@ public static class DeviceRoutes
             return TypedResults.NoContent();
         }).WithName("OpenDeviceLog").WithDescription("Shows the agent's log file in the file manager of this device (selected in its folder where the platform can); 501 not-available where it has none.");
 
+        api.MapPost("/device/save-file", async ([FromBody] SaveFileRequest request, CancellationToken ct) =>
+        {
+            if (SaveFileRules.Problem(request) is { } problem) throw new AgentFailure(400, "invalid-request", problem);
+            var result = await device.Platform.SaveTextFileAsync(request.FileName.Trim(), request.Content, request.FilterLabel?.Trim() is { Length: > 0 } label ? label : null,
+                request.Extension?.Trim().TrimStart('.') is { Length: > 0 } extension ? extension : null, ct);
+            return TypedResults.Ok(new SaveFileView(result.Saved, result.Cancelled, result.Path));
+        }).WithName("SaveDeviceFile")
+            .WithDescription("Saves a text file the UI made (an export) on this device: the OS save dialog asks where, starting with `fileName`. " +
+                "`saved` with its `path`, or `cancelled` when the user closed the dialog. 400 for a name with a path or an oversized file; 501 not-available where this device has no save dialog (a browser then downloads it itself).");
+
         api.MapGet("/device/ssh-key", async (CancellationToken ct) =>
             TypedResults.Ok(new SshKeyView(await device.Ssh.EnsureDeviceKeyAsync("construct-agent", ct), device.Ssh.DeviceKeyPath))).WithName("GetDeviceSshKey")
             .WithDescription("The device's SSH public key (created on first use); a VM must authorize it before forwards, notifications and the open actions reach it.");
@@ -131,8 +141,12 @@ public static class DeviceRoutes
                 "With `threadId` (and `environmentId`, the VM's T3 environment) T3 Desktop opens on that thread (`threadOpened`); the web UI opens without it.");
 
         vm.MapPost("/console", async (string engine, string vm, [FromBody] ConsoleOpenRequest request, CancellationToken ct) =>
-            TypedResults.Ok(await device.Actions.OpenConsoleAsync(engine, vm, request.Child, ct))).WithName("OpenVmConsole")
+        {
+            await device.Actions.OpenConsoleAsync(engine, vm, request.Child, ct);
+            return TypedResults.NoContent();
+        }).WithName("OpenVmConsole")
             .WithDescription("Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. " +
+                "204 once it opened: the link carries a reusable ticket, so it never leaves this device's browser. A failure closes the console forwards this call created. " +
                 "409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links.");
 
         vm.MapPost("/t3-pairing", async (string engine, string vm, CancellationToken ct) =>
@@ -216,6 +230,33 @@ public sealed record DeviceFeatures(string Platform, bool Notifications, bool Mi
 public sealed record DeviceSettingsView(string Channel, bool AutoUpdate, bool? StartWithOs, bool Notifications);
 
 public sealed record DeviceSettingsRequest(string? Channel = null, bool? AutoUpdate = null, bool? StartWithOs = null, bool? Notifications = null);
+
+/// <summary>A text file to save on this device: its suggested name (no folder), its text, and optionally the save dialog's filter.</summary>
+public sealed record SaveFileRequest(string FileName, string Content, string? FilterLabel = null, string? Extension = null);
+
+/// <summary>Whether the file was saved (and where), or the user cancelled the dialog.</summary>
+public sealed record SaveFileView(bool Saved, bool Cancelled, string? Path);
+
+/// <summary>What a save request may carry.</summary>
+public static class SaveFileRules
+{
+    /// <summary>The largest text a save takes (16 MiB of UTF-16 characters).</summary>
+    public const int MaxContent = 16 * 1024 * 1024;
+
+    /// <summary>Why <paramref name="request"/> cannot be saved, or null.</summary>
+    public static string? Problem(SaveFileRequest? request)
+    {
+        if (request is null) return "Nothing to save.";
+        var name = request.FileName?.Trim() ?? "";
+        if (name.Length is 0 or > 200 || name is "." or ".." || name.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0 || name.Any(char.IsControl))
+            return "A file name without a folder.";
+        if (request.Content is null) return "Nothing to save.";
+        if (request.Content.Length > MaxContent) return "The file is too large to save.";
+        if (request.FilterLabel is { } label && (label.Length > 80 || label.Contains('|') || label.Any(char.IsControl))) return "Not a file type label.";
+        if (request.Extension is { } extension && !System.Text.RegularExpressions.Regex.IsMatch(extension.Trim(), "^\\.?[A-Za-z0-9]{1,16}$")) return "Not a file extension.";
+        return null;
+    }
+}
 
 /// <summary>Whose console to open: null the primary VM itself, else one of its child VMs by name.</summary>
 public sealed record ConsoleOpenRequest(string? Child = null);

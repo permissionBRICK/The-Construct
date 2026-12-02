@@ -6,14 +6,14 @@ import type {
   T3Thread, UpstreamImportResult, UpstreamRepoFiles, VaultMode, VaultRequest, Vm, VmUsage, WinKey,
 } from '../types';
 import { followEvents, type AgentEventData } from './events';
-import { openExternal, saveFile } from '../../ui/shell';
+import { browserCanDownload, downloadFile, openExternal } from '../../ui/shell';
 import { agentList, agentSwitches, DEFAULT_AGENTS } from '../../model/settings';
 import { buildPhonePairingUrl } from '../../model/qr';
 import {
   updateRunning, allowanceOf, codeGroups, hostVersion, jobKey, problemText, splitJobKey, toCert, toConfig, toDevice, toHostJob, toHostUser, toHostVm, toJob,
   toMedia, toPhoneApprover, toStatus, toUpdates, toUsage, toVm, toWindows, vmKey, toSecret, toLeases, toVaultEvent, toApproval, toEntryRequest, toVaultFile, toProfile, splitRequestKey, requestKey, VM_JOB_KINDS,
   settingsFields, withDesired, codingAgents, toLink, toEverything, hostKind, toIsos, toRepair, repairable, upgradeStep, toUpgradeItem, toUpstream,
-  toVmUsage, toHostVmAdmin, normalizeProxyUrl, PROXY_URL_ERROR, consoleRoute, type DesiredResponse,
+  toVmUsage, toHostVmAdmin, lifetimeSeconds, normalizeProxyUrl, PROXY_URL_ERROR, consoleRoute, type DesiredResponse,
   type RepairSession, type UpstreamView, type RepairLine, type UpgradeView, type AgentSignIn,
   type DeviceItem, type ProfileResponse, type AuditEntry, type EngineView, type Health, type HostUpdateStatus, type HttpsStatus, type JobResponse, type MediaItem, type TokenSummary,
   type UsageSummary, type UserDetail, type VmParts, type VmResponse, type WhoAmI, type HostStatus, type HostConfig, type HostWindows, type HostCapabilities, type IsoCatalog,
@@ -124,8 +124,6 @@ async function ok<T>(p: Promise<{ data?: T; error?: unknown; response: Response 
   return r.data as T;
 }
 const errText = (e: unknown) => (e instanceof Error ? e.message : problemText(e));
-/** UTF-8 text as base64. */
-const b64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
 
 const store = {
   get<T>(k: string, d: T): T { try { const v = localStorage.getItem(k); return v ? (JSON.parse(v) as T) : d; } catch { return d; } },
@@ -1624,6 +1622,7 @@ export class ApiBackend implements Backend {
     if (!ref) return;
     const who = child ?? ref.name;
     this.note(`Opening the console of ${who}; the first time can take a minute`);
+    // 204: the link carries a reusable ticket, so the agent opens it and never hands it back.
     void this.run(() => ok(this.agent.POST('/api/connections/{engine}/{vm}/console', { params: { path: { engine: ref.engine, vm: ref.name } }, body: { child: child ?? null } })),
       `Console of ${who} opened in the browser`);
   }
@@ -1669,15 +1668,31 @@ export class ApiBackend implements Backend {
     return toVmUsage({ today, month, all });
   }
 
-  /** The usage of every window as a JSON file, as the engine reported it. */
+  /** The usage of every window as a JSON file, as the engine reported it. Said saved only once it is: a closed save
+      dialog says nothing, a failed save its reason. */
   exportVmUsage(vmId: string) {
     const ref = this.vmRef(vmId);
     if (!ref) return;
     void this.run(async () => {
       const u = await this.vmUsage(vmId);
       const host = this.s.hosts.find(h => h.id === ref.engine)?.name ?? ref.engine;
-      saveFile(`${ref.name}-token-usage.json`, JSON.stringify({ vm: ref.name, host, exportedAt: new Date().toISOString(), windows: u.raw }, null, 2), 'application/json');
-    }, 'Usage saved');
+      const r = await this.saveText(`${ref.name}-token-usage.json`, JSON.stringify({ vm: ref.name, host, exportedAt: new Date().toISOString(), windows: u.raw }, null, 2),
+        { label: 'JSON file', extension: 'json', type: 'application/json' });
+      if (r.saved) this.note(r.path ? `Usage saved to ${r.path}` : 'Usage downloaded');
+    });
+  }
+
+  /** A text file the user saves (an export): the agent's save dialog on this device. Only a plain browser tab whose agent
+      has no dialog (501) downloads it itself; the desktop shell's WebView2 drops downloads, so there the failure stands. */
+  private async saveText(fileName: string, content: string, kind: { label: string; extension: string; type: string }): Promise<{ saved: boolean; path: string | null }> {
+    try {
+      const r = await ok(this.agent.POST('/api/device/save-file', { body: { fileName, content, filterLabel: kind.label, extension: kind.extension } }));
+      return { saved: r.saved, path: r.path ?? null };
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 501) || !browserCanDownload(globalThis as { chrome?: { webview?: unknown } })) throw e;
+      downloadFile(fileName, content, kind.type);
+      return { saved: true, path: null };
+    }
   }
   setVmPassword(..._: unknown[]) { this.note(NA); }
 
@@ -1809,11 +1824,15 @@ export class ApiBackend implements Backend {
     if (patch.disk || patch.hw?.checkpoints !== undefined || patch.hw?.startWithHost !== undefined) { this.note(NA); return; }
     if (patch.identity?.historyDays !== undefined) { this.note(NA); return; }
     if (patch.services?.t3ProxyUrl !== undefined) {
-      if (normalizeProxyUrl(patch.services.t3ProxyUrl) === null) { this.note(PROXY_URL_ERROR); return; }
+      const proxy = normalizeProxyUrl(patch.services.t3ProxyUrl);
+      if (proxy === null) { this.note(PROXY_URL_ERROR); return; }
       // Written into the running VM at once by the engine; a VM that is off gets it at its next reprovision.
       void this.run(async () => {
-        const r = await this.changeDesired(ref.engine, ref.name, settingsFields({ services: { t3ProxyUrl: patch.services!.t3ProxyUrl } }));
-        this.note(r.t3CodeProxyUrlApplied === false ? `Saved; ${ref.name} gets the address at its next reprovision` : 'Saved; new pairing links use it');
+        // Always written into the VM, even when unchanged: the user asked for it (a clear, or a retry of a failed write).
+        const r = await this.changeDesired(ref.engine, ref.name, settingsFields({ services: { t3ProxyUrl: patch.services!.t3ProxyUrl } }), undefined, undefined, true);
+        const cleared = proxy === '';
+        this.note(r.t3CodeProxyUrlApplied === false ? `Saved; ${ref.name} gets it at its next reprovision (the VM is off or did not answer)`
+          : cleared ? 'Removed; new pairing links use the VM\'s own address' : 'Saved; new pairing links use it');
       }, undefined, ref.engine);
       return;
     }
@@ -1836,22 +1855,24 @@ export class ApiBackend implements Backend {
 
   /** Reads the VM's desired state from its engine, changes the named fields (and the projects), and stores it whole,
       so fields this page does not show are kept as the engine holds them. */
+  /** `applyProxy`: the user submitted the T3 Code proxy address now, so the engine writes it into the running VM even
+      when it equals the stored one (a clear of the guest's own address, a retry of a write that failed). */
   private changeDesired(engine: string, name: string, fields: Partial<ProvisionSettings>, projects?: (current: string[]) => string[],
-    agents?: (current: string[]) => string[]): Promise<DesiredResponse> {
+    agents?: (current: string[]) => string[], applyProxy = false): Promise<DesiredResponse> {
     // One save per VM at a time: each reads what the one before it stored, so neither drops the other's change.
     const key = vmKey(engine, name.toLowerCase());
-    const next = (this.desiredSaves.get(key) ?? Promise.resolve()).catch(() => {}).then(() => this.storeDesired(engine, name, fields, projects, agents));
+    const next = (this.desiredSaves.get(key) ?? Promise.resolve()).catch(() => {}).then(() => this.storeDesired(engine, name, fields, projects, agents, applyProxy));
     this.desiredSaves.set(key, next);
     return next;
   }
 
   private async storeDesired(engine: string, name: string, fields: Partial<ProvisionSettings>, projects?: (current: string[]) => string[],
-    agents?: (current: string[]) => string[]) {
+    agents?: (current: string[]) => string[], applyProxy = false) {
     const c = this.engine(engine);
     const path = { params: { path: { name } } };
     const now = await ok(c.GET('/api/v1/vms/{name}/desired', path));
     const next = withDesired(now.desired, fields, projects?.(now.desired?.projects ?? []), agents?.(codingAgents(now.desired)));
-    return await ok(c.PUT('/api/v1/vms/{name}/desired', { ...path, body: next }));
+    return await ok(c.PUT('/api/v1/vms/{name}/desired', { params: { path: { name }, ...(applyProxy ? { query: { applyT3CodeProxyUrl: true } } : {}) }, body: next }));
   }
 
   /** Updates one coding agent (`agent` = tool id), or every coding agent that is behind when omitted,
@@ -2497,11 +2518,10 @@ export class ApiBackend implements Backend {
     switch (action) {
       case 'console': this.hostConsole(hostId, vm); return;
       case 'rotate-token':
-        // A new token, then a provision that hands it to the VM (its old one stops working at once).
-        this.hostAct(hostId, async c => {
-          const t = await ok(c.POST('/api/v1/vms/{name}/token', { ...path, body: { kind: null } }));
-          await ok(c.POST('/api/v1/vms/{name}/jobs', { ...path, body: { kind: 'provision', requestId: crypto.randomUUID(), secrets: { vmTokenB64: b64(t.vmToken) } } as never }));
-        }, `New token for ${vm}; reprovisioning it`);
+        // One request: the engine rotates the token only once the provision that hands it to the VM is admitted, so a
+        // busy VM or a host in maintenance refuses it with the old token still working.
+        this.hostAct(hostId, c => ok(c.POST('/api/v1/vms/{name}/token', { ...path, body: { kind: null, reprovision: true, requestId: `token-${crypto.randomUUID()}` } })),
+          `New token for ${vm}; reprovisioning it`);
         return;
       case 'start': case 'restart': case 'shutdown':
         this.hostAct(hostId, c => ok(c.POST('/api/v1/vms/{name}/lifecycle', { ...path, body: { action, ...(action === 'start' && hv?.role === 'child' ? { lifetime: '12h' } : {}) } as never })),
@@ -2571,7 +2591,7 @@ export class ApiBackend implements Backend {
           if (!v) { await ok(c.DELETE('/api/v1/vms/{name}/overrides', path)); break; }
           await ok(c.PUT('/api/v1/vms/{name}/overrides', { ...path, body: {
             allowChildCreation: v.allowChildCreation, maxRetainedChildren: v.maxRetainedChildren,
-            maxChildLifetimeSeconds: v.maxChildLifetimeHours === null ? null : Math.round(v.maxChildLifetimeHours * 3600),
+            maxChildLifetimeSeconds: lifetimeSeconds(v),
             allowNeverLifetime: v.allowNeverLifetime, allowSharing: v.allowSharing,
           } }));
           break;

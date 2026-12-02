@@ -197,10 +197,14 @@ exit 0
     public static (string? Url, string? Error) NormalizeProxyUrl(string? value)
     {
         var v = Regex.Replace(value ?? "", "^[ \\t\\n\\r\\f\\v]+|[ \\t\\n\\r\\f\\v]+$", "");
-        if (v.EndsWith('/')) v = v[..^1];
+        // Only an empty value removes it: a lone "/" is not an address.
         if (v.Length == 0) return ("", null);
-        var m = Regex.Match(v, @"^https?://(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::(\d{1,5}))?$", RegexOptions.ECMAScript);
-        if (!m.Success || m.Groups[1].Success && int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) is < 1 or > 65535) return (null, ProxyUrlError);
+        if (v.EndsWith('/')) v = v[..^1];
+        var m = Regex.Match(v, @"^https?://(?:[A-Za-z0-9._-]+|\[([0-9A-Fa-f:.]+)\])(?::(\d{1,5}))?$", RegexOptions.ECMAScript);
+        if (!m.Success) return (null, ProxyUrlError);
+        // A bracketed host is an IPv6 address.
+        if (m.Groups[1].Success && !(System.Net.IPAddress.TryParse(m.Groups[1].Value, out var ip) && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)) return (null, ProxyUrlError);
+        if (m.Groups[2].Success && int.Parse(m.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) is < 1 or > 65535) return (null, ProxyUrlError);
         return (v, null);
     }
     // Stores (or, for "", removes) the VM's T3CODE_PROXY_URL. The checked alphabet has no quote, so single quotes make it shell-ready.

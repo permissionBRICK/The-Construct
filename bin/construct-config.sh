@@ -83,13 +83,58 @@ USAGE
 valid_boolean() { [[ "$1" == true || "$1" == false ]] || return 1; printf '%s' "$1"; }
 hint_boolean() { printf 'true or false'; }
 
+# A dotted IPv4 address, each part 0-255.
+valid_ipv4() {
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local part
+  for part in "${BASH_REMATCH[@]:1}"; do (( 10#${part} <= 255 )) || return 1; done
+}
+
+# 1-4 hex digit groups separated by single colons: <count> of them (min-max).
+hex_groups() { # <text> <min> <max>
+  local text="$1" n=0 group
+  if [[ -z "${text}" ]]; then (( $2 == 0 )); return; fi
+  [[ "${text}" != :* && "${text}" != *: && "${text}" != *::* ]] || return 1
+  local IFS=:
+  for group in ${text}; do [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1; n=$((n + 1)); done
+  (( n >= $2 && n <= $3 ))
+}
+
+# An IPv6 address as it goes between brackets: eight groups, or fewer around one
+# "::", the last 32 bits optionally as dotted IPv4.
+valid_ipv6() {
+  local a="$1" groups=8 tail head left right l=0 r=0
+  [[ "${a}" =~ ^[0-9A-Fa-f:.]+$ && "${a}" == *:* ]] || return 1
+  if [[ "${a}" == *.* ]]; then
+    tail="${a##*:}"; head="${a%"${tail}"}"
+    valid_ipv4 "${tail}" || return 1
+    groups=6
+    if [[ "${head}" == *:: ]]; then a="${head}"; else a="${head%:}"; fi
+  fi
+  [[ "${a}" != *:::* ]] || return 1
+  if [[ "${a}" == *::* ]]; then
+    left="${a%%::*}"; right="${a#*::}"
+    [[ "${right}" != *::* ]] || return 1
+    hex_groups "${left}" 0 $((groups - 1)) || return 1
+    hex_groups "${right}" 0 $((groups - 1)) || return 1
+    [[ -z "${left}" ]] || l=$(( $(tr -cd : <<<"${left}" | wc -c) + 1 ))
+    [[ -z "${right}" ]] || r=$(( $(tr -cd : <<<"${right}" | wc -c) + 1 ))
+    (( l + r <= groups - 1 ))
+  else
+    hex_groups "${a}" "${groups}" "${groups}"
+  fi
+}
+
 valid_origin() {
   local v="$1" port
   v="${v#"${v%%[![:space:]]*}"}"
   v="${v%"${v##*[![:space:]]}"}"
+  # Only an empty value removes the address; a lone "/" is not one.
+  [[ -n "${v}" ]] || return 1
   v="${v%/}"
-  [[ "${v}" =~ ^https?://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:([0-9]{1,5}))?$ ]] || return 1
-  port="${BASH_REMATCH[3]}"
+  [[ "${v}" =~ ^https?://([A-Za-z0-9._-]+|\[([0-9A-Fa-f:.]+)\])(:([0-9]{1,5}))?$ ]] || return 1
+  port="${BASH_REMATCH[4]}"
+  if [[ -n "${BASH_REMATCH[2]}" ]]; then valid_ipv6 "${BASH_REMATCH[2]}" || return 1; fi
   if [[ -n "${port}" ]]; then (( 10#${port} >= 1 && 10#${port} <= 65535 )) || return 1; fi
   printf '%s' "${v}"
 }
