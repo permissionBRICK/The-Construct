@@ -1023,8 +1023,8 @@ export class ApiBackend implements Backend {
       silently replace the one another (visible) window shows, so the reissue waits until this page shows, and then
       runs only if a code is still needed. */
   private deferWhileHidden(again: () => void): boolean {
-    if (typeof document === 'undefined' || !document.hidden) return false;
     if (this.disposed) return true;
+    if (typeof document === 'undefined' || !document.hidden) return false;
     if (!this.stopHiddenReissue) {
       const onVisible = () => {
         if (document.hidden) return;

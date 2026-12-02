@@ -214,19 +214,32 @@ def install(payload, root, verify, run, solo, say, name, url):
     changes[units / "construct-idle-report.timer"] = (b"[Unit]\nDescription=Construct activity heartbeat timer\n[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\n[Install]\nWantedBy=timers.target\n", 0o644)
     # The Solo host check again at boot and whenever a link comes up: the gateway changes when Windows restarts.
     solo_unit = SOLO_HELPER in payload.get("files", {}) and solo_host(url) is not None
+    solo_service_path = units / "construct-solo-host.service"
+    solo_hook_path = root / "etc/networkd-dispatcher/routable.d/50-construct-solo-host"
+    removals = []
     if solo_unit:
-        changes[units / "construct-solo-host.service"] = (b"[Unit]\nDescription=Pin the Solo host's engine name to the Default Switch gateway when DNS points elsewhere\n"
-                                                          b"Wants=network-online.target\nAfter=network-online.target\n[Service]\nType=oneshot\n"
-                                                          b"ExecStart=/usr/local/bin/construct-solo-host.sh\nTimeoutStartSec=30\n[Install]\nWantedBy=multi-user.target\n", 0o644)
+        changes[solo_service_path] = (b"[Unit]\nDescription=Pin the Solo host's engine name to the Default Switch gateway when DNS points elsewhere\n"
+                                      b"Wants=network-online.target\nAfter=network-online.target\n[Service]\nType=oneshot\n"
+                                      b"ExecStart=/usr/local/bin/construct-solo-host.sh\nTimeoutStartSec=30\n[Install]\nWantedBy=multi-user.target\n", 0o644)
         dispatcher = root / "etc/networkd-dispatcher"
         if dispatcher.is_dir():
             (dispatcher / "routable.d").mkdir(mode=0o755, exist_ok=True)
-            changes[dispatcher / "routable.d/50-construct-solo-host"] = (
+            changes[solo_hook_path] = (
                 b"#!/bin/sh\nif [ -x /usr/local/bin/construct-solo-host.sh ]; then\n  /usr/local/bin/construct-solo-host.sh\nfi\nexit 0\n", 0o755)
+    elif solo_host(url) is None:
+        for stale in (solo_service_path, solo_hook_path):
+            if stale.exists():
+                removals.append(stale)
+    had_solo_service = solo_service_path in removals
     try:
         for file, (data, mode) in changes.items():
             backups[file] = (file.read_bytes(), file.stat().st_mode & 0o777) if file.exists() else None
             atomic_write(file, data, mode)
+        for stale in removals:
+            backups[stale] = (stale.read_bytes(), stale.stat().st_mode & 0o777)
+            if stale == solo_service_path:
+                run(["systemctl", "disable", "construct-solo-host.service"], check=False, capture_output=True)
+            stale.unlink(missing_ok=True)
         run(["systemctl", "daemon-reload"], check=True, capture_output=True)
         run(["systemctl", "enable", "--now", "construct-idle-report.timer"], check=True, capture_output=True)
         if solo_unit:
@@ -234,13 +247,15 @@ def install(payload, root, verify, run, solo, say, name, url):
     except Exception:
         if backups.get(units / "construct-idle-report.timer") is None:
             run(["systemctl", "disable", "--now", "construct-idle-report.timer"], check=False, capture_output=True)
-        if solo_unit and backups.get(units / "construct-solo-host.service") is None:
+        if solo_unit and backups.get(solo_service_path) is None:
             run(["systemctl", "disable", "construct-solo-host.service"], check=False, capture_output=True)
         for file, old in backups.items():
             if old is None:
                 file.unlink(missing_ok=True)
             else:
                 atomic_write(file, *old)
+        if had_solo_service:
+            run(["systemctl", "enable", "construct-solo-host.service"], check=False, capture_output=True)
         run(["systemctl", "daemon-reload"], check=False, capture_output=True)
         raise
 

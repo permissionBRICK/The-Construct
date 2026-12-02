@@ -250,13 +250,15 @@ def keys(con, sqlite3, table):
     pk = [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
     if pk:
         return [qi(c) for c in pk]
+    notnull = set(r[1].lower() for r in info if r[3])
     try:
         for idx in con.execute('PRAGMA index_list(%s)' % qi(table)).fetchall():
             # (seq, name, unique, origin, partial); older SQLite lists only the first three.
             if not idx[2] or (len(idx) > 4 and idx[4]):
                 continue
             cols = con.execute('PRAGMA index_info(%s)' % qi(idx[1])).fetchall()
-            if cols and all(c[1] is not None and c[1] >= 0 and c[2] for c in cols):
+            # SQLite treats NULLs as distinct in UNIQUE indexes, so only NOT NULL columns identify one row.
+            if cols and all(c[1] is not None and c[1] >= 0 and c[2] and c[2].lower() in notnull for c in cols):
                 return [qi(c[2]) for c in cols]
     except sqlite3.Error:
         pass
