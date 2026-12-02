@@ -92,6 +92,18 @@ public sealed class ProvisionTargets(IHypervisorDriver driver, ConstructdOptions
 
     public Task ForgetHostKeyAsync(SshTarget target, CancellationToken ct) => ForgetAsync(target, ct);
 
+    /// <summary>Pins exactly <paramref name="keys"/> (<c>type base64</c>, read from the VM over an authenticated session) for the target's address.</summary>
+    public static async Task PinAsync(SshTarget target, IReadOnlyList<string> keys, CancellationToken ct)
+    {
+        if (target.KnownHostsFile is not { Length: > 0 } file || keys.Count == 0) return;
+        var text = File.Exists(file) ? await File.ReadAllTextAsync(file, ct) : "";
+        var pinned = KnownHosts.Replace(text, target.Host, target.Port, keys);
+        if (pinned == text) return;
+        var temp = file + ".tmp";
+        await File.WriteAllTextAsync(temp, pinned, ct);
+        File.Move(temp, file, overwrite: true);
+    }
+
     /// <summary>Removes the stored host key of the target's address from its known_hosts file; the next connection learns the key the VM presents.</summary>
     public static async Task ForgetAsync(SshTarget target, CancellationToken ct)
     {
@@ -355,7 +367,12 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
             }
             var channel = HostUpdateTrust.Settings(await config.GetAsync<UpdatesConfig>("updates", ct), options).Channel;
             var opKey = request.RotateVmToken is not null ? $"rotate-token:{request.RequestId}" : request.RequestId;
-            var queued = new Job(id, request.Kind, vm.Name, vm.Owner, JobState.Queued, [], null, null, clock.UtcNow, null,
+            // A reinstall records its backup mode and chosen backup from the start: a retry of a run that failed (or was cut
+            // off by an engine restart) before anything else was written repeats exactly that reinstall.
+            object? initial = request.Kind == JobKinds.Reinstall
+                ? ReinstallJob.Pending(request.BackupMode ?? ReinstallBackupModes.Save, request.BackupId)
+                : null;
+            var queued = new Job(id, request.Kind, vm.Name, vm.Owner, JobState.Queued, [], initial, null, clock.UtcNow, null,
                 actor, opKey, request.Kind == JobKinds.Reinstall ? ReinstallJob.Steps[0] : startFirst ? ProvisionStart.Step : ProvisionJob.Steps[0]);
             await jobs.UpsertAsync(queued, ct);
             // Before it runs: a job that fails at once starts its repair from what is known here.

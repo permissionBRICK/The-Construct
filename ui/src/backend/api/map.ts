@@ -287,7 +287,7 @@ export function toVm(id: string, engine: string, r: VmResponse, all: VmResponse[
     projectsOn: [...(p.desired?.desired?.projects ?? [])],
     forwards: [],
     sharing: { vscodeWeb: services(p.desired?.desired?.settings).vscodeWeb, smb: false, mic: false },
-    vscodeWebLive: p.vscodeWeb ? { applied: p.vscodeWeb.applied === true, problem: p.vscodeWeb.problem ?? null } : null,
+    vscodeWebLive: vscodeWebLive(p.vscodeWeb),
     diskSize: p.disk ? { currentGb: p.disk.current, desiredGb: p.disk.desired, minGb: p.disk.minimumGb, maxGb: p.disk.maximumGb, pending: p.disk.pending } : undefined,
     checkpointsSupported: p.boot ? p.boot.checkpointsSupported : undefined,
     backups: (p.backups ?? []).map(toBackup),
@@ -868,4 +868,16 @@ export function toProfile(r: ProfileResponse, conflict: boolean): Profile {
     provisionCommands: arr(d.provisionCommands).map(str),
     forwards: arr(d.forwards).map(x => ({ port: Number((x as Loose)?.port) || 0, label: str((x as Loose)?.label) })),
   };
+}
+
+/**
+ * VS Code web as the VM answered: after a switch, whether it took it; after a read, whether the unit is where the stored
+ * choice wants it (a read that reached nothing claims nothing). The port is the one the guest configured.
+ */
+function vscodeWebLive(w: VmVsCodeWeb | null | undefined): Vm['vscodeWebLive'] {
+  if (!w) return null;
+  if (w.applied != null) return { applied: w.applied, problem: w.problem ?? null, port: w.port };
+  if (w.active == null || w.installed == null) return { applied: true, problem: null, port: w.port };
+  const applied = w.active === w.wanted;
+  return { applied, problem: applied ? null : w.wanted && !w.installed ? 'not-installed' : 'apply-failed', port: w.port };
 }

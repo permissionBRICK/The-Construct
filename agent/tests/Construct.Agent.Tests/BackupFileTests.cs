@@ -83,6 +83,8 @@ public sealed class BackupFileTests
         Assert.True(cancelled["cancelled"]!.GetValue<bool>());
 
         var file = Path.Combine(rig.Laptop.Directory, "kept.cbak");
+        // A file already at the old predictable temporary name is someone else's: the export neither writes through it nor removes it.
+        await File.WriteAllTextAsync(file + ".partial", "not ours");
         rig.Laptop.Platform.SaveDialog = _ => file;
         var saved = await rig.Laptop.PostAsync($"{path}/{id}/save-file", null);
         Assert.True(saved["saved"]!.GetValue<bool>(), saved.ToJsonString());
@@ -91,7 +93,8 @@ public sealed class BackupFileTests
         var (dialog, label, extension) = rig.Laptop.Platform.Picked.Last();
         Assert.Matches("^save:dev-backup-\\d{8}-\\d{4}\\.cbak$", dialog);
         Assert.Equal(("Construct backup", "cbak"), (label, extension));
-        Assert.False(File.Exists(file + ".partial"));
+        Assert.Equal("not ours", await File.ReadAllTextAsync(file + ".partial"));
+        Assert.Empty(Directory.GetFiles(rig.Laptop.Directory, "kept.cbak.*.partial"));
 
         // One header line with the keys file, then the payload as the engine stores it (still encrypted).
         var bytes = await File.ReadAllBytesAsync(file);
@@ -144,7 +147,18 @@ public sealed class BackupFileTests
         Assert.True((await rig.Laptop.PostAsync($"{path}/restore-file", null))["cancelled"]!.GetValue<bool>());
 
         var junk = Path.Combine(rig.Laptop.Directory, "junk.cbak");
-        foreach (var text in new[] { "no newline at all", "{\"format\":\"other\"}\nxx", "not json\nxx" })
+        var shaped = "{\"format\":\"construct-backup-file/1\",\"backupId\":\"" + new string('a', 32) + "\",\"vm\":\"dev\",\"createdAt\":\"2026-11-04T10:00:00Z\",";
+        foreach (var text in new[]
+                 {
+                     "no newline at all", "{\"format\":\"other\"}\nxx", "not json\nxx",
+                     // Fields of another JSON type: a number, an array or an object where the header holds a string.
+                     shaped + "\"keys\":{\"backupId\":5}}\nxx",
+                     shaped + "\"keys\":{\"backupId\":[\"" + new string('a', 32) + "\"]}}\nxx",
+                     shaped + "\"keys\":[]}\nxx",
+                     "{\"format\":\"construct-backup-file/1\",\"backupId\":7,\"vm\":\"dev\",\"keys\":{}}\nxx",
+                     shaped + "\"sha256\":{},\"keys\":{\"backupId\":\"" + new string('a', 32) + "\"}}\nxx",
+                     shaped + "\"keys\":{\"backupId\":\"" + new string('a', 32) + "\",\"recipients\":\"x\"}}\nxx",
+                 })
         {
             await File.WriteAllTextAsync(junk, text);
             rig.Laptop.Platform.OpenDialog = () => junk;
@@ -218,6 +232,29 @@ public sealed class BackupFileTests
         var job = await rig.Laptop.GetAsync($"api/engines/{rig.EngineId}/api/v1/jobs/{jobId}");
         Assert.Equal("reinstall", job["kind"]!.GetValue<string>());
         Assert.DoesNotContain(BackupKey, job.ToJsonString());
+
+        // It fails (this rig's payload opens with no key) before anything is deleted; its mode and backup are on record.
+        await WaitAsync(rig.Laptop, rig.EngineId, jobId);
+        var failed = await rig.Laptop.GetAsync($"api/engines/{rig.EngineId}/api/v1/jobs/{jobId}");
+        Assert.Equal("failed", failed["state"]!.GetValue<string>());
+        Assert.Equal(("existing", good), (failed["result"]!["backupMode"]!.GetValue<string>(), failed["result"]!["backupId"]!.GetValue<string>()));
+
+        // The engine takes a retry of it only with the backup's key; the agent unwraps it again, so a plain retry starts.
+        using (var direct = await rig.Laptop.Api.PostAsJsonAsync($"api/engines/{rig.EngineId}/api/v1/jobs/{jobId}/retry", new { }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, direct.StatusCode);
+            Assert.Contains("secrets.backupKey", await direct.Content.ReadAsStringAsync());
+        }
+
+        rig.Engine.WithSource();
+        var retried = await rig.Laptop.PostAsync($"api/engines/{rig.EngineId}/jobs/{jobId}/retry", null, HttpStatusCode.Accepted);
+        Assert.DoesNotContain(BackupKey, retried.ToJsonString());
+        var retryId = retried["jobId"]!.GetValue<string>();
+        await WaitAsync(rig.Laptop, rig.EngineId, retryId);
+        var retry = await rig.Laptop.GetAsync($"api/engines/{rig.EngineId}/api/v1/jobs/{retryId}");
+        Assert.Equal(("reinstall", "existing", good), (retry["kind"]!.GetValue<string>(), retry["result"]!["backupMode"]!.GetValue<string>(),
+            retry["result"]!["backupId"]!.GetValue<string>()));
+        Assert.DoesNotContain(BackupKey, retry.ToJsonString());
     }
 
     private static JsonObject Keys(string id, string publicPem)

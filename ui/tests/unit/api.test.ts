@@ -3149,7 +3149,7 @@ describe('ApiBackend VM settings, reinstall and backup files', () => {
     expect(calls.find(c => c.method === 'PUT' && c.path === `${P}/vms/atlas/vscode-web`)!.body).toEqual({ on: false });
     let atlas = be.snapshot().vms.find(v => v.name === 'atlas')!;
     expect(atlas.sharing.vscodeWeb).toBe(false);
-    expect(atlas.vscodeWebLive).toEqual({ applied: true, problem: null });
+    expect(atlas.vscodeWebLive).toEqual({ applied: true, problem: null, port: 8000 });
     expect(be.snapshot().notice?.text).toBe('VS Code web stopped');
 
     answer = { wanted: true, installed: null, active: null, applied: false, problem: 'vm-not-running', port: 8000 };
@@ -3157,8 +3157,17 @@ describe('ApiBackend VM settings, reinstall and backup files', () => {
     await settle();
     atlas = be.snapshot().vms.find(v => v.name === 'atlas')!;
     expect(atlas.sharing.vscodeWeb).toBe(true);
-    expect(atlas.vscodeWebLive).toEqual({ applied: false, problem: 'vm-not-running' });
+    expect(atlas.vscodeWebLive).toEqual({ applied: false, problem: 'vm-not-running', port: 8000 });
     expect(be.snapshot().notice?.text).toBe('Saved; atlas starts VS Code web with it');
+  });
+
+  it('reads the live VS Code web state and port of a running VM on load', async () => {
+    const { be, calls, on } = world();
+    on('GET', `${P}/vms/atlas/vscode-web`, { json: { wanted: true, installed: true, active: false, applied: null, problem: null, port: 8443 } });
+    await be.start();
+    const atlas = be.snapshot().vms.find(v => v.name === 'atlas')!;
+    expect(atlas.vscodeWebLive).toEqual({ applied: false, problem: 'apply-failed', port: 8443 });
+    expect(calls.filter(c => c.method === 'GET' && c.path === `${P}/vms/atlas/vscode-web`)).toHaveLength(1);
   });
 
   it('reinstalls keeping a new backup by default, a stored backup, or nothing', async () => {

@@ -10115,6 +10115,12 @@
               "integer"
             ],
             "format": "int64"
+          },
+          "sha256": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },

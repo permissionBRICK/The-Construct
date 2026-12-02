@@ -116,7 +116,8 @@ public static partial class ProvisionEndpoints
     /// <c>POST /jobs/{id}/retry</c> (design 7.1): the same kind of job again for the same VM with its stored settings,
     /// for a failed <c>provision</c>, <c>reinstall</c> or <c>restore</c>. The job's own steps keep the reinstall and
     /// restore rules (the original backup, no restore run twice over the VM). Only the VM's latest such job can be
-    /// retried, and once: a repeat answers the retry it started (<c>replayed</c>). A restore is sent its backup's key again.
+    /// retried, and once: a repeat answers the retry it started (<c>replayed</c>). A restore is sent its backup's key again; a reinstall
+    /// keeps the backup mode and backup recorded with the failed job, and one from a stored backup is sent that backup's key again.
     /// </summary>
     private static async Task<IResult> RetryAsync(string id, JobRetryRequest? request, HttpContext http, IJobQueryStore history,
         IVmRepository vms, ProvisionJobs provisioning, CancellationToken ct)
@@ -136,18 +137,35 @@ public static partial class ProvisionEndpoints
         var requestId = JobRetryRules.RequestId(failed);
         if (JobRetryRules.Refusal(failed, vm, all) is { } refused) return CodedProblems.Create(refused.Status, refused.Code, refused.Message);
         string? backupId = null;
+        string? backupMode = null;
+        var stored = failed.Result is null ? (JsonElement?)null : JsonSerializer.SerializeToElement(failed.Result, ApiJson.Options) is { ValueKind: JsonValueKind.Object } r ? r : null;
+        string? Field(string field) => stored is { } result && result.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        if (failed.Kind == JobKinds.Reinstall)
+        {
+            // The same reinstall again: the mode and the backup recorded with the job from its start, never a fresh default.
+            backupMode = Field("backupMode") ?? ReinstallBackupModes.Save;
+            if (!ReinstallBackupModes.Valid(backupMode)) backupMode = ReinstallBackupModes.Save;
+            if (backupMode == ReinstallBackupModes.Existing)
+            {
+                backupId = Field("backupId") ?? request?.BackupId;
+                if (!BackupScript.IsBackupId(backupId)) return CodedProblems.Validation("backupId", "The failed reinstall does not name its backup; send it in 'backupId'.");
+                if (!BackupJobKey.IsIdentity(request?.Secrets?.BackupKey))
+                    return CodedProblems.Validation("secrets.backupKey", "A reinstall from a stored backup needs that backup's key (AGE-SECRET-KEY-1...).");
+            }
+        }
         if (failed.Kind == JobKinds.Restore)
         {
-            backupId = failed.Result is null ? null : JsonSerializer.SerializeToElement(failed.Result, ApiJson.Options) is { ValueKind: JsonValueKind.Object } result
-                && result.TryGetProperty("backupId", out var value) ? value.GetString() : null;
+            backupId = Field("backupId");
             // A restore cut off before it ran (an engine restart) has no result; the caller names the backup again.
             backupId ??= request?.BackupId;
             if (!BackupScript.IsBackupId(backupId)) return CodedProblems.Validation("backupId", "The failed restore does not name its backup; send it in 'backupId'.");
             if (!BackupJobKey.IsIdentity(request?.Secrets?.BackupKey))
                 return CodedProblems.Validation("secrets.backupKey", "A restore needs the backup's key (AGE-SECRET-KEY-1...).");
         }
-        if (SecretBag(request?.Secrets, failed.Kind == JobKinds.Restore, out var bag) is { } invalid) return invalid;
-        return await StartAsync(vm, http, provisioning, new ProvisionSubmission(requestId, null, null, false, bag, failed.Kind, backupId, StartStopped: true), ct);
+        var withKey = failed.Kind == JobKinds.Restore || backupMode == ReinstallBackupModes.Existing;
+        if (SecretBag(request?.Secrets, withKey, out var bag) is { } invalid) return invalid;
+        return await StartAsync(vm, http, provisioning, new ProvisionSubmission(requestId, null, null, false, bag, failed.Kind, backupId, StartStopped: true,
+            BackupMode: backupMode), ct);
     }
 
     private static async Task<(Vm? Vm, IResult? Denied)> PrimaryAsync(string name, HttpContext http, IVmRepository vms, CancellationToken ct)

@@ -360,6 +360,24 @@ public sealed class UpstreamSync : IAsyncDisposable
                     continue;
                 }
 
+                // The fetched file goes to the engine first, against the base stored at the last sync: only a file that
+                // did not change upstream since then is overwritten. One changed upstream is merged here (or held as a
+                // conflict) and left out of this push, so a colleague's edit is never replaced by the older local copy.
+                var synced = await RefreshFileAsync(git, cache, link, file, parent, engine, import: false, ct).ConfigureAwait(false);
+                if (synced.State != "up-to-date")
+                {
+                    results.Add(new(file.Profile, file.Path, "conflict", synced.State switch
+                    {
+                        "merged" => "Changed upstream since the last sync; those changes were merged here. Review the profile and push again.",
+                        "conflict" => synced.Message + " Resolve the conflict first.",
+                        "waiting" => "Resolve the open conflict on this profile first.",
+                        "removed-upstream" => "Removed upstream since the last sync; it is not written back.",
+                        "invalid" => "The upstream file changed since the last sync and is no valid profile; it is not overwritten.",
+                        _ => synced.Message ?? "The upstream version could not be compared with the last sync; refresh and push again.",
+                    }));
+                    continue;
+                }
+
                 changed.Add((file, ours.ToJsonString(PushJson) + "\n"));
             }
 

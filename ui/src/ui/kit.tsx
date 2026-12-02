@@ -34,12 +34,18 @@ export function Switch({ on, onChange, label, disabled, title }: { on: boolean; 
   return <button type="button" role="switch" class={`sw ${on ? 'on' : ''}`} aria-checked={on} aria-label={label} title={title} disabled={disabled} onClick={() => onChange(!on)} />;
 }
 
-export function Seg<T extends string | number>({ opts, value, onChange, label, labels }: { opts: readonly T[]; value: T; onChange: (v: T) => void; label: string; labels?: Partial<Record<string, string>> }) {
+/** A segmented choice; an option named in `disabled` cannot be chosen and shows why (its value) as its title. */
+export function Seg<T extends string | number>({ opts, value, onChange, label, labels, disabled }: { opts: readonly T[]; value: T; onChange: (v: T) => void; label: string;
+  labels?: Partial<Record<string, string>>; disabled?: Partial<Record<string, string>> }) {
   return (
     <span class="seg" role="radiogroup" aria-label={label}>
-      {opts.map(o => (
-        <button type="button" role="radio" aria-checked={o === value} class={o === value ? 'on' : ''} onClick={() => onChange(o)}>{labels?.[String(o)] ?? String(o)}</button>
-      ))}
+      {opts.map(o => {
+        const why = disabled?.[String(o)];
+        return (
+          <button type="button" role="radio" aria-checked={o === value} class={o === value ? 'on' : ''} disabled={why !== undefined} title={why}
+            onClick={() => onChange(o)}>{labels?.[String(o)] ?? String(o)}</button>
+        );
+      })}
     </span>
   );
 }

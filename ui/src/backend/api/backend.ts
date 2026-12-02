@@ -710,13 +710,15 @@ export class ApiBackend implements Backend {
       ...sl.mine.map(async v => {
         const path = { params: { path: { name: v.name } } };
         const known = sl.parts.get(v.name) ?? {};
-        // The disk and boot settings are read once (the boot answer asks the hypervisor) and again after a save.
-        const [status, update, backups, settings, desired, agents, disk, boot] = await Promise.allSettled([
+        // The disk and boot settings are read once (the boot answer asks the hypervisor) and again after a save. VS Code
+        // web's live state (the guest's unit and configured port, over SSH) is read once per running VM and again after a switch.
+        const [status, update, backups, settings, desired, agents, disk, boot, vscodeWeb] = await Promise.allSettled([
           ok(c.GET('/api/v1/vms/{name}/provision-status', path)), ok(c.GET('/api/v1/vms/{name}/update', path)),
           ok(c.GET('/api/v1/vms/{name}/backups', path)), ok(c.GET('/api/v1/vms/{name}/backups/settings', path)),
           ok(c.GET('/api/v1/vms/{name}/desired', path)), ok(c.GET('/api/v1/vms/{name}/agents', path)),
           known.disk === undefined ? ok(c.GET('/api/v1/vms/{name}/disk', path)) : Promise.resolve(known.disk),
           known.boot === undefined ? ok(c.GET('/api/v1/vms/{name}/boot', path)) : Promise.resolve(known.boot),
+          known.vscodeWeb == null && v.state === 'running' ? ok(c.GET('/api/v1/vms/{name}/vscode-web', path)) : Promise.resolve(known.vscodeWeb ?? null),
         ]);
         const old = sl.parts.get(v.name) ?? {};
         const problems: Vm['problems'] = {};
@@ -734,7 +736,7 @@ export class ApiBackend implements Backend {
           // A host without the routes (an older engine) answers null: shown as before, never asked again until a save.
           disk: disk.status === 'fulfilled' ? disk.value : old.disk ?? null,
           boot: boot.status === 'fulfilled' ? boot.value : old.boot ?? null,
-          vscodeWeb: old.vscodeWeb,
+          vscodeWeb: vscodeWeb.status === 'fulfilled' ? vscodeWeb.value : old.vscodeWeb ?? null,
           problems,
         });
       }),

@@ -60,6 +60,39 @@ public static partial class BackupScript
 
     public static string Restore(string backupId) => $"{Cli} restore --from-host {Id(backupId)}";
 
+    /// <summary>The prefix of a line <see cref="RestoreReportingHostKeys"/> prints for each public host key the VM has after the restore.</summary>
+    public const string HostKeyMarker = "construct-host-key";
+
+    /// <summary>
+    /// <see cref="Restore"/>, then, in the same session (still the one the engine authenticated before the restore), the
+    /// public SSH host keys the VM holds now, one <see cref="HostKeyMarker"/> line each; the restore's exit code stays the
+    /// command's. An older backup may bring back keys from before a rotation: the engine pins exactly these, so its next
+    /// connection neither fails on the stored key nor trusts whatever answers first.
+    /// </summary>
+    public static string RestoreReportingHostKeys(string backupId) =>
+        Restore(backupId) + "; rc=$?; for f in /etc/ssh/ssh_host_*_key.pub; do [ -r \"$f\" ] && printf '" + HostKeyMarker
+        + " %s\\n' \"$(head -n 1 \"$f\")\"; done; exit $rc";
+
+    [GeneratedRegex(@"^(ssh-[a-z0-9-]+|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+) [A-Za-z0-9+/]+={0,2}$")]
+    private static partial Regex HostKeyPattern();
+
+    /// <summary>The public host keys (<c>type base64</c>) <see cref="RestoreReportingHostKeys"/> printed, comments dropped.</summary>
+    public static IReadOnlyList<string> PrintedHostKeys(IEnumerable<string> lines)
+    {
+        var keys = new List<string>();
+        foreach (var raw in lines)
+        {
+            var line = raw.Trim();
+            if (!line.StartsWith(HostKeyMarker + " ", StringComparison.Ordinal)) continue;
+            var parts = line[(HostKeyMarker.Length + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) continue;
+            var key = parts[0] + " " + parts[1];
+            if (HostKeyPattern().IsMatch(key) && !keys.Contains(key, StringComparer.Ordinal)) keys.Add(key);
+        }
+
+        return keys;
+    }
+
     [GeneratedRegex("^[0-9a-f]{32}$")]
     private static partial Regex IdPattern();
 

@@ -61,13 +61,18 @@ public sealed partial class DeviceAgent
         return await ForwardAsync(entry, "api/v1/vms", With(body, found), found, ct).ConfigureAwait(false);
     }
 
-    /// <summary><c>POST /jobs/{id}/retry</c>: a failed provision or reinstall runs again with the VM's stored settings.</summary>
+    /// <summary>
+    /// <c>POST /jobs/{id}/retry</c>: a failed provision or reinstall runs again with the VM's stored settings. A reinstall
+    /// from a stored backup (<c>backupMode: existing</c> on the failed job) is the same reinstall again, so it needs that
+    /// backup's key: unwrapped here once more, as for the first start.
+    /// </summary>
     public async Task<EngineAnswer> RetryJobAsync(string engineId, string id, JsonObject? body, CancellationToken ct)
     {
         var entry = Find(engineId) ?? throw NoEngine();
         body ??= new JsonObject();
         var found = GitCloneCredentialSet.None;
-        if (!Carries(body))
+        var needsKey = !(body["secrets"] is JsonObject given && given["backupKey"] is not null);
+        if (!Carries(body) || needsKey)
         {
             // The list, not GET /jobs/{id}: reading a finished job by id can hand out its one-time secret.
             JsonNode? job = null;
@@ -79,7 +84,18 @@ public sealed partial class DeviceAgent
             catch (AgentFailure) { }
 
             if (job is not null && Str(job, "kind") is "provision" or "reinstall" && Str(job, "vmName") is { Length: > 0 } vm)
-                found = await ForVmAsync(entry, vm, null, ct).ConfigureAwait(false);
+            {
+                if (!Carries(body)) found = await ForVmAsync(entry, vm, null, ct).ConfigureAwait(false);
+                if (needsKey && Str(job, "kind") == "reinstall" && job["result"] is JsonObject result
+                    && result["backupMode"] is JsonValue mode && mode.TryGetValue<string>(out var m) && m == "existing")
+                {
+                    var keyed = new JsonObject { ["kind"] = "reinstall", ["backupMode"] = "existing", ["backupId"] = result["backupId"]?.DeepClone() };
+                    keyed = await WithExistingBackupKeyAsync(entry, vm, keyed, ct).ConfigureAwait(false);
+                    body = (JsonObject)body.DeepClone();
+                    if (body["secrets"] is not JsonObject secrets) body["secrets"] = secrets = new JsonObject();
+                    secrets["backupKey"] = keyed["secrets"]!["backupKey"]!.DeepClone();
+                }
+            }
         }
 
         return await ForwardAsync(entry, $"api/v1/jobs/{Uri.EscapeDataString(id)}/retry", With(body, found), found, ct).ConfigureAwait(false);

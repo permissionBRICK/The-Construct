@@ -95,6 +95,9 @@ public sealed partial class VaultHostService
     // logs only. Whole-VM cleanups go first; the logs-only ones of that VM wait for the next scan.
     private async Task ScheduleAsync(string owner, DateTimeOffset now, CancellationToken ct)
     {
+        // A forgotten job whose guest never answered is dropped after a day; a later result for it is a 404.
+        foreach (var stale in (await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false)).Where(j => j.ForgottenAt + ForgottenKeep <= now))
+            await store.DeleteAsync<VaultScrubJob>(stale.Id, ct).ConfigureAwait(false);
         var cleanups = await store.ListAsync<VaultCleanup>(owner, ct).ConfigureAwait(false);
         if (!cleanups.Any(c => c.DueAt <= now)) return;
         var leases = await store.ListAsync<VaultLease>(owner, ct).ConfigureAwait(false);
@@ -102,7 +105,7 @@ public sealed partial class VaultHostService
         var jobs = await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false);
         foreach (var group in cleanups.Where(c => c.DueAt <= now).GroupBy(c => c.Vm, StringComparer.OrdinalIgnoreCase))
         {
-            if (jobs.Any(j => j.Step == "scan" && Ownership.SameName(j.Vm, group.Key))) continue;
+            if (jobs.Any(j => j.Step == "scan" && j.ForgottenAt is null && Ownership.SameName(j.Vm, group.Key))) continue;
             var due = group.Where(c => !(ActiveLease(leases, c.Vm, c.Copy.Name, now) is not null && Live(entries, c.Copy.Name)?.Payload == c.Copy.Payload)).ToArray();
             if (due.Length == 0) continue;
             var whole = due.Where(c => !c.LogsOnly && Live(entries, c.Copy.Name) is not { AutoApprove: true }).ToArray();
@@ -113,8 +116,10 @@ public sealed partial class VaultHostService
         }
     }
 
+    private static readonly TimeSpan ForgottenKeep = TimeSpan.FromDays(1);
+
     private static bool Due(VaultScrubJob job, DateTimeOffset now) =>
-        job.NotBefore <= now && (job.DeliveredAt is not { } delivered || delivered + RedeliverAfter <= now);
+        job.ForgottenAt is null && job.NotBefore <= now && (job.DeliveredAt is not { } delivered || delivered + RedeliverAfter <= now);
     private static bool NeedsKey(VaultScrubJob job) => job.Step == "scan" || job.Files.Any(f => f.Action == "redact");
 
     /// <summary>
@@ -236,6 +241,15 @@ public sealed partial class VaultHostService
             if (body.Str("step") != job.Step) throw Validation("step", $"This job's step is {job.Step}.");
             var names = string.Join(", ", job.Items.Select(i => i.Name).Distinct(StringComparer.Ordinal));
             var now = clock.UtcNow;
+            if (job.ForgottenAt is not null)
+            {
+                // The user forgot this job after the guest had it: take whatever it reports, never retry it, and
+                // ask nothing more of the user about its files. Finished redactions and deletions are still recorded.
+                if (job.Step == "apply" && !(body["complete"] is JsonValue f && f.TryGetValue<bool>(out var done) && !done))
+                    await TallyAsync(vm, job, body, ct).ConfigureAwait(false);
+                await store.DeleteAsync<VaultScrubJob>(job.Id, ct).ConfigureAwait(false);
+                return;
+            }
             if (job.Step == "scan" ? !body.True("complete") : body["complete"] is JsonValue c && c.TryGetValue<bool>(out var complete) && !complete)
             {
                 await store.SaveAsync(job with { DeliveredAt = null, NotBefore = now + RetryDelay }, ct).ConfigureAwait(false);
@@ -335,7 +349,7 @@ public sealed partial class VaultHostService
     public async Task<IReadOnlyList<VaultPendingScrubView>> PendingScrubsAsync(string owner, CancellationToken ct)
     {
         var cleanups = await store.ListAsync<VaultCleanup>(owner, ct).ConfigureAwait(false);
-        var jobs = await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false);
+        var jobs = (await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false)).Where(j => j.ForgottenAt is null);
         var byVm = cleanups.Select(c => (c.Vm, Names: (IEnumerable<string>)[c.Copy.Name], At: c.DueAt, Delivered: false))
             .Concat(jobs.Select(j => (j.Vm, Names: j.Items.Select(i => i.Name), At: j.CreatedAt, Delivered: j.DeliveredAt is not null)))
             .GroupBy(x => x.Vm, StringComparer.OrdinalIgnoreCase);
@@ -347,24 +361,30 @@ public sealed partial class VaultHostService
 
     /// <summary>
     /// <c>DELETE /vault/scrubs/{vm}</c>: forgets every scrub that waits for the VM (one the user removed, or will never start
-    /// again). Copies of those secrets may stay on that VM; the activity says so. 404 when none waits.
+    /// again). Copies of those secrets may stay on that VM; the activity says so. 404 when none waits. A job the VM already
+    /// has is only marked forgotten: it is never delivered again, but a late result for it is still taken without a retry.
     /// </summary>
     public async Task<int> ForgetScrubsAsync(string owner, string vm, CancellationToken ct)
     {
         await gate.WaitAsync(ct).ConfigureAwait(false);
-        int forgotten;
+        int forgotten, running = 0;
         try
         {
             var cleanups = (await store.ListAsync<VaultCleanup>(owner, ct).ConfigureAwait(false)).Where(c => Ownership.SameName(c.Vm, vm)).ToArray();
-            var jobs = (await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false)).Where(j => Ownership.SameName(j.Vm, vm)).ToArray();
+            var jobs = (await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false))
+                .Where(j => j.ForgottenAt is null && Ownership.SameName(j.Vm, vm)).ToArray();
             forgotten = cleanups.Length + jobs.Length;
             if (forgotten == 0) throw NotFound("No scrub waits for this VM.");
+            var now = clock.UtcNow;
             foreach (var cleanup in cleanups) await store.DeleteAsync<VaultCleanup>(cleanup.Id, ct).ConfigureAwait(false);
-            foreach (var job in jobs) await store.DeleteAsync<VaultScrubJob>(job.Id, ct).ConfigureAwait(false);
+            foreach (var job in jobs)
+                if (job.DeliveredAt is null) await store.DeleteAsync<VaultScrubJob>(job.Id, ct).ConfigureAwait(false);
+                else { await store.SaveAsync(job with { ForgottenAt = now }, ct).ConfigureAwait(false); running++; }
         }
         finally { gate.Release(); }
 
-        await RecordAsync(owner, vm, $"Forgot {forgotten} pending scrub{(forgotten == 1 ? "" : "s")}; copies of those secrets may stay on that VM.", true, ct).ConfigureAwait(false);
+        await RecordAsync(owner, vm, $"Forgot {forgotten} pending scrub{(forgotten == 1 ? "" : "s")}; copies of those secrets may stay on that VM."
+            + (running > 0 ? $" {running} the VM already had may still finish there." : ""), true, ct).ConfigureAwait(false);
         return forgotten;
     }
 
@@ -392,7 +412,7 @@ public sealed partial class VaultHostService
             }
             var file = new VaultScrubFile(decision.Path, decision.PathB64, action, decision.Indexes, decision.Type);
             var open = (await store.ListAsync<VaultScrubJob>(owner, ct).ConfigureAwait(false)).FirstOrDefault(j => j.Step == "apply" && j.Kind == "decision"
-                && j.DeliveredAt is null && j.Origin == decision.Origin && Ownership.SameName(j.Vm, decision.Vm));
+                && j.DeliveredAt is null && j.ForgottenAt is null && j.Origin == decision.Origin && Ownership.SameName(j.Vm, decision.Vm));
             var now = clock.UtcNow;
             await store.SaveAsync(open is not null
                 ? open with { Files = [.. open.Files.Where(f => f.PathB64 != file.PathB64), file] }

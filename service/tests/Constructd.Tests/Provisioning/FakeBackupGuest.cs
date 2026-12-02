@@ -42,6 +42,9 @@ public sealed class FakeBackupGuest : FakeSshRunner
     /// <summary>What <c>restore-config.sh</c> prints about the SSH host keys (none: the backup carries none).</summary>
     public string? RestoreHostKeys { get; set; }
 
+    /// <summary>The public host keys (<c>type base64</c>) the VM holds after a restore, as the restore command prints them; none by default.</summary>
+    public List<string> PresentedHostKeys { get; } = [];
+
     /// <summary>Takes the current incarnation as this guest's own (a host restarted around a VM that survived).</summary>
     public void Adopt() => _seen = Incarnation?.Invoke();
 
@@ -58,7 +61,11 @@ public sealed class FakeBackupGuest : FakeSshRunner
             Recipients.Clear();
         }
 
-        var args = inner[(inner.IndexOf("construct-backup.sh", StringComparison.Ordinal) + "construct-backup.sh".Length)..].Trim().Split(' ');
+        var invocation = inner[(inner.IndexOf("construct-backup.sh", StringComparison.Ordinal) + "construct-backup.sh".Length)..];
+        // A restore reports the host keys after it in the same session (BackupScript.RestoreReportingHostKeys).
+        var reportsHostKeys = invocation.Contains(BackupScript.HostKeyMarker, StringComparison.Ordinal);
+        if (invocation.IndexOf(';', StringComparison.Ordinal) is var end and >= 0) invocation = invocation[..end];
+        var args = invocation.Trim().Split(' ');
         var step = args[0] switch
         {
             "recipients" => "backup-" + args[1],
@@ -110,6 +117,7 @@ public sealed class FakeBackupGuest : FakeSshRunner
                 foreach (var (fp, recipient) in backup.Recipients) Recipients.TryAdd(fp, recipient);
                 if (RestoreHostKeys is { } said) lines?.Report("  " + said);
                 lines?.Report($"construct backup: backup {args[2]} restored");
+                if (reportsHostKeys) foreach (var hostKey in PresentedHostKeys) lines?.Report($"{BackupScript.HostKeyMarker} {hostKey} root@guest");
                 return 0;
             }
             default:
@@ -120,7 +128,8 @@ public sealed class FakeBackupGuest : FakeSshRunner
     private async Task<int> CreateAsync(IProgress<string>? lines)
     {
         var host = Host?.Invoke() ?? throw new InvalidOperationException("The guest has no host client.");
-        var e = "AGE-SECRET-KEY-1" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+        // A real age file, so the engine's check that a key opens a stored backup has something to open.
+        var (e, recipient) = Construct.Keys.AgeFile.Generate();
         using var opened = await host.PostAsJsonAsync($"/api/v1/vms/{VmName}/backups", new { trigger = "pre-reinstall", estimatedBytes = 100 });
         if (opened.StatusCode != HttpStatusCode.Created) return 6;
         var id = (await opened.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.GetValue<string>();
@@ -135,12 +144,13 @@ public sealed class FakeBackupGuest : FakeSshRunner
         using var put = await host.PutAsync($"/api/v1/vms/{VmName}/backups/{id}/keys",
             new StringContent(keys.ToJsonString(), System.Text.Encoding.UTF8, "application/json"));
         if (put.StatusCode != HttpStatusCode.NoContent) return 7;
-        var content = new ByteArrayContent(RandomNumberGenerator.GetBytes(256));
+        var payload = Construct.Keys.AgeFile.Encrypt(recipient, RandomNumberGenerator.GetBytes(256));
+        var content = new ByteArrayContent(payload);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         using var upload = await host.PutAsync($"/api/v1/vms/{VmName}/backups/{id}/content", content);
         if (upload.StatusCode != HttpStatusCode.OK) return 7;
         Made[id] = (e, new Dictionary<string, (string, string)>(Recipients, StringComparer.Ordinal));
-        lines?.Report($"{{\"id\":\"{id}\",\"sizeBytes\":256,\"sha256\":\"x\",\"trigger\":\"pre-reinstall\",\"gitCredentialHosts\":[]}}");
+        lines?.Report($"{{\"id\":\"{id}\",\"sizeBytes\":{payload.Length},\"sha256\":\"x\",\"trigger\":\"pre-reinstall\",\"gitCredentialHosts\":[]}}");
         return 0;
     }
 }

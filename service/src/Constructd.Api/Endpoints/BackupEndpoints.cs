@@ -225,6 +225,7 @@ public static partial class BackupEndpoints
         if (activity is null) return await MaintenanceFilter.RefusedAsync(http);
         if (request?.BackupId is not { } id || !BackupScript.IsBackupId(id)) return CodedProblems.Validation("backupId", "Expected 32 lowercase hex digits.");
         if (request.EstimatedBytes is not long estimate || estimate < 0) return CodedProblems.Validation("estimatedBytes", "Expected a non-negative number of bytes.");
+        if (request.Sha256 is { } digest && !Sha256Pattern().IsMatch(digest)) return CodedProblems.Validation("sha256", "Expected 64 hex digits.");
         var host = await backups.ConfigAsync(ct);
         if (!host.Enabled) return Fail(http, 403, "backups-disabled", "Config backups are disabled on this host.");
 
@@ -250,12 +251,28 @@ public static partial class BackupEndpoints
             return Fail(http, 507, "backup-quota", "This backup would exceed the VM's backup quota on the host.",
                 new() { ["storedBytes"] = stored, ["estimatedBytes"] = estimate, ["maxBytesPerVm"] = BackupSchedule.Quota(host) });
 
-        var backup = new ConfigBackup(id, vm.Owner, vm.Name, BackupTriggers.Manual, BackupStates.Open, now, Origin: BackupOrigins.Import);
-        await store.InsertAsync(backup, ct);
+        // The expected digest waits on the open session; the upload checks it before the backup completes.
+        var backup = new ConfigBackup(id, vm.Owner, vm.Name, BackupTriggers.Manual, BackupStates.Open, now, Sha256: request.Sha256?.ToLowerInvariant(),
+            Origin: BackupOrigins.Import);
+        try { await store.InsertAsync(backup, ct); }
+        catch (Exception ex) when (IsDuplicate(ex))
+        {
+            // The same id imported at the same moment for another VM (the pair locks differ): a conflict, not a server error.
+            return Fail(http, 409, "backup-id-taken", "Another backup on the host has this id.");
+        }
         var maxBytes = backups.MaxBytes(host, false, free, stored);
         CodedProblems.Audit(http, "backup.import", vm.Owner, target: id, extra: $"estimatedBytes={estimate}, maxBytes={maxBytes}");
         return TypedResults.Created((string?)null, new BackupCreatedResponse(id, maxBytes, Kind(backup)));
     }
+
+    /// <summary>A unique-constraint failure of the store (SQLite's, or the in-memory store's duplicate key).</summary>
+    private static bool IsDuplicate(Exception ex) =>
+        ex is Microsoft.Data.Sqlite.SqliteException { SqliteErrorCode: 19 }
+        || ex is ArgumentException && ex.Message.Contains("same key", StringComparison.OrdinalIgnoreCase)
+        || ex is InvalidOperationException && ex.Message.Contains("Duplicate", StringComparison.OrdinalIgnoreCase);
+
+    [System.Text.RegularExpressions.GeneratedRegex("^[0-9a-fA-F]{64}$")]
+    private static partial System.Text.RegularExpressions.Regex Sha256Pattern();
 
     /// <summary>A session the route may feed: an import only through the import routes, any other only through the guest's.</summary>
     private static bool Feeds(ConfigBackup backup, bool imported) => (backup.Origin == BackupOrigins.Import) == imported;
@@ -422,8 +439,11 @@ public static partial class BackupEndpoints
         if (vm is null) return failure!;
         await using var held = await backups.LockAsync(vm.Owner, vm.Name, ct);
         var backup = await backups.Store.GetAsync(id, ct);
-        // The guest may only abandon its own open session; the owner may delete any backup of the VM.
-        if (backup is null || !BackupCoordinator.Belongs(backup, vm) || http.User.IsVmToken() && !backup.IsOpen) return NotFound(http);
+        // The guest may only abandon its own open session (never an import its owner opened); the owner may delete any backup of the VM.
+        if (backup is null || !BackupCoordinator.Belongs(backup, vm) || http.User.IsVmToken() && (!backup.IsOpen || backup.Origin == BackupOrigins.Import))
+            return NotFound(http);
+        if (backup.IsComplete && backups.IsReserved(id))
+            return Fail(http, 409, "backup-in-use", "A running reinstall restores this backup; it can be deleted once that job ends.");
         if (confirm != true && backup.IsComplete &&
             BackupRotation.Protected(await backups.Store.ListAsync(vm.Owner, vm.Name, ct), clock.UtcNow, backups.MinHorizonDays)?.Id == id)
             return Fail(http, 409, "backup-protected", "This is the backup the retention rule keeps; delete it with ?confirm=true.");

@@ -552,7 +552,7 @@ export function Connections({ vm }: { vm: Vm }) {
         {vm.link?.sshConfig === 'failed' && <div class="line badc">The alias could not be written to the SSH config</div>}
       </Sec>
       <Sec title="Sharing">
-        <Row l={<>VS Code web <span class="d m">:8000</span></>}>{na(s, 'sharing') ? <span class="d">Not available yet</span> : <Switch on={vm.sharing.vscodeWeb} onChange={v => be.setSharing(vm.id, 'vscodeWeb', v)} label="VS Code web" />}</Row>
+        <Row l={<>VS Code web <span class="d m">:{vm.vscodeWebLive?.port ?? 8000}</span></>}>{na(s, 'sharing') ? <span class="d">Not available yet</span> : <Switch on={vm.sharing.vscodeWeb} onChange={v => be.setSharing(vm.id, 'vscodeWeb', v)} label="VS Code web" />}</Row>
         {vm.vscodeWebLive && !vm.vscodeWebLive.applied && <div class="line d">{vscodeWebPending(vm.vscodeWebLive.problem)}</div>}
         <Row l={<>SMB share {vm.link?.share && <span class="d m">{vm.link.share}</span>}</>}>{can && !can.share ? off : <Switch on={vm.sharing.smb} onChange={v => be.setSharing(vm.id, 'smb', v)} label="SMB share" />}</Row>
         <Row l="Microphone">{can && !can.mic ? off : <Switch on={vm.sharing.mic} onChange={v => be.setSharing(vm.id, 'mic', v)} label="Microphone" />}</Row>

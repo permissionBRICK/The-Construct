@@ -96,8 +96,9 @@ export interface Vm {
   projectsOn: string[];
   forwards: Forward[];
   sharing: { vscodeWeb: boolean; smb: boolean; mic: boolean };
-  /** VS Code web as the VM last answered a switch: not applied yet (the VM is off or was not reached) with why; null before one. */
-  vscodeWebLive?: { applied: boolean; problem: string | null } | null;
+  /** VS Code web as the VM last answered (a read or a switch): not applied yet (the VM is off, was not reached, or its unit
+      is not where the setting wants it) with why, and the port the guest configured; null before any answer. */
+  vscodeWebLive?: { applied: boolean; problem: string | null; port?: number } | null;
   /** The disk size the next reinstall builds and its bounds on this host; undefined until read. */
   diskSize?: { currentGb: number; desiredGb: number; minGb: number; maxGb: number; pending: boolean } | null;
   /** Automatic checkpoints can be switched on this host (Hyper-V); false on Proxmox or an external endpoint; undefined until read. */

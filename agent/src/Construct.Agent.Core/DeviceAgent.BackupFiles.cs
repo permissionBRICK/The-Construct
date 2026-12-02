@@ -37,7 +37,11 @@ public sealed partial class DeviceAgent
         if (chosen is null) return new BackupFileSaved(false, true, null, null);
 
         var header = new BackupFileHeader(BackupFileFormat.Format, backupId, vm, createdAt, summary["sizeBytes"]?.GetValue<long?>(), sha256, keys);
-        var partial = chosen + ".partial";
+        // A name of this export alone, created new: a file someone else put next to the chosen one is never written
+        // through or removed, and only the file this export created is cleaned up.
+        var partial = $"{chosen}.{Guid.NewGuid():n}.partial";
+        var createdTemp = false;
+        var moved = false;
         try
         {
             using var http = EngineClientFor(entry.Id) ?? throw NoEngine();
@@ -45,8 +49,9 @@ public sealed partial class DeviceAgent
             using var response = await SendStreamingAsync(http, request, ct).ConfigureAwait(false);
             long written;
             string hash;
-            await using (var file = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true))
+            await using (var file = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true))
             {
+                createdTemp = true;
                 await file.WriteAsync(BackupFileFormat.HeaderLine(header), ct).ConfigureAwait(false);
                 await using var content = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 (written, hash) = await CopyHashingAsync(content, file, ct).ConfigureAwait(false);
@@ -55,6 +60,7 @@ public sealed partial class DeviceAgent
             if (sha256 is { Length: > 0 } expected && !string.Equals(expected, hash, StringComparison.OrdinalIgnoreCase))
                 throw new AgentFailure(502, "backup-corrupt", "The backup the engine sent does not match its hash; nothing was saved.");
             File.Move(partial, chosen, overwrite: true);
+            moved = true;
             return new BackupFileSaved(true, false, chosen, written);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -63,7 +69,7 @@ public sealed partial class DeviceAgent
         }
         finally
         {
-            TryDelete(partial);
+            if (createdTemp && !moved) TryDelete(partial);
         }
     }
 
@@ -100,7 +106,9 @@ public sealed partial class DeviceAgent
             var exists = false;
             try
             {
-                await EngineSendAsync(entry, HttpMethod.Post, root + "/import", new { backupId, estimatedBytes = payloadBytes }, ct).ConfigureAwait(false);
+                // The file's digest goes with the import: the engine refuses a payload that differs before it completes.
+                await EngineSendAsync(entry, HttpMethod.Post, root + "/import",
+                    new { backupId, estimatedBytes = payloadBytes, sha256 = header.Sha256?.ToLowerInvariant() }, ct).ConfigureAwait(false);
             }
             catch (AgentFailure failure) when (failure.Code == "backup-exists")
             {
@@ -234,11 +242,19 @@ public static partial class BackupFileFormat
 
         if (newline < 0) throw NotABackupFile("it has no header line");
         BackupFileHeader? header;
+        // A field of another JSON type than the header's (a number for a string, an array for the keys) is no backup file either.
         try { header = JsonSerializer.Deserialize<BackupFileHeader>(buffer.AsSpan(0, newline), Json); }
-        catch (JsonException) { throw NotABackupFile("its header is not JSON"); }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException or FormatException)
+        {
+            throw NotABackupFile("its header is not a backup file's");
+        }
         if (header is null || header.Format != Format) throw NotABackupFile("its format is not " + Format);
         if (!IsBackupId(header.BackupId)) throw NotABackupFile("its backup id is not 32 hex digits");
-        if (header.Keys is null || header.Keys["backupId"]?.GetValue<string>() != header.BackupId) throw NotABackupFile("its keys are for another backup");
+        if (header.Keys is null || header.Keys["backupId"] is not JsonValue keysId || keysId.GetValueKind() != JsonValueKind.String
+            || keysId.GetValue<string>() != header.BackupId)
+            throw NotABackupFile("its keys are for another backup");
+        if (header.Keys["format"] is { } keysFormat && keysFormat.GetValueKind() != JsonValueKind.String) throw NotABackupFile("its keys file is malformed");
+        if (header.Keys["recipients"] is { } recipients && recipients.GetValueKind() != JsonValueKind.Array) throw NotABackupFile("its keys file is malformed");
         if (header.Sha256 is { } sha && !Sha256Pattern().IsMatch(sha)) throw NotABackupFile("its hash is not a SHA-256");
         file.Position = newline + 1;
         if (file.Length - file.Position <= 0) throw NotABackupFile("it holds no backup");

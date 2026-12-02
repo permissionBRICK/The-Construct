@@ -9,7 +9,8 @@ using Constructd.Core.Logic;
 namespace Constructd.Api.Endpoints;
 
 /// <summary>
-/// <c>GET/PUT /vms/{name}/vscode-web</c>: VS Code web (<c>code serve-web</c>, port 8000) of a primary, live. A switch
+/// <c>GET/PUT /vms/{name}/vscode-web</c>: VS Code web (<c>code serve-web</c>, on the port the guest's config names, 8000
+/// by default) of a primary, live; switches of one VM are serialized. A switch
 /// is stored in the VM's settings (<see cref="ProvisionSettings.VsCodeServeWeb"/>, so every later provision keeps it) and
 /// written into the running VM at once; a VM whose provision did not install it gets it at its next reprovision.
 /// Owner or admin, primaries only.
@@ -37,15 +38,18 @@ public static class VsCodeWebEndpoints
         if (vm is null) return Problems.NotFound("Unknown VM.");
         if (await LifecycleEndpoints.AuthorizeAsync(vm, http, true, ct) is { } denied) return denied;
         if (vm.Kind != VmKind.Primary) return LifecycleEndpoints.Problem("not-a-primary");
-        var stored = await desired.GetDesiredForAsync(vm, ct);
         if (request is null)
         {
+            var saved = await desired.GetDesiredForAsync(vm, ct);
             var status = await live.StatusAsync(vm, ct);
-            return Results.Ok(View(Wanted(stored), status, null));
+            return Results.Ok(View(Wanted(saved), status, null));
         }
 
         if (request.On is not bool on) return CodedProblems.Validation("on", "A boolean is required.");
         if (vm.Deleting) return LifecycleEndpoints.Problem("vm-deleting");
+        // Switches of one VM go one after the other: the stored choice is read, written and applied as one step.
+        using var turn = await live.SerializeAsync(vm.Name, ct);
+        var stored = await desired.GetDesiredForAsync(vm, ct);
         var current = stored?.Desired ?? new VmDesiredState([], new ProvisionSettings());
         var next = current with { Settings = current.Settings with { VsCodeServeWeb = on ? "true" : "false" } };
         if (next != current || stored is null)
@@ -62,5 +66,5 @@ public static class VsCodeWebEndpoints
     private static bool Wanted(StoredDesiredState? stored) => stored?.Desired.Settings.VsCodeServeWeb is not "false";
 
     private static VmVsCodeWebResponse View(bool wanted, VsCodeWebLive.Answer answer, bool? applied) =>
-        new(wanted, answer.State?.Installed, answer.State?.Active, applied, answer.State is null ? answer.Problem : null, 8000);
+        new(wanted, answer.State?.Installed, answer.State?.Active, applied, answer.State is null ? answer.Problem : null, answer.Port ?? VsCodeWebScript.DefaultPort);
 }

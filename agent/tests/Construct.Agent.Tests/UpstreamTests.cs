@@ -440,6 +440,37 @@ public sealed class UpstreamTests
         Assert.Equal(upstream, RepoGit(repo, "rev-parse", "HEAD").Trim());
     }
 
+    [Fact]
+    public async Task Push_never_overwrites_a_file_changed_upstream_since_the_last_sync()
+    {
+        string repo = "";
+        await using var rig = await MovedAsync(Shared((r, _) => repo = r));
+        var id = (await rig.Agent.GetAsync("api/upstream"))["links"]![0]!["id"]!.GetValue<string>();
+
+        // A colleague changes another field upstream after the last refresh; the local edit (hostPackages) is not pushed yet.
+        var upstream = rig.Fixture.UpstreamCommit(repo, new Dictionary<string, string>
+        {
+            ["projects/api.json"] = """{"name":"api","repos":[{"url":"https://example.test/api.git"}],"sdks":{"node":"22"}}""",
+        });
+        RepoGit(repo, "config", "receive.denyCurrentBranch", "updateInstead");
+
+        // Left out: the remote edit is merged here instead of being replaced by the older local copy.
+        var pushed = await rig.Agent.PostAsync($"api/upstream/repos/{id}/push", null);
+        Assert.Null(pushed["commit"]);
+        Assert.Equal("conflict", pushed["results"]![0]!["state"]!.GetValue<string>());
+        Assert.Equal(upstream, RepoGit(repo, "rev-parse", "HEAD").Trim());
+        var profile = await ProfileAsync(rig);
+        Assert.Equal("22", profile["sdks"]!["node"]!.GetValue<string>());
+        Assert.Equal("""["jq"]""", profile["hostPackages"]!.ToJsonString());
+
+        // Pushed again: both edits are published.
+        var again = await rig.Agent.PostAsync($"api/upstream/repos/{id}/push", null);
+        Assert.Equal("pushed", again["results"]![0]!["state"]!.GetValue<string>());
+        var published = RepoGit(repo, "show", "HEAD:projects/api.json");
+        Assert.Contains("22", published);
+        Assert.Contains("jq", published);
+    }
+
     private static string RepoGit(string repo, params string[] args)
     {
         var info = new System.Diagnostics.ProcessStartInfo("git") { RedirectStandardError = true, RedirectStandardOutput = true };

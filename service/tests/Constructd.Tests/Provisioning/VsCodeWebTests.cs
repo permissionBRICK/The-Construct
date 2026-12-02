@@ -16,7 +16,8 @@ public sealed class VsCodeWebTests
         foreach (var script in new[] { VsCodeWebScript.Status, VsCodeWebScript.Enable, VsCodeWebScript.Disable })
         {
             Assert.Contains("code-serve-web", script, StringComparison.Ordinal);
-            Assert.Contains("echo \"vscode-web installed=$installed active=$active\"", script, StringComparison.Ordinal);
+            Assert.Contains("echo \"vscode-web installed=$installed active=$active port=${port:-}\"", script, StringComparison.Ordinal);
+            Assert.Contains("VSCODE_SERVE_WEB_PORT", script, StringComparison.Ordinal);
         }
 
         Assert.Contains("systemctl enable --now code-serve-web", VsCodeWebScript.Enable, StringComparison.Ordinal);
@@ -25,6 +26,45 @@ public sealed class VsCodeWebTests
         Assert.Equal((true, false), VsCodeWebScript.Parse(["noise", "vscode-web installed=yes active=no"]));
         Assert.Equal((false, false), VsCodeWebScript.Parse(["vscode-web installed=yes active=yes", "vscode-web installed=no active=no"]));
         Assert.Null(VsCodeWebScript.Parse(["vscode-web installed=maybe active=yes", "other"]));
+        Assert.Equal(8443, VsCodeWebScript.ParsePort(["vscode-web installed=yes active=yes port=8443"]));
+        Assert.Null(VsCodeWebScript.ParsePort(["vscode-web installed=yes active=yes port="]));
+        Assert.Null(VsCodeWebScript.ParsePort(["vscode-web installed=yes active=yes port=99999"]));
+        Assert.Equal((true, true), VsCodeWebScript.Parse(["vscode-web installed=yes active=yes port=8443"]));
+    }
+
+    [Fact]
+    public async Task The_port_is_the_one_the_guest_configured()
+    {
+        await using var h = await ProvisionHarness.StartAsync();
+        h.Ssh.VsCodeWeb = _ => (0, ["vscode-web installed=yes active=yes port=8443"]);
+        Assert.Equal(8443, (await (await h.Client.GetAsync(Url)).ReadAsync<VmVsCodeWebResponse>()).Port);
+        Assert.Equal(8443, (await (await h.Client.PutJsonAsync(Url, new { on = true })).ReadAsync<VmVsCodeWebResponse>()).Port);
+    }
+
+    [Fact]
+    public async Task Switches_of_one_VM_run_one_after_the_other_and_the_last_one_stays()
+    {
+        await using var h = await ProvisionHarness.StartAsync();
+        var running = 0;
+        var overlapped = false;
+        var active = true;
+        h.Ssh.VsCodeWeb = call =>
+        {
+            if (Interlocked.Increment(ref running) > 1) overlapped = true;
+            Thread.Sleep(100);
+            if (call.StandardInput!.Contains("disable --now", StringComparison.Ordinal)) active = false;
+            else if (call.StandardInput!.Contains("enable --now", StringComparison.Ordinal)) active = true;
+            Interlocked.Decrement(ref running);
+            return (0, [$"vscode-web installed=yes active={(active ? "yes" : "no")}"]);
+        };
+
+        var clicks = Enumerable.Range(0, 6).Select(i => h.Client.PutJsonAsync(Url, new { on = i % 2 == 1 })).ToArray();
+        await Task.WhenAll(clicks);
+
+        Assert.False(overlapped);
+        var desired = await (await h.Client.GetAsync($"/api/v1/vms/{ProvisionHarness.Vm}/desired")).ReadAsync<VmDesiredStateResponse>();
+        // Whichever click ran last: the stored choice and the unit agree.
+        Assert.Equal(active ? "true" : "false", desired.Desired!.Settings.VsCodeServeWeb);
     }
 
     [Fact]

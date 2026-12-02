@@ -4527,6 +4527,7 @@ export interface components {
             backupId: null | string;
             /** Format: int64 */
             estimatedBytes: null | number;
+            sha256?: null | string;
         };
         BackupListResponse: {
             backups: components["schemas"]["BackupSummaryResponse"][];

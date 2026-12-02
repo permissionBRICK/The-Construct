@@ -847,6 +847,208 @@ public sealed class ReinstallJobTests : IAsyncLifetime
         Assert.False(after.Pending);
     }
 
+    /// <summary>A reinstall that restores a stored backup: a save reinstall first, so one exists, and its key.</summary>
+    private async Task<(ProvisionHarness H, FakeBackupGuest Guest, string Id)> StoredBackupAsync()
+    {
+        var guest = new FakeBackupGuest();
+        var h = await HostAsync(guest);
+        var first = await ReinstallAsync(h, "reinstall-save");
+        Assert.True(first.State == JobState.Succeeded, first.Error);
+        var id = Assert.Single(guest.Made.Keys);
+        guest.Restored.Clear();
+        return (h, guest, id);
+    }
+
+    private static int Removes(ProvisionHarness h) => h.App.Driver.Calls.Count(c => c == "remove:" + ProvisionHarness.Vm);
+
+    [Fact]
+    public async Task A_reinstall_onto_a_stored_backup_with_a_wrong_key_or_without_its_payload_fails_before_the_delete()
+    {
+        var (h, guest, id) = await StoredBackupAsync();
+        var removes = Removes(h);
+
+        // A well-formed key of another backup: it does not open this one's header.
+        var wrong = await ReinstallModeAsync(h, "existing-wrong-key", ReinstallBackupModes.Existing, id, Construct.Keys.AgeFile.Generate().Identity);
+        Assert.Equal(JobState.Failed, wrong.State);
+        var refused = Result<ReinstallJobResult>(wrong);
+        Assert.Equal(("backup", "backup-key-wrong"), (refused.FailedStep, refused.Code));
+        Assert.False(refused.VmDeleted);
+        Assert.Equal(id, refused.BackupId);
+        Assert.Equal(ReinstallBackupModes.Existing, refused.BackupMode);
+        Assert.Equal(removes, Removes(h));
+        Assert.Equal(VmState.Running, h.App.Driver.StateOf(ProvisionHarness.Vm));
+
+        // The payload gone from the host: refused before the delete as well.
+        var backups = h.App.Service<Constructd.Api.Backups.BackupCoordinator>();
+        backups.Files.Delete("alice", ProvisionHarness.Vm, id);
+        var missing = await ReinstallModeAsync(h, "existing-no-payload", ReinstallBackupModes.Existing, id, guest.Made[id].Key);
+        Assert.Equal(("backup", "backup-missing"), (Result<ReinstallJobResult>(missing).FailedStep, Result<ReinstallJobResult>(missing).Code));
+        Assert.False(Result<ReinstallJobResult>(missing).VmDeleted);
+        Assert.Equal(removes, Removes(h));
+        Assert.Empty(guest.Restored);
+    }
+
+    [Fact]
+    public async Task A_stored_backup_a_reinstall_relies_on_is_held_against_deletion_and_its_pin_is_put_back()
+    {
+        var (h, guest, id) = await StoredBackupAsync();
+        var backups = h.App.Service<Constructd.Api.Backups.BackupCoordinator>();
+        await backups.Store.SetPinAsync(id, null, default);
+
+        // While a reinstall holds it, neither the owner nor rotation removes it.
+        using (backups.Reserve(id))
+        {
+            var refused = await h.Client.DeleteAsync($"/api/v1/vms/{ProvisionHarness.Vm}/backups/{id}?confirm=true");
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Contains("backup-in-use", await refused.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            var stored = (await backups.Store.GetAsync(id, default))!;
+            await backups.DeleteLockedAsync(stored, default);
+            Assert.NotNull(await backups.Store.GetAsync(id, default));
+        }
+
+        // A reinstall onto it pins it while it runs and puts the earlier pin (none) back once it succeeded.
+        var job = await ReinstallModeAsync(h, "reinstall-existing", ReinstallBackupModes.Existing, id, guest.Made[id].Key);
+        Assert.True(job.State == JobState.Succeeded, job.Error);
+        Assert.Null((await backups.Store.GetAsync(id, default))!.PinnedUntil);
+        Assert.False(backups.IsReserved(id));
+    }
+
+    [Fact]
+    public async Task A_restore_of_a_backup_older_than_a_host_key_rotation_pins_the_restored_key()
+    {
+        var guest = new FakeBackupGuest { RestoreHostKeys = "restored SSH host keys" };
+        var h = await HostAsync(guest);
+        var vm = (await h.App.Vms.GetAsync(ProvisionHarness.Vm, default))!;
+        var target = (await h.App.Service<IProvisionTargets>().ResolveAsync(vm, default))!;
+        var known = target.KnownHostsFile!;
+        var name = KnownHosts.HostName(target.Host, target.Port);
+        // The pin is of a key the VM rotated to after the backup was made; the backup brings back the older one.
+        await File.WriteAllTextAsync(known, $"{name} ssh-ed25519 AAAArotatedLater\nother.test ssh-ed25519 AAAAkeep\n");
+        guest.PresentedHostKeys.Add("ssh-ed25519 AAAAbackupKey");
+
+        var job = await ReinstallAsync(h, "reinstall-1");
+
+        Assert.True(job.State == JobState.Succeeded, job.Error);
+        // Read in the restore's own session and pinned: the next connections (project commands) trust exactly it.
+        Assert.Equal($"other.test ssh-ed25519 AAAAkeep\n{name} ssh-ed25519 AAAAbackupKey\n", await File.ReadAllTextAsync(known));
+        var calls = guest.Calls.ToList();
+        var restoreAt = calls.FindIndex(c => c.Command.Contains(" restore --from-host", StringComparison.Ordinal));
+        Assert.Contains(BackupScript.HostKeyMarker, calls[restoreAt].Command, StringComparison.Ordinal);
+        Assert.All(calls[(restoreAt + 1)..], c => Assert.Equal(known, c.Target.KnownHostsFile));
+        Assert.Equal(["ssh-ed25519 AAAAbackupKey"], BackupScript.PrintedHostKeys(["construct-host-key ssh-ed25519 AAAAbackupKey root@vm", "noise", "construct-host-key bad key!"]));
+    }
+
+    [Fact]
+    public async Task Retrying_a_reinstall_keeps_its_mode_and_backup_before_and_after_the_delete()
+    {
+        var (h, guest, id) = await StoredBackupAsync();
+        var key = guest.Made[id].Key;
+
+        // existing, failed before the delete (a wrong key): the retry is the same reinstall and needs the key again.
+        var first = await ReinstallModeAsync(h, "existing-1", ReinstallBackupModes.Existing, id, Construct.Keys.AgeFile.Generate().Identity);
+        Assert.False(Result<ReinstallJobResult>(first).VmDeleted);
+        var noKey = await RetryAsync(h, first.Id);
+        Assert.Equal(HttpStatusCode.BadRequest, noKey.StatusCode);
+        Assert.Contains("secrets.backupKey", await noKey.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        var retried = await h.Client.WaitForJobAsync((await (await RetryAsync(h, first.Id, new { secrets = new { backupKey = key } }))
+            .ReadAsync<VmJobAcceptedResponse>()).JobId);
+        Assert.True(retried.State == JobState.Succeeded, retried.Error);
+        Assert.Equal((ReinstallBackupModes.Existing, id, true), (Result<ReinstallJobResult>(retried).BackupMode, Result<ReinstallJobResult>(retried).BackupId,
+            Result<ReinstallJobResult>(retried).Restored));
+        Assert.Single(guest.Made.Keys);
+
+        // existing, failed after the delete: the retry restores the same backup with the key sent again.
+        guest.Restored.Clear();
+        guest.Provision = _ => (1, ["boom"]);
+        h.App.Clock.Advance(TimeSpan.FromMinutes(1));
+        var deleted = await ReinstallModeAsync(h, "existing-2", ReinstallBackupModes.Existing, id, key);
+        Assert.True(Result<ReinstallJobResult>(deleted).VmDeleted);
+        guest.Provision = _ => (0, FakeSshRunner.Clean);
+        var again = await h.Client.WaitForJobAsync((await (await RetryAsync(h, deleted.Id, new { secrets = new { backupKey = key } }))
+            .ReadAsync<VmJobAcceptedResponse>()).JobId);
+        Assert.True(again.State == JobState.Succeeded, again.Error);
+        Assert.Equal((ReinstallBackupModes.Existing, id, true), (Result<ReinstallJobResult>(again).BackupMode, Result<ReinstallJobResult>(again).BackupId,
+            Result<ReinstallJobResult>(again).Restored));
+        Assert.Equal([id], guest.Restored);
+        Assert.Single(guest.Made.Keys);
+
+        // wipe, failed before the delete (no media) and after it (provision): retried as a clean reinstall, no backup made.
+        var iso = h.App.Service<Constructd.Fakes.FakeIsoBuilder>();
+        iso.Failure = new InvalidOperationException("no source ISO");
+        var wipeEarly = await ReinstallModeAsync(h, "wipe-1", ReinstallBackupModes.Wipe);
+        Assert.Equal(ReinstallBackupModes.Wipe, Result<ReinstallJobResult>(wipeEarly).BackupMode);
+        iso.Failure = null;
+        guest.Provision = _ => (1, ["boom"]);
+        h.App.Clock.Advance(TimeSpan.FromMinutes(1));
+        var wipeRetry = await h.Client.WaitForJobAsync((await (await RetryAsync(h, wipeEarly.Id)).ReadAsync<VmJobAcceptedResponse>()).JobId);
+        Assert.True(Result<ReinstallJobResult>(wipeRetry).VmDeleted);
+        Assert.Equal(ReinstallBackupModes.Wipe, Result<ReinstallJobResult>(wipeRetry).BackupMode);
+        guest.Provision = _ => (0, FakeSshRunner.Clean);
+        var wipeLate = await h.Client.WaitForJobAsync((await (await RetryAsync(h, wipeRetry.Id)).ReadAsync<VmJobAcceptedResponse>()).JobId);
+        Assert.True(wipeLate.State == JobState.Succeeded, wipeLate.Error);
+        Assert.Equal((ReinstallBackupModes.Wipe, (string?)null, false), (Result<ReinstallJobResult>(wipeLate).BackupMode, Result<ReinstallJobResult>(wipeLate).BackupId,
+            Result<ReinstallJobResult>(wipeLate).Restored));
+        Assert.Single(guest.Made.Keys);
+        Assert.Equal([id], guest.Restored);
+    }
+
+    [Fact]
+    public async Task A_reinstall_records_its_mode_and_chosen_backup_from_the_start()
+    {
+        var (h, guest, id) = await StoredBackupAsync();
+        h.App.Service<Constructd.Fakes.FakeIsoBuilder>().Failure = new InvalidOperationException("no source ISO");
+        var job = await ReinstallModeAsync(h, "existing-media", ReinstallBackupModes.Existing, id, guest.Made[id].Key);
+        var result = Result<ReinstallJobResult>(job);
+        Assert.Equal(("media", ReinstallBackupModes.Existing, id), (result.FailedStep, result.BackupMode, result.BackupId));
+        Assert.Equal(ReinstallBackupModes.Wipe, ReinstallJob.Pending(ReinstallBackupModes.Wipe, id).BackupMode);
+        Assert.Null(ReinstallJob.Pending(ReinstallBackupModes.Wipe, id).BackupId);
+    }
+
+    [Fact]
+    public async Task Retrying_a_clean_reinstall_never_deletes_a_VM_a_backup_was_restored_into_since()
+    {
+        var guest = new FakeBackupGuest { Provision = _ => (1, ["boom"]) };
+        var h = await HostAsync(guest);
+        var first = await ReinstallModeAsync(h, "wipe-1", ReinstallBackupModes.Wipe);
+        Assert.True(Result<ReinstallJobResult>(first).VmDeleted);
+
+        // The owner restored a backup into the rebuilt VM by hand since.
+        var vm = (await h.App.Vms.GetAsync(ProvisionHarness.Vm, default))!;
+        await h.App.Service<RecoveryMarks>().SetRestoreAsync(vm, new RecoveryMarks.Restore(vm.Created, new string('b', 32), "manual",
+            h.App.Service<IClock>().UtcNow.AddMinutes(1), h.App.Service<IClock>().UtcNow.AddMinutes(2)), default);
+
+        guest.Provision = _ => (0, FakeSshRunner.Clean);
+        var removes = Removes(h);
+        var retry = await h.Client.WaitForJobAsync((await (await RetryAsync(h, first.Id)).ReadAsync<VmJobAcceptedResponse>()).JobId);
+        Assert.Equal(JobState.Failed, retry.State);
+        Assert.Equal("restore-already-ran", Result<ReinstallJobResult>(retry).Code);
+        Assert.Equal(removes, Removes(h));
+    }
+
+    [Fact]
+    public async Task A_reinstall_whose_chosen_disk_no_longer_fits_the_owners_allowance_fails_before_the_delete()
+    {
+        var guest = new FakeBackupGuest();
+        var h = await HostAsync(guest);
+        var vm = (await h.App.Vms.GetAsync(ProvisionHarness.Vm, default))!;
+        var config = h.App.Service<IHostConfigStore>();
+        await config.SetAsync("userCaps", new UserCapsConfig(null, null, null, (long)(vm.DiskGb + 100) << 30, null, null, null), "admin", default);
+        var saved = await h.Client.PutJsonAsync($"/api/v1/vms/{ProvisionHarness.Vm}/disk", new { diskGb = vm.DiskGb + 50 });
+        Assert.True(saved.IsSuccessStatusCode, await saved.Content.ReadAsStringAsync());
+
+        // Since the size was saved, the owner's storage allowance shrank below it.
+        await config.SetAsync("userCaps", new UserCapsConfig(null, null, null, (long)(vm.DiskGb + 10) << 30, null, null, null), "admin", default);
+        var job = await ReinstallModeAsync(h, "reinstall-too-big", ReinstallBackupModes.Wipe);
+
+        Assert.Equal(JobState.Failed, job.State);
+        var result = Result<ReinstallJobResult>(job);
+        Assert.Equal(("delete", "storage-allowance-exceeded"), (result.FailedStep, result.Code));
+        Assert.False(result.VmDeleted);
+        Assert.Equal(0, Removes(h));
+        Assert.Equal(VmState.Running, h.App.Driver.StateOf(ProvisionHarness.Vm));
+        Assert.Equal(vm.DiskGb, (await h.App.Vms.GetAsync(ProvisionHarness.Vm, default))!.DiskGb);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         var until = DateTime.UtcNow.AddSeconds(30);

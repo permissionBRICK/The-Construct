@@ -56,6 +56,59 @@ public sealed class BackupImportTests
     }
 
     [Fact]
+    public async Task An_import_whose_payload_does_not_match_its_digest_is_refused_before_it_completes_or_rotates()
+    {
+        using var h = await BackupHarness.CreateAsync();
+        var kept = await h.BackupAsync();
+        var stateBefore = await h.Store.GetVmAsync("alice", "dev", default);
+        var id = Guid.NewGuid().ToString("n");
+        var payload = new byte[4096];
+        Random.Shared.NextBytes(payload);
+        var other = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(new byte[] { 1, 2, 3 }));
+
+        using var badDigest = await h.Alice.PostAsJsonAsync("/api/v1/vms/dev/backups/import", new { backupId = id, estimatedBytes = payload.Length, sha256 = "xyz" });
+        Assert.Equal(HttpStatusCode.BadRequest, badDigest.StatusCode);
+        using var opened = await h.Alice.PostAsJsonAsync("/api/v1/vms/dev/backups/import", new { backupId = id, estimatedBytes = payload.Length, sha256 = other });
+        Assert.Equal(HttpStatusCode.Created, opened.StatusCode);
+        var (keys, _) = await SendAsync(h.Alice, HttpMethod.Put, $"/api/v1/vms/dev/backups/{id}/import/keys", BackupHarness.Json(BackupHarness.Keys(id)));
+        Assert.Equal(HttpStatusCode.NoContent, keys);
+        var (uploaded, body) = await SendAsync(h.Alice, HttpMethod.Put, $"/api/v1/vms/dev/backups/{id}/import/content", Payload(payload));
+
+        Assert.Equal(HttpStatusCode.Conflict, uploaded);
+        Assert.Equal("backup-corrupt", body!["code"]!.GetValue<string>());
+        // Nothing completed, nothing of the schedule moved, and the backup already there is still there.
+        Assert.Null(await h.Store.GetAsync(id, default));
+        Assert.Empty(h.Files("*" + id + "*"));
+        Assert.NotNull(await h.Store.GetAsync(kept, default));
+        Assert.Equal(stateBefore?.LastSuccessAt, (await h.Store.GetVmAsync("alice", "dev", default))?.LastSuccessAt);
+        Assert.Equal(stateBefore?.LastFailure, (await h.Store.GetVmAsync("alice", "dev", default))?.LastFailure);
+
+        // The same file with its own digest comes back.
+        var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(payload));
+        using var again = await h.Alice.PostAsJsonAsync("/api/v1/vms/dev/backups/import", new { backupId = id, estimatedBytes = payload.Length, sha256 = digest });
+        Assert.Equal(HttpStatusCode.Created, again.StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(h.Alice, HttpMethod.Put, $"/api/v1/vms/dev/backups/{id}/import/keys", BackupHarness.Json(BackupHarness.Keys(id)))).Item1);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(h.Alice, HttpMethod.Put, $"/api/v1/vms/dev/backups/{id}/import/content", Payload(payload))).Item1);
+        Assert.True((await h.Store.GetAsync(id, default))!.IsComplete);
+    }
+
+    [Fact]
+    public async Task The_guest_cannot_abandon_an_import_its_owner_opened()
+    {
+        using var h = await BackupHarness.CreateAsync();
+        var id = Guid.NewGuid().ToString("n");
+        using var opened = await h.Alice.PostAsJsonAsync("/api/v1/vms/dev/backups/import", new { backupId = id, estimatedBytes = 10 });
+        Assert.Equal(HttpStatusCode.Created, opened.StatusCode);
+
+        using var byGuest = await h.Guest.DeleteAsync($"/api/v1/vms/dev/backups/{id}");
+        Assert.Equal(HttpStatusCode.NotFound, byGuest.StatusCode);
+        Assert.NotNull(await h.Store.GetAsync(id, default));
+        using var byOwner = await h.Alice.DeleteAsync($"/api/v1/vms/dev/backups/{id}");
+        Assert.Equal(HttpStatusCode.NoContent, byOwner.StatusCode);
+        Assert.Null(await h.Store.GetAsync(id, default));
+    }
+
+    [Fact]
     public async Task An_import_is_refused_to_others_and_for_bad_requests()
     {
         using var h = await BackupHarness.CreateAsync();

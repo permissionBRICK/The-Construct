@@ -344,10 +344,10 @@ function SignInTerminal({ si }: { si: SignIn }) {
 export function ReinstallConfirm({ vm, onCancel }: { vm: Vm; onCancel: () => void }) {
   const { be } = useApp();
   const [fresh, setFresh] = useState(false);
-  const [mode, setMode] = useState<ReinstallBackup['mode']>('save');
+  // A new backup needs the VM running; restoring a stored one or keeping nothing does not, so a stopped VM starts on those.
+  const [mode, setMode] = useState<ReinstallBackup['mode']>(running(vm) ? 'save' : vm.backups.length ? 'existing' : 'wipe');
   const [pick, setPick] = useState<string | null>(vm.backups[0]?.id ?? null);
   const backupId = vm.backups.some(b => b.id === pick) ? pick : null;
-  // A new backup needs the VM running; restoring a stored one or keeping nothing does not.
   const needsRunning = mode === 'save';
   const ready = (!needsRunning || running(vm)) && (mode !== 'existing' || backupId !== null);
   const go = () => {
@@ -360,7 +360,8 @@ export function ReinstallConfirm({ vm, onCancel }: { vm: Vm; onCancel: () => voi
       <div class="bh"><Icon n="wipe" /><b>Wipe {vm.name}?</b></div>
       <div class="bf"><span>Fresh image</span><Switch on={fresh} onChange={setFresh} label="Fresh image" /></div>
       <div class="bf"><span>Data</span>
-        <Seg label="Data" opts={REINSTALL_MODES} labels={{ save: 'Back up first', existing: 'Restore a backup', wipe: 'Keep nothing' }} value={mode} onChange={setMode} />
+        <Seg label="Data" opts={REINSTALL_MODES} labels={{ save: 'Back up first', existing: 'Restore a backup', wipe: 'Keep nothing' }} value={mode} onChange={setMode}
+          disabled={running(vm) ? undefined : { save: NEEDS_RUNNING }} />
       </div>
       {mode === 'existing' && (vm.backups.length
         ? <div class="bf"><span>Backup</span><Select label="Backup" value={backupId} onChange={setPick} opts={vm.backups.map(b => ({ value: b.id, label: `${b.at} · ${b.kind} · ${b.size}` }))} /></div>
@@ -423,7 +424,8 @@ export function Tiles({ vm, onReinstall }: { vm: Vm; onReinstall: () => void }) 
           <Icon n="repro" /><span>Reprovision</span>{a.waits && <Pip />}
         </button>
       )}
-      <button type="button" class="b tile" onClick={onReinstall} disabled={na(s, 'reinstall') || !running(vm)} title={running(vm) ? undefined : NEEDS_RUNNING}><Icon n="wipe" /><span>Reinstall</span></button>
+      {/* A stopped VM can be reinstalled from a stored backup or clean; only "back up first" in the confirmation needs it running. */}
+      <button type="button" class="b tile" onClick={onReinstall} disabled={na(s, 'reinstall')}><Icon n="wipe" /><span>Reinstall</span></button>
     </div>
   );
 }
@@ -445,7 +447,7 @@ export function ActionButtons({ vm, busy, onReinstall }: { vm: Vm; busy: boolean
           <Icon n="repro" />Reprovision{a.waits && !busy && <Pip />}
         </button>
       )}
-      <Btn icon="wipe" onClick={onReinstall} disabled={busy || na(s, 'reinstall') || !running(vm)} title={running(vm) ? undefined : NEEDS_RUNNING}>Reinstall</Btn>
+      <Btn icon="wipe" onClick={onReinstall} disabled={busy || na(s, 'reinstall')}>Reinstall</Btn>
     </>
   );
 }
