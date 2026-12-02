@@ -63,6 +63,8 @@ public sealed class HostAdminApiTests
         Assert.Contains("children", who.ApiFeatures!); Assert.Contains("media", who.ApiFeatures!); Assert.Contains("network", who.ApiFeatures!);
         Assert.Equal(new Constructd.Api.Composition.ReleaseInfo().ApiFeatures, who.ApiFeatures);
         var status = await admin.GetFromJsonAsync<JsonElement>("/api/v1/host/status"); Assert.Equal("observe", status.GetProperty("capacityMode").GetString());
+        // The media folder in use (its default here, HostAdmin:Media:RootDir unset) is there: not "missing-root".
+        Assert.Equal("ok", status.GetProperty("health").GetProperty("media").GetString());
         Assert.False(status.GetProperty("capacity").GetProperty("complete").GetBoolean()); Assert.Equal(JsonValueKind.Array, status.GetProperty("activeJobs").ValueKind);
         var caps = await admin.GetFromJsonAsync<JsonElement>("/api/v1/host/capabilities"); Assert.Equal("fake", caps.GetProperty("backend").GetString());
         Assert.Equal("supported", caps.GetProperty("capabilities").GetProperty("console").GetProperty("screenshot").GetString());

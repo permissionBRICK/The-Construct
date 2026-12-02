@@ -44,4 +44,23 @@ public sealed class MediaCompositionTests
         }
         finally {Directory.Delete(root,true);}
     }
+
+    [Fact]
+    public void Production_registration_creates_the_media_folder_so_health_reports_ok()
+    {
+        var root=Path.Combine(Path.GetTempPath(),"media-root-"+Guid.NewGuid().ToString("n"));
+        try
+        {
+            var options=new ConstructdOptions {Fake=false}; options.HostAdmin.Media.RootDir=Path.Combine(root,"media"); options.Iso.CacheDir=Path.Combine(root,"iso");
+            var services=new ServiceCollection().AddMediaPlatform(options);
+            using var provider=services.BuildServiceProvider();
+            var files=provider.GetRequiredService<IMediaFiles>();
+            Assert.Equal(Path.Combine(root,"media"),files.Root);
+            Assert.True(Directory.Exists(files.Root));
+            Assert.Equal("ok",Constructd.Api.Endpoints.HostAdminEndpoints.MediaHealth(files));
+            Directory.Delete(files.Root);
+            Assert.Equal("missing-root",Constructd.Api.Endpoints.HostAdminEndpoints.MediaHealth(files));
+        }
+        finally {if(Directory.Exists(root)) Directory.Delete(root,true);}
+    }
 }

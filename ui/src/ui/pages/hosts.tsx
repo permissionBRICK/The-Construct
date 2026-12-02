@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Host, HostUser, HostVm } from '../../backend/types';
-import { hostUpdateTarget } from '../../model/vm';
+import { healthy, hostUpdateTarget } from '../../model/vm';
 import { DEFAULT_WINDOWS_DISK_DIR, dirOfWindowsPath, normalizeWindowsDir, sameWindowsDir, windowsDirError } from '../../model/storage';
 import {
   buildConfigPayload, channelChoice, DEDICATED_HOST_CONFIG_SECTIONS, HOST_CONFIG_SECTIONS, HOST_CONFIG_SPEC_BY_KEY,
@@ -79,7 +79,7 @@ const pct = (a: [number, number]) => Math.round((a[0] / a[1]) * 100);
 
 function HOverview({ h }: { h: Host }) {
   const { be } = useApp();
-  const ok = (v: string) => <span class={v === 'ok' ? 'okc' : 'badc'}>{v}</span>;
+  const ok = (v: string) => <span class={healthy(v) ? 'okc' : 'badc'}>{v}</span>;
   return (
     <>
       <div class="two">
