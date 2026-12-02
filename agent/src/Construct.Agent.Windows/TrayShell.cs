@@ -181,8 +181,7 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
         }
 
         if (surface != "alone") Hide("alone");
-        _attention = false;
-        DrawIcon();
+        SetAttention(false);
         window.Present(route);
         // Check after presenting so Visible("pop") is already true and an automatic update stages silently without closing the pop-out.
         if (surface == "pop") _device.Updater.CheckIfStale();
@@ -279,21 +278,22 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
             // A lost sign-in pops once: its id carries the time of the loss, so only a new loss pops again.
             var notices = noticesTask.Result.Notices
                 .Select(n => "n:" + n.Engine + "/" + n.Vm + "/" + n.Agent + "@" + n.At).Where(_seenNotices.Add).ToArray();
+            var pending = new TrayPending(approvals.Result.Approvals.Count, entries.Result.Requests.Count, files.Result.Files.Count, noticesTask.Result.Notices.Count,
+                unreachable.Concat(files.Result.Unreachable).Concat(noticesTask.Result.Unreachable).Distinct().Count());
             // The open window shows the card on every page, but only to someone looking at it: behind other windows or
             // minimized, the card pops alone all the same (finding 43).
             if (Visible("pop") || InFront("win"))
             {
                 if (evaluation.NewlyEligible.Count > 0) _agent.VaultDisplay.MarkPopped(evaluation.NewlyEligible);
+                SetAttention(TrayAttention.AfterPoll(_attention, false, pending));
                 return;
             }
 
             var poppedApprovals = evaluation.NewlyEligible.Count > 0 ? _agent.VaultDisplay.MarkPopped(evaluation.NewlyEligible) : [];
-            if (poppedApprovals.Count > 0 || freshFiles.Length > 0 || notices.Length > 0)
-            {
-                Show("alone", null);
-                _attention = true;
-                DrawIcon();
-            }
+            var popped = poppedApprovals.Count > 0 || freshFiles.Length > 0 || notices.Length > 0;
+            if (popped) Show("alone", null);
+            // Everything answered meanwhile (elsewhere, or gone with an update): the dot goes without a click.
+            SetAttention(TrayAttention.AfterPoll(_attention, popped, pending));
         }
         catch (Exception ex) when (ex is AgentFailure or HttpRequestException or OperationCanceledException)
         {
@@ -320,9 +320,16 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
         if (_agent.VaultDisplay.MarkPopped(evaluation.NewlyEligible).Count > 0)
         {
             Show("alone", null);
-            _attention = true;
-            DrawIcon();
+            SetAttention(true);
         }
+    }
+
+    /// <summary>The dot, redrawn only when it changes.</summary>
+    private void SetAttention(bool attention)
+    {
+        if (_attention == attention) return;
+        _attention = attention;
+        DrawIcon();
     }
 
     private void BuildMenu()
