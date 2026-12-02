@@ -27,6 +27,9 @@ public sealed class TestAgent : IAsyncDisposable
 
     public AgentHost Host { get; }
 
+    /// <summary>The fake platform the real device features run over.</summary>
+    public FakePlatform Platform => _platform;
+
     public string Directory { get; }
 
     public HttpClient Api { get; }

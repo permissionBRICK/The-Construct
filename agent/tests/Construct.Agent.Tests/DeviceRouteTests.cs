@@ -41,4 +41,37 @@ public sealed class DeviceRouteTests
         Assert.Equal("nightly", update["channel"]!.GetValue<string>());
         Assert.False(update["installed"]!.GetValue<bool>());
     }
+
+    [Fact]
+    public async Task Notifications_are_on_by_default_and_the_switch_is_kept()
+    {
+        await using var agent = await TestAgent.StartAsync();
+        Assert.True((await agent.GetAsync("api/device/settings"))["notifications"]!.GetValue<bool>());
+
+        using var off = await agent.Api.PutAsJsonAsync("api/device/settings", new { notifications = false });
+        Assert.Equal(HttpStatusCode.OK, off.StatusCode);
+        var settings = await agent.GetAsync("api/device/settings");
+        Assert.False(settings["notifications"]!.GetValue<bool>());
+        Assert.Equal("stable", settings["channel"]!.GetValue<string>());
+
+        // Another change leaves the switch as it is; an old device.json without it reads as on.
+        using var other = await agent.Api.PutAsJsonAsync("api/device/settings", new { autoUpdate = true });
+        Assert.False((await agent.GetAsync("api/device/settings"))["notifications"]!.GetValue<bool>());
+        var file = Path.Combine(agent.Directory, "old-device.json");
+        File.WriteAllText(file, """{"channel":"nightly","autoUpdate":false}""");
+        Assert.True(new Device.DeviceSettings(file).Read().Notifications);
+    }
+
+    [Fact]
+    public async Task Open_log_shows_the_agents_log_in_the_file_manager_or_answers_not_available()
+    {
+        await using var agent = await TestAgent.StartAsync();
+        var missing = await agent.PostAsync("api/device/log", null, HttpStatusCode.NotImplemented);
+        Assert.Equal("not-available", missing["code"]!.GetValue<string>());
+        Assert.Empty(agent.Platform.Opened);
+
+        agent.Platform.FileManager = true;
+        await agent.PostAsync("api/device/log", null, HttpStatusCode.NoContent);
+        Assert.Equal(["folder:" + Path.Combine(agent.Directory, "shell.log")], agent.Platform.Opened);
+    }
 }

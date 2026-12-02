@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Construct.Companion.Core;
+using Construct.Companion.Core.Abstractions;
 using Construct.Companion.Core.State;
 
 namespace Construct.Agent.Device;
@@ -12,6 +13,9 @@ namespace Construct.Agent.Device;
 public sealed record OpenResult(string What, string Alias, string? Kind = null, bool ThreadOpened = false);
 
 public sealed record ShareView(string Unc, string? Letter);
+
+/// <summary>The console link that opened in the browser; it carries a one-time ticket in its fragment.</summary>
+public sealed record ConsoleOpenResult(string Url);
 
 /// <summary>
 /// A one-time T3 Code pairing link for T3 Desktop (11.4): <c>pairUrl</c> (the forwarded one), every link the VM
@@ -34,6 +38,15 @@ public sealed record T3PairingLinkEntry(string Kind, string PairUrl);
 public sealed partial class VmActions(VmLinks links, IDevicePlatform platform)
 {
     public const string Workspace = "/root/repos";
+
+    /// <summary>Whether something listens on 127.0.0.1 at a port; tests replace it.</summary>
+    public Func<int, CancellationToken, Task<bool>> ProbeLoopback { get; init; } = ProbeAsync;
+
+    /// <summary>Waits between probes of a console forward; tests replace it.</summary>
+    public Func<TimeSpan, CancellationToken, Task> Delay { get; init; } = (span, ct) => Task.Delay(span, ct);
+
+    /// <summary>How long a minted console link's forward is waited for before it is closed and minted again.</summary>
+    public TimeSpan ConsoleForwardWait { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>A T3 Code id as a link's path segment takes it (the engine's rule for a repair's thread).</summary>
     [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z0-9._:%~-]{1,200}$")]
@@ -246,5 +259,120 @@ public sealed partial class VmActions(VmLinks links, IDevicePlatform platform)
         }
 
         return values;
+    }
+
+    // ---- the browser console (the old panel's console.js, engine mode) ----
+
+    public const string ConsoleForwardFailure = "The console forward did not open on this device. Check that the VM is connected (its Guest console forward must show as open) and try again.";
+
+    [System.Text.RegularExpressions.GeneratedRegex("^[a-z0-9][a-z0-9-]{0,62}$")]
+    private static partial System.Text.RegularExpressions.Regex VmNamePattern();
+
+    /// <summary>
+    /// Opens the browser console of the user's own primary VM <paramref name="vm"/>, or of its child <paramref name="child"/>:
+    /// the VM's console gateway is checked and installed on first use (<c>console-ensure</c>), a fresh viewer link is minted
+    /// there (<c>construct vm console &lt;self|child&gt; --web</c>, which exposes the viewer to this device), and once the link's
+    /// forward answers here it opens in the browser. A forward that does not open is closed on the VM and the link minted
+    /// once more. Raw output of the VM never reaches an error: it can hold a ticket.
+    /// </summary>
+    public async Task<ConsoleOpenResult> OpenConsoleAsync(string engine, string vm, string? child, CancellationToken ct)
+    {
+        if (child is not null && !VmNamePattern().IsMatch(child)) throw new AgentFailure(400, "invalid-request", "Not a VM name.");
+        links.Target(engine, vm);
+        var ssh = links.Transport(engine, vm);
+        var ensured = await ssh.RunRemoteScriptAsync(GuestScripts.Render("console-ensure"), TimeSpan.FromMinutes(5), ct).ConfigureAwait(false);
+        var gateway = EnsureOutcome(ensured.Stdout);
+        if (ensured.Code != 0 || gateway is not ("ready" or "installed")) throw ConsoleFailure("ensure", ensured);
+
+        var mint = $"construct vm console {child ?? "self"} --web\n";
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var minted = await ssh.RunRemoteScriptAsync(mint, TimeSpan.FromSeconds(90), ct).ConfigureAwait(false);
+            if (minted.Code != 0) throw ConsoleFailure("mint", minted);
+            var link = ParseConsoleLink(minted.Stdout);
+            if (await ForwardAnswersAsync(link, ct).ConfigureAwait(false))
+            {
+                await platform.OpenAsync(link.AbsoluteUri, ct).ConfigureAwait(false);
+                return new ConsoleOpenResult(link.AbsoluteUri);
+            }
+
+            if (attempt == 0)
+            {
+                var closed = await ssh.RunRemoteScriptAsync(GuestScripts.Render("console-close",
+                    new Dictionary<string, string> { ["clientPort"] = link.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) }), TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                if (closed.Code != 0) break;
+            }
+        }
+
+        throw new AgentFailure(409, "console-forward", ConsoleForwardFailure);
+    }
+
+    /// <summary>A link on this device's loopback answers once its forward is open (waited for a moment); one elsewhere is not probed.</summary>
+    private async Task<bool> ForwardAnswersAsync(Uri link, CancellationToken ct)
+    {
+        if (!link.IsLoopback) return true;
+        var step = TimeSpan.FromMilliseconds(500);
+        for (var waited = TimeSpan.Zero; ; waited += step)
+        {
+            if (await ProbeLoopback(link.Port, ct).ConfigureAwait(false)) return true;
+            if (waited >= ConsoleForwardWait) return false;
+            await Delay(step, ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> ProbeAsync(int port, CancellationToken ct)
+    {
+        using var socket = new System.Net.Sockets.TcpClient();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(1500));
+        try
+        {
+            await socket.ConnectAsync(System.Net.IPAddress.Loopback, port, timeout.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is System.Net.Sockets.SocketException or OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The <c>CONSOLE_GATEWAY=</c> line of <c>console-ensure</c>; <c>install-failed</c> without a known one.</summary>
+    public static string EnsureOutcome(string? stdout) =>
+        System.Text.RegularExpressions.Regex.Match(stdout ?? "", "(?m)^CONSOLE_GATEWAY=(ready|installed|no-docker|missing-source|install-failed)\\r?$") is { Success: true } m
+            ? m.Groups[1].Value : "install-failed";
+
+    /// <summary>
+    /// The one line <c>construct vm console --web</c> prints: an http(s) link with a port (explicit or the scheme's), no user
+    /// info, and the ticket in its fragment.
+    /// </summary>
+    public static Uri ParseConsoleLink(string? stdout)
+    {
+        var lines = (stdout ?? "").Trim().Split('\n', StringSplitOptions.TrimEntries);
+        if (lines.Length != 1 || lines[0].Length == 0) throw new AgentFailure(409, "console-link", "The console gateway did not return one browser link.");
+        if (!Uri.TryCreate(lines[0], UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https") || url.UserInfo.Length > 0 || url.Fragment.Length <= 1)
+            throw new AgentFailure(409, "console-link", "The console gateway returned an invalid browser link.");
+        return url;
+    }
+
+    /// <summary>What a failed step says, from fixed texts only (the old panel's <c>mapFailure</c>).</summary>
+    public static AgentFailure ConsoleFailure(string step, ProcessResult result)
+    {
+        if (result.Code is -1 or -2 or 255 || System.Text.RegularExpressions.Regex.IsMatch(result.Stderr ?? "", "ssh:", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            return new AgentFailure(409, "vm-unreachable", "The VM did not answer over SSH. Start or connect the VM, then open the console again.");
+        if (step == "ensure")
+        {
+            return new AgentFailure(409, "console-gateway", EnsureOutcome(result.Stdout) switch
+            {
+                "no-docker" => "Docker is not installed on the VM, so the console gateway cannot run. Reprovision the VM.",
+                "missing-source" => "The Construct checkout is missing on the VM (/opt/construct/repo). Reprovision the VM.",
+                _ => "Installing the console gateway failed. Run bash /opt/construct/repo/console-viewer/install.sh on the VM to see the full error.",
+            });
+        }
+
+        if (result.Code == 6) return new AgentFailure(409, "console-link", "No Construct device is attached to the VM, so the viewer port cannot be forwarded. Check that the VM is connected and try again.");
+        if (result.Code == 9) return new AgentFailure(409, "console-link", "This VM's construct CLI is too old for the console. Reprovision the VM.");
+        // Only fixed gateway errors are passed on: other output can hold a ticket or a password.
+        var known = System.Text.RegularExpressions.Regex.Match(result.Stderr ?? "", @"Host refused console operation \(HTTP \d{3}\)|Browser console is unavailable on this host\.?|Too many viewer links");
+        return new AgentFailure(409, "console-link", known.Success ? known.Value : "Could not create a console link. Check that the VM is running and connected.");
     }
 }

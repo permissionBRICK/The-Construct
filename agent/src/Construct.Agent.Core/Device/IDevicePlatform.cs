@@ -53,6 +53,12 @@ public interface IDevicePlatform
     /// </summary>
     Task TrustT3CaAsync(string vmName, string pem, CancellationToken ct) => Task.CompletedTask;
 
+    /// <summary>
+    /// Shows <paramref name="path"/> in the OS file manager: the file selected in its folder where the platform can, else its
+    /// folder. Platforms without a file manager answer <see cref="NotAvailable"/>.
+    /// </summary>
+    Task OpenFolderAsync(string path, CancellationToken ct) => Task.FromException(NotAvailable.Feature("Opening the log"));
+
     /// <summary>Whether the agent starts with the user's session; null when this platform cannot say.</summary>
     bool? StartWithOs { get; }
 
