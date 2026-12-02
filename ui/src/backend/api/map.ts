@@ -142,7 +142,7 @@ export function isIpv6(text: string): boolean {
   if (a.includes('.')) {
     const tail = a.slice(a.lastIndexOf(':') + 1);
     const parts = tail.split('.');
-    if (parts.length !== 4 || !parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255)) return false;
+    if (parts.length !== 4 || !parts.every(p => /^(?:0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255)) return false;
     const head = a.slice(0, a.length - tail.length);
     a = head.endsWith('::') ? head : head.slice(0, -1);
     groups = 6;

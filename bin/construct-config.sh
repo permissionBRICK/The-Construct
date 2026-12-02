@@ -87,7 +87,10 @@ hint_boolean() { printf 'true or false'; }
 valid_ipv4() {
   [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
   local part
-  for part in "${BASH_REMATCH[@]:1}"; do (( 10#${part} <= 255 )) || return 1; done
+  for part in "${BASH_REMATCH[@]:1}"; do
+    [[ "${part}" == 0 || "${part}" != 0* ]] || return 1
+    (( 10#${part} <= 255 )) || return 1
+  done
 }
 
 # 1-4 hex digit groups separated by single colons: <count> of them (min-max).

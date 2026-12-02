@@ -144,7 +144,8 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
 
     public async Task<(Job Job, bool Replayed)> SubmitAsync(Vm vm, string actor, ProvisionSubmission request, CancellationToken ct)
     {
-        var key = $"{vm.Owner}|{vm.Name}|{request.RequestId}";
+        var opKey = request.RotateVmToken is not null ? $"rotate-token:{request.RequestId}" : request.RequestId;
+        var key = $"{vm.Owner}|{vm.Name}|{opKey}";
         var submit = _submits.GetOrAdd(vm.Name, _ => new SemaphoreSlim(1, 1));
         await submit.WaitAsync(ct);
         try
@@ -152,7 +153,7 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
             // The request id is stored with the job, so a repeat after a restart finds it too.
             var existing = _requests.TryGetValue(key, out var existingId) ? await jobs.GetAsync(existingId, ct) : null;
             existing ??= (await history.ListAsync(ct)).FirstOrDefault(j => j.Kind is JobKinds.Provision or JobKinds.Reinstall or JobKinds.Restore
-                && j.OperationKey == request.RequestId
+                && j.OperationKey == opKey
                 && Ownership.SameName(j.VmName, vm.Name) && Ownership.SameName(j.Owner, vm.Owner));
             if (existing is not null)
             {
@@ -337,17 +338,11 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
                 state = state with { Desired = enriched, Hash = ProvisionScript.DesiredHash(enriched) };
             if (request.Desired is not null || enrichedChanged)
                 await desired.SetDesiredAsync(vm.Name, state, ct);
-            // A rotation that goes with this provision: only now, admitted, is the old token replaced, so the guest is never left
-            // holding a revoked one because the provision was refused.
-            if (request.RotateVmToken is { } rotate)
-            {
-                if (request.Kind != JobKinds.Provision || vmTokens is null)
-                    throw new ProvisionRequestException(409, "unsupported-capability", "This engine cannot rotate a VM token with a provision.");
-                var rotated = await vmTokens.IssueVmTokenAsync(vm.Name, rotate, ct);
-                request.Secrets.Set(ProvisionScript.VmTokenVariable, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(rotated)));
-            }
+            if (request.RotateVmToken is not null && (request.Kind != JobKinds.Provision || vmTokens is null))
+                throw new ProvisionRequestException(409, "unsupported-capability", "This engine cannot rotate a VM token with a provision.");
             if (missingServiceUrl && !string.IsNullOrWhiteSpace(state.Desired.Settings.ServiceUrl)
                 && request.Kind == JobKinds.Provision
+                && request.RotateVmToken is null
                 && !request.Secrets.Has(ProvisionScript.VmTokenVariable)
                 && vmTokens is not null)
             {
@@ -355,8 +350,9 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
                 request.Secrets.Set(ProvisionScript.VmTokenVariable, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(issued)));
             }
             var channel = HostUpdateTrust.Settings(await config.GetAsync<UpdatesConfig>("updates", ct), options).Channel;
+            var opKey = request.RotateVmToken is not null ? $"rotate-token:{request.RequestId}" : request.RequestId;
             var queued = new Job(id, request.Kind, vm.Name, vm.Owner, JobState.Queued, [], null, null, clock.UtcNow, null,
-                actor, request.RequestId, request.Kind == JobKinds.Reinstall ? ReinstallJob.Steps[0] : startFirst ? ProvisionStart.Step : ProvisionJob.Steps[0]);
+                actor, opKey, request.Kind == JobKinds.Reinstall ? ReinstallJob.Steps[0] : startFirst ? ProvisionStart.Step : ProvisionJob.Steps[0]);
             await jobs.UpsertAsync(queued, ct);
             // Before it runs: a job that fails at once starts its repair from what is known here.
             devices.Remember(id, request.Device);
@@ -372,6 +368,12 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
                         if (startFirst) dial = await starter.RunAsync(id, vm, failed, progress, token);
                         // A VM the user started a moment ago may still be booting: the job waits for it instead of failing its copy.
                         else if (request.StartStopped) dial = await starter.AnswerAsync(id, vm, dial!, failed, progress, token);
+                        // Only now, once the job is persisted and the VM is reachable, revoke and replace the old token.
+                        if (request.RotateVmToken is { } rotate)
+                        {
+                            var rotated = await vmTokens!.IssueVmTokenAsync(vm.Name, rotate, token);
+                            request.Secrets.Set(ProvisionScript.VmTokenVariable, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(rotated)));
+                        }
                     }
                     catch { request.Secrets.Clear(); throw; }
 

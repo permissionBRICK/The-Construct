@@ -700,7 +700,7 @@ function ProxyUrl({ value, onSave }: { value: string; onSave: (v: string) => voi
       <input class={`in m ${bad ? 'bad' : ''}`} aria-label="T3 Code address via your own proxy" aria-invalid={bad} placeholder="https://t3.example.net:8443"
         title={PROXY_URL_ERROR} value={typed ?? value} onInput={e => setTyped(e.currentTarget.value)} onKeyDown={e => { if (e.key === 'Enter') apply(send); if (e.key === 'Escape') setTyped(null); }} />
       <Btn sm kind={dirty ? 'pri' : undefined} disabled={bad} title="Writes it into the running VM now" onClick={() => apply(send)}>Apply</Btn>
-      <Btn sm disabled={!(typed ?? value)} title="Removes the address, also one the VM holds on its own" onClick={() => apply('')}>Clear</Btn>
+      <Btn sm title="Removes the address, also one the VM holds on its own" onClick={() => apply('')}>Clear</Btn>
     </span>
   );
 }

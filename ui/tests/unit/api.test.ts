@@ -3026,7 +3026,7 @@ describe('ApiBackend: UI parity, group 1', () => {
     be.exportVmUsage('atlas');
     await settle();
     expect(clicked).toEqual(['atlas-token-usage.json']);
-    expect(be.snapshot().notice?.text).toBe('Usage downloaded');
+    expect(be.snapshot().notice?.text).toBe('Usage download requested');
 
     vi.stubGlobal('chrome', { webview: { postMessage() {} } });
     be.exportVmUsage('atlas');
