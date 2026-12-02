@@ -63,9 +63,12 @@ public sealed record ProvisionStatusResponse(
 /// <summary>
 /// <c>GET</c>/<c>PUT /vms/{name}/desired</c>: the VM's stored settings, which every provision job uses unless its
 /// request carries its own. All fields are null while none are stored. <paramref name="Hash"/> is the value
-/// <c>provision-status</c> compares with what the guest was last provisioned with.
+/// <c>provision-status</c> compares with what the guest was last provisioned with. <paramref name="T3CodeProxyUrlApplied"/>
+/// answers a <c>PUT</c> that changed the T3 Code proxy address: true when the running VM stored it now, false when the VM
+/// is off or could not be reached (its next provision stores it); null when the address did not change.
 /// </summary>
-public sealed record VmDesiredStateResponse(VmDesiredState? Desired, string? Hash, DateTimeOffset? UpdatedAt, string? UpdatedBy)
+public sealed record VmDesiredStateResponse(VmDesiredState? Desired, string? Hash, DateTimeOffset? UpdatedAt, string? UpdatedBy,
+    bool? T3CodeProxyUrlApplied = null)
 {
     public static VmDesiredStateResponse From(StoredDesiredState? stored) =>
         new(stored?.Desired, stored?.Hash, stored?.UpdatedAt, stored?.UpdatedBy);

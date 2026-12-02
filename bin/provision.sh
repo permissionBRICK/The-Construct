@@ -806,6 +806,17 @@ write_configuration() {
   fi
   cfg T3CODE_PATCHED "${T3CODE_PATCHED}" || return
   cfg T3CODE_AUTO_APPROVE "${T3CODE_AUTO_APPROVE}" || return
+  # The address the user reaches T3 Code at through their own proxy: only when the
+  # host states it (set, or empty to remove it); otherwise the saved one stays.
+  # `construct config` checks the value again, so nothing else reaches config.env.
+  if [[ -n "${T3CODE_PROXY_URL+x}" ]]; then
+    if [[ -n "${T3CODE_PROXY_URL}" ]]; then
+      CONFIG_FILE="${CONFIG_FILE}" CONSTRUCT_REPO_DIR="${REPO_DIR}" \
+        bash "${REPO_DIR}/bin/construct-config.sh" set t3-proxy-url "${T3CODE_PROXY_URL}" >/dev/null || return
+    else
+      sed -i '/^T3CODE_PROXY_URL=/d' "${CONFIG_FILE}" || return
+    fi
+  fi
   sed -i '/^T3CODE_LIMIT_RESUME=/d' "${CONFIG_FILE}" || return
   cfg OPENCODE_BACKGROUND_WATCHER "${OPENCODE_BACKGROUND_WATCHER}" || return
   # Only when it says something, so a default install's config.env stays as it was.

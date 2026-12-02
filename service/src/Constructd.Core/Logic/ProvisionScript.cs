@@ -97,6 +97,8 @@ public static partial class ProvisionScript
         Add("T3CODE_PATCHED", s.T3CodePatched);
         Add("T3CODE_AUTO_APPROVE", s.T3CodeAutoApprove);
         Add("T3CODE_HTTPS", s.T3CodeHttps);
+        // Sent only when stated: an absent variable keeps the VM's saved address, an empty one removes it.
+        if (s.T3CodeProxyUrl is not null) Add("T3CODE_PROXY_URL", s.T3CodeProxyUrl);
         Add("DOCKER_REGISTRY_MIRRORS", s.DockerRegistryMirrors);
         // Get-ExternalEnvSuffix: the client-reachable identity, sent only when stated.
         if (!string.IsNullOrEmpty(s.ExternalHost))
@@ -320,11 +322,13 @@ public static partial class ProvisionScript
 
     /// <summary>
     /// <c>CONSTRUCT_DESIRED_HASH</c>: SHA-256 over the canonical JSON of the desired state (fields in
-    /// declaration order, unset fields left out), so the same choices always hash the same.
+    /// declaration order, unset fields left out), so the same choices always hash the same. The T3 Code proxy address
+    /// is left out: it is applied to a running VM at once and never waits for a reprovision.
     /// </summary>
     public static string DesiredHash(VmDesiredState desired) =>
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            desired with { CodingAgents = CodingAgents.Canonical(desired.CodingAgents) }, CanonicalJson)));
+            desired with { CodingAgents = CodingAgents.Canonical(desired.CodingAgents), Settings = desired.Settings is { } settings ? settings with { T3CodeProxyUrl = null } : desired.Settings },
+            CanonicalJson)));
 }
 
 /// <summary>

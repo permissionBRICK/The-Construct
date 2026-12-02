@@ -48,6 +48,13 @@ public sealed record ProvisionSettings
     public string? T3CodePatched { get; init; }
     public string? T3CodeAutoApprove { get; init; }
     public string? T3CodeHttps { get; init; }
+    /// <summary>
+    /// <c>T3CODE_PROXY_URL</c>: the address the user reaches the VM's T3 Code at through their own reverse proxy, an
+    /// http(s) origin (<see cref="Logic.T3ProxyUrl"/>). Null keeps the VM's saved address; empty removes it. Applied to a
+    /// running VM at once (<c>construct config set t3-proxy-url</c>) and again by every provision, so it is not part of the
+    /// desired hash: changing it never leaves a reprovision waiting.
+    /// </summary>
+    public string? T3CodeProxyUrl { get; init; }
     public string? DockerRegistryMirrors { get; init; }
     /// <summary><c>CONSTRUCT_EXTERNAL_HOST</c>; sent (with the port) only when set.</summary>
     public string? ExternalHost { get; init; }
