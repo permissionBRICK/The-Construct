@@ -1077,7 +1077,7 @@ delegated (§9.2).
 
 ```
 HostStatusResponse   { version: { commit, packageVersion, installedAt, source: "release"|"installer"|"unknown" },
-                       health: { hypervisor: "ok"|"unreachable", database: "ok", media: "ok"|"missing-root", inventory: "complete"|"incomplete" },
+                       health: { hypervisor: "ok"|"unreachable", database: "ok", media: "ok"|"missing-root"|"linked-root", inventory: "complete"|"incomplete" },
                        capacity: HostCapacitySummary, capacityMode, maintenance: { phase, since?, updateId? },
                        activeJobs: [{ id, kind, vmName?, owner, initiator?, phase?, created }],
                        leaseOverdueCount: int, unmanagedVmCount: int }

@@ -63,4 +63,33 @@ public sealed class MediaCompositionTests
         }
         finally {if(Directory.Exists(root)) Directory.Delete(root,true);}
     }
+
+    [Fact]
+    public void Linked_media_root_is_neither_created_through_nor_reported_ok()
+    {
+        var root=Path.Combine(Path.GetTempPath(),"media-linked-"+Guid.NewGuid().ToString("n"));
+        try
+        {
+            var target=Path.Combine(root,"elsewhere"); Directory.CreateDirectory(target);
+            var link=Path.Combine(root,"link"); Directory.CreateSymbolicLink(link,target);
+            // The configured root itself is a link: it exists, but the store refuses it, so health must not say ok.
+            var options=new ConstructdOptions {Fake=false}; options.HostAdmin.Media.RootDir=link; options.Iso.CacheDir=Path.Combine(root,"iso");
+            using(var provider=new ServiceCollection().AddMediaPlatform(options).BuildServiceProvider())
+            {
+                var files=provider.GetRequiredService<IMediaFiles>();
+                Assert.True(Directory.Exists(files.Root));
+                Assert.Equal("linked-root",Constructd.Api.Endpoints.HostAdminEndpoints.MediaHealth(files));
+            }
+            // A root below a linked parent is not created through the link on start, and still reports the link.
+            options.HostAdmin.Media.RootDir=Path.Combine(link,"media");
+            using(var provider=new ServiceCollection().AddMediaPlatform(options).BuildServiceProvider())
+            {
+                var files=provider.GetRequiredService<IMediaFiles>();
+                Assert.False(Directory.Exists(Path.Combine(target,"media")));
+                Assert.Equal("linked-root",Constructd.Api.Endpoints.HostAdminEndpoints.MediaHealth(files));
+            }
+            Assert.Throws<MediaException>(()=>MediaFileStore.EnsureRoot(Path.Combine(link,"media")));
+        }
+        finally {if(Directory.Exists(root)) Directory.Delete(root,true);}
+    }
 }

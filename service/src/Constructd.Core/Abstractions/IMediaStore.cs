@@ -55,6 +55,9 @@ public interface IMediaFiles
     Task PublishAsync(string partial, string destination, CancellationToken ct);
     Task<bool> DeleteAsync(string path, CancellationToken ct);
     Task<IReadOnlyList<(string Path, DateTimeOffset Modified)>> ListAsync(CancellationToken ct);
+    /// <summary>The root's state for the host health: <c>ok</c>, <c>missing-root</c>, or <c>linked-root</c> when the
+    /// store refuses it as a link (so health never reports a folder fine that downloads cannot use).</summary>
+    string RootHealth() => Directory.Exists(Root) ? "ok" : "missing-root";
 }
 
 /// <summary>Contains only a fixed safe code, never a URL or a filesystem exception.</summary>

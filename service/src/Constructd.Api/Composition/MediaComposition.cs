@@ -36,12 +36,12 @@ public static class MediaComposition
             if(root.Equals(catalog,comparison) || root.StartsWith(catalog+Path.DirectorySeparatorChar,comparison) || catalog.StartsWith(root+Path.DirectorySeparatorChar,comparison))
                 throw new MediaException("media-root-overlap");
             // Created on start, like the source cache's folder: a default install has no media folder yet, and the
-            // host's health would report it missing until the first download. A folder that cannot be created is
-            // left to that health report instead of stopping the service.
+            // host's health would report it missing until the first download. A folder that cannot be created, or that
+            // sits behind a link the file store refuses, is left to that health report instead of stopping the service.
             // (Only a path that is absolute on this OS: the Windows default means nothing on a Linux test run.)
             if(Path.IsPathFullyQualified(configured))
-                try { Directory.CreateDirectory(root); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                try { MediaFileStore.EnsureRoot(root); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or MediaException) { }
             services.AddSingleton<IMediaFiles>(new MediaFileStore(root,[options.Iso.SourcePath]));
             // Deliberately explicit: production never supplies the test-only handler factory.
             services.AddSingleton<IMediaTransfer>(sp=>new HttpMediaTransfer(sp.GetRequiredService<IMediaFiles>(),sp.GetRequiredService<IMediaDnsResolver>(),

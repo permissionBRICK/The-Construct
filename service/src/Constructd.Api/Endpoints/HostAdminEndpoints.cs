@@ -133,7 +133,7 @@ public static class HostAdminEndpoints
     /// The media folder the host actually uses (<see cref="IMediaFiles.Root"/>, with its default when
     /// HostAdmin:Media:RootDir is not set), not the raw setting: that is null on a default install.
     /// </summary>
-    public static string MediaHealth(IMediaFiles media) => Directory.Exists(media.Root) ? "ok" : "missing-root";
+    public static string MediaHealth(IMediaFiles media) => media.RootHealth();
     private static async Task<IResult> StatusAsync(IReleaseInfo release, ICapacityLedger capacity, IHostConfigStore config, IMaintenanceGate maintenance,
         IJobQueryStore jobs, IVmRepository vms, ConstructdOptions options, MemoryPressureState pressure, IMediaFiles media, CancellationToken ct)
     {
