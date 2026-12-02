@@ -3806,6 +3806,128 @@
           }
         }
       }
+    },
+    "/api/profiles/sync": {
+      "post": {
+        "tags": [
+          "profiles"
+        ],
+        "description": "Syncs project profiles now: every engine that takes part in the account's store reads its running primary VMs' folders and runs a pass, the linked upstream config repos are refreshed, and the folders of running primary VMs on engines outside the store (E12) are synced with the store by this device over SSH. New open conflicts are then handed to an agent in a running primary VM. 409 no-store without the store's engine.",
+        "operationId": "SyncProfiles",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileSyncSummary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiles/conflicts/status": {
+      "get": {
+        "tags": [
+          "profiles"
+        ],
+        "description": "The agents this device started on profile conflicts since it started: per conflict the VM, running, resolved, failed (with why) or skipped.",
+        "operationId": "GetProfileConflictDispatches",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ConflictDispatchStatus"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiles/conflicts/{id}/dispatch": {
+      "post": {
+        "tags": [
+          "profiles"
+        ],
+        "description": "Starts the agent installed in a running primary VM (the one named, else one holding the profile, else any) on an open profile conflict: it writes a merged profile, which this device checks and resolves the conflict with at the store's engine. Answers at once; progress as profiles events and in /api/profiles/conflicts/status. 404 no-conflict, 409 no-running-vm.",
+        "operationId": "DispatchProfileConflict",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DispatchConflictRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictDispatchStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4161,6 +4283,57 @@
           }
         }
       },
+      "ConflictDispatchStatus": {
+        "required": [
+          "id",
+          "profile",
+          "engine",
+          "vm",
+          "state",
+          "message",
+          "startedAt",
+          "finishedAt",
+          "automatic"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "vm": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finishedAt": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "date-time"
+          },
+          "automatic": {
+            "type": "boolean"
+          }
+        }
+      },
       "ConnectEngineRequest": {
         "type": "object",
         "properties": {
@@ -4449,6 +4622,23 @@
         "properties": {
           "key": {
             "type": "string"
+          }
+        }
+      },
+      "DispatchConflictRequest": {
+        "type": "object",
+        "properties": {
+          "engineId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "vmName": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -4955,6 +5145,35 @@
         "properties": {
           "address": {
             "type": "string"
+          }
+        }
+      },
+      "ProfileSyncSummary": {
+        "required": [
+          "syncedVms",
+          "updated",
+          "conflicts",
+          "errors"
+        ],
+        "type": "object",
+        "properties": {
+          "syncedVms": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "updated": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "conflicts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -6507,6 +6726,9 @@
     },
     {
       "name": "upstream"
+    },
+    {
+      "name": "profiles"
     }
   ]
 }

@@ -116,6 +116,7 @@ public class RouteCoverageTests
         "GET /api/v1/profile-conflicts",
         "POST /api/v1/profile-conflicts/{id}/resolve",
         "POST /api/v1/profiles/{profile}/upstream",
+        "POST /api/v1/profiles/sync",
         "GET /api/v1/health",
         "GET /api/v1/host/status",
         "GET /api/v1/host/iso-catalog",

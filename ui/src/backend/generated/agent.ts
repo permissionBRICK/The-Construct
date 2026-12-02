@@ -1389,6 +1389,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/profiles/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Syncs project profiles now: every engine that takes part in the account's store reads its running primary VMs' folders and runs a pass, the linked upstream config repos are refreshed, and the folders of running primary VMs on engines outside the store (E12) are synced with the store by this device over SSH. New open conflicts are then handed to an agent in a running primary VM. 409 no-store without the store's engine. */
+        post: operations["SyncProfiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profiles/conflicts/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The agents this device started on profile conflicts since it started: per conflict the VM, running, resolved, failed (with why) or skipped. */
+        get: operations["GetProfileConflictDispatches"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profiles/conflicts/{id}/dispatch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Starts the agent installed in a running primary VM (the one named, else one holding the profile, else any) on an open profile conflict: it writes a merged profile, which this device checks and resolves the conflict with at the store's engine. Answers at once; progress as profiles events and in /api/profiles/conflicts/status. 404 no-conflict, 409 no-running-vm. */
+        post: operations["DispatchProfileConflict"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1478,6 +1529,19 @@ export interface components {
             /** Format: int64 */
             issue: number;
         };
+        ConflictDispatchStatus: {
+            id: string;
+            profile: string;
+            engine: string;
+            vm: string;
+            state: string;
+            message: null | string;
+            /** Format: date-time */
+            startedAt: string;
+            /** Format: date-time */
+            finishedAt: null | string;
+            automatic: boolean;
+        };
         ConnectEngineRequest: {
             vaultMode?: null | string;
         };
@@ -1543,6 +1607,10 @@ export interface components {
         };
         DismissNoticeRequest: {
             key: string;
+        };
+        DispatchConflictRequest: {
+            engineId?: null | string;
+            vmName?: null | string;
         };
         DisplayedVaultItem: {
             kind: string;
@@ -1658,6 +1726,15 @@ export interface components {
         };
         ProbeRequest: {
             address: string;
+        };
+        ProfileSyncSummary: {
+            /** Format: int32 */
+            syncedVms: number;
+            /** Format: int32 */
+            updated: number;
+            /** Format: int32 */
+            conflicts: number;
+            errors: string[];
         };
         PushUpstreamRequest: {
             profiles?: null | string[];
@@ -5007,6 +5084,99 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
+    SyncProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileSyncSummary"];
+                };
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
+    GetProfileConflictDispatches: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictDispatchStatus"][];
+                };
+            };
+            /** @description An error. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["AgentProblem"];
+                };
+            };
+        };
+    };
+    DispatchProfileConflict: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": null | components["schemas"]["DispatchConflictRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictDispatchStatus"];
+                };
             };
             /** @description An error. */
             default: {

@@ -439,3 +439,14 @@ html[data-surf="alone"] body { background: transparent; }
 .app .sec .sb > .uprepo:last-child { border-bottom: 0; }
 .app .uprepo > .r { border-bottom: 0; }
 .app .uprepo > .line { padding: 0 0 10px; min-height: 0; }
+.app .upfile { padding: 0 0 10px; }
+
+/* profile conflicts: the fields, local, remote and the merge side by side, and how it is resolved */
+.app .conflict { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--ln); }
+.app .sec .sb > .conflict:last-child { border-bottom: 0; }
+.app .conflict > .line { min-height: 0; }
+.app .conflict .line.wrap { flex-wrap: wrap; }
+.app .conflict .sides { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.app .conflict .sides pre { max-height: 280px; overflow: auto; margin: 0; }
+.app .conflict .side-h { font-weight: 600; margin-bottom: 4px; }
+@media (max-width: 900px) { .app .conflict .sides { grid-template-columns: 1fr; } }

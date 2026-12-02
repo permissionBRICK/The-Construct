@@ -2,7 +2,7 @@ import createClient, { type Client } from 'openapi-fetch';
 import type { paths as AgentPaths } from '../generated/agent';
 import type { paths as EnginePaths } from '../generated/engine';
 import type {
-  AddHostRequest, AgentId, Backend, CreateVmRequest, Feature, FileAction, FirstRunRequest, Host, HostProbe, HostUser, HostVm, HostVmAdmin, HostVmAdminPatch, Job, JobKind, Open, PhoneApprover, PhonePairingResult, Prefs, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignIn, SignInInput, State, Upgrade,
+  AddHostRequest, AgentId, Backend, CreateVmRequest, Feature, FileAction, FirstRunRequest, Host, HostProbe, HostUser, HostVm, HostVmAdmin, HostVmAdminPatch, Job, JobKind, Open, PhoneApprover, PhonePairingResult, Prefs, ProfileConflict, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignIn, SignInInput, State, Upgrade,
   T3Thread, UpstreamImportResult, UpstreamRepoFiles, VaultMode, Microphone, ReinstallBackup, PendingScrub, UpstreamPushResult, VaultRequest, Vm, VmUsage, WinKey,
 } from '../types';
 import { followEvents, type AgentEventData } from './events';
@@ -11,11 +11,11 @@ import { agentList, agentSwitches, DEFAULT_AGENTS } from '../../model/settings';
 import { buildPhonePairingUrl } from '../../model/qr';
 import {
   updateRunning, allowanceOf, codeGroups, hostVersion, jobKey, problemText, splitJobKey, toCert, toConfig, toDevice, toHostJob, toHostUser, toHostVm, toJob,
-  toMedia, toPhoneApprover, toStatus, toUpdates, toUsage, toVm, toWindows, vmKey, toSecret, toLeases, toVaultEvent, toApproval, toEntryRequest, toVaultFile, toProfile, splitRequestKey, requestKey, VM_JOB_KINDS,
+  toMedia, toPhoneApprover, toStatus, toUpdates, toUsage, toVm, toWindows, vmKey, toSecret, toLeases, toVaultEvent, toApproval, toEntryRequest, toVaultFile, toProfile, toConflict, toDispatch, splitRequestKey, requestKey, VM_JOB_KINDS,
   settingsFields, withDesired, codingAgents, toLink, toEverything, hostKind, toIsos, toRepair, repairable, upgradeStep, toUpgradeItem, toUpstream,
   toVmUsage, toHostVmAdmin, lifetimeSeconds, normalizeProxyUrl, PROXY_URL_ERROR, consoleRoute, type DesiredResponse,
   type RepairSession, type UpstreamView, type RepairLine, type UpgradeView, type AgentSignIn,
-  type DeviceItem, type ProfileResponse, type AuditEntry, type EngineView, type Health, type HostUpdateStatus, type HttpsStatus, type JobResponse, type MediaItem, type TokenSummary,
+  type DeviceItem, type ProfileResponse, type ProfileConflictResponse, type ConflictDispatchStatus, type AuditEntry, type EngineView, type Health, type HostUpdateStatus, type HttpsStatus, type JobResponse, type MediaItem, type TokenSummary,
   type UsageSummary, type UserDetail, type VmParts, type VmResponse, type WhoAmI, type HostStatus, type HostConfig, type HostWindows, type HostCapabilities, type IsoCatalog,
   type ConnectionView, type ProvisionSettings, when,
 } from './map';
@@ -187,6 +187,9 @@ export class ApiBackend implements Backend {
   private fetchImpl: typeof fetch;
   /** The engine that holds the store: profiles are read and written there. */
   private storeEngine: string | null = null;
+  /** The open profile conflicts as the store's engine last listed them, and the agents this device started on them. */
+  private openConflicts: ProfileConflictResponse[] = [];
+  private dispatches: ConflictDispatchStatus[] = [];
   private deviceItems: DeviceItem[] = [];
   private registered = false;
   /** Vault requests answered here; a read that was under way does not bring them back. */
@@ -407,7 +410,7 @@ export class ApiBackend implements Backend {
         else this.slices.set(e.id, newSlice(e));
       }
       this.compose();
-      await Promise.all([this.loadDevices(), this.loadDismissed(), ...st.engines.map(e => this.refreshEngine(e.id)), this.loadVault(), this.loadProfiles(), this.loadUpstream(),
+      await Promise.all([this.loadDevices(), this.loadDismissed(), ...st.engines.map(e => this.refreshEngine(e.id)), this.loadVault(), this.loadProfiles(), this.loadUpstream(), this.loadDispatches(),
         // The share is read only where this device can map one: its features first.
         this.loadDevice().then(() => this.loadConnections())]);
       // After the VMs, so a request names the VM the screens know.
@@ -439,7 +442,7 @@ export class ApiBackend implements Backend {
   private async refreshAll() {
     if (!this.loaded) { await this.load(); return; }
     // Vault requests arrive as events; the slow read catches an engine that was not reachable when one was filed.
-    await Promise.all([this.loadDevices(), ...[...this.slices.keys()].map(id => this.refreshEngine(id)), this.loadVault(), this.loadProfiles(), this.loadUpstream(), this.loadRequests(), this.loadConnections()]);
+    await Promise.all([this.loadDevices(), ...[...this.slices.keys()].map(id => this.refreshEngine(id)), this.loadVault(), this.loadProfiles(), this.loadUpstream(), this.loadDispatches(), this.loadRequests(), this.loadConnections()]);
   }
 
   /** This device: its version on offer, channel, automatic updates, start with the OS, its SSH key, what it can do. */
@@ -640,17 +643,40 @@ export class ApiBackend implements Backend {
     if (!engine || !this.registered) return;
     const c = this.engine(engine);
     try {
-      const [list, conflicts] = await Promise.all([ok(c.GET('/api/v1/profiles')), ok(c.GET('/api/v1/profile-conflicts')).catch(() => [])]);
-      const open = new Set(conflicts.map(x => x.profile));
+      // A failed read of the conflicts keeps the last list (the page never looks healthy because of it) and says so.
+      let conflictsFailed: string | null = null;
+      const [list, conflicts] = await Promise.all([ok(c.GET('/api/v1/profiles')),
+        ok(c.GET('/api/v1/profile-conflicts')).catch((e: unknown) => { conflictsFailed = errText(e); return null; })]);
+      if (conflicts) this.openConflicts = conflicts;
+      const open = new Set(this.openConflicts.map(x => x.profile));
+      this.problem('conflicts', conflictsFailed ? `Open conflicts could not be read: ${conflictsFailed}` : null);
       const docs = await Promise.all(list.map(async p => {
         try { return await ok(c.GET('/api/v1/profiles/{profile}', { params: { path: { profile: p.name } } })); } catch { return null; }
       }));
       const projects = docs.filter((d): d is ProfileResponse => d !== null).map(d => toProfile(d, open.has(d.name))).sort((a, b) => a.name.localeCompare(b.name));
-      this.emit({ projects, sync: { when: new Date().toISOString().slice(11, 16), remote: this.slices.get(engine)?.view.name ?? '', rev: '' } });
+      this.emit({ projects, conflicts: this.conflictView(), sync: { when: new Date().toISOString().slice(11, 16), remote: this.slices.get(engine)?.view.name ?? '', rev: '' } });
       this.problem('projects', null);
     } catch (e) {
       this.problem('projects', errText(e));
     }
+  }
+
+  /** The open conflicts with the latest agent this device started on each. */
+  private conflictView(): ProfileConflict[] {
+    const host = (engine: string) => this.slices.get(engine)?.view.name ?? engine;
+    return this.openConflicts.map(c => {
+      const d = this.dispatches.filter(x => x.id === c.id).at(-1);
+      return toConflict(c, d ? toDispatch(d, host) : null);
+    });
+  }
+
+  /** The agents this device started on profile conflicts; an agent without the route has none. */
+  private async loadDispatches() {
+    if (!this.registered) return;
+    try {
+      this.dispatches = await ok(this.agent.GET('/api/profiles/conflicts/status'));
+      this.emit({ conflicts: this.conflictView() });
+    } catch { /* none to show */ }
   }
 
   /** The upstream config repos as the agent's last refresh found them; an agent without them shows none. */
@@ -982,6 +1008,11 @@ export class ApiBackend implements Backend {
         return;
       }
       case 'upstream': void this.loadUpstream(); return;
+      case 'profiles':
+        // A sync pass ended or an agent started on a conflict changed state: both are read again.
+        void this.loadDispatches();
+        void this.loadProfiles();
+        return;
       case 'agent-notice.changed': case 'vm.agents.changed': {
         // A report changed the VM's agents, or a lost sign-in appeared, cleared or was put away (on any device): the
         // VM's agents again.
@@ -2019,7 +2050,58 @@ export class ApiBackend implements Backend {
     }, `Deleted ${name}`);
   }
 
-  syncProjects() { void this.loadProfiles(); }
+  /** Through the agent: every host in the store syncs at once, VMs on other hosts are synced by this device, the
+      upstream config repos are refreshed. Profiles, conflicts and the upstream view are read again either way. */
+  syncProjects() {
+    if (this.s.syncing) return;
+    this.emit({ syncing: true });
+    void this.run(async () => {
+      try {
+        const r = await ok(this.agent.POST('/api/profiles/sync'));
+        const open = r.conflicts ? `; ${r.conflicts} conflict${r.conflicts === 1 ? '' : 's'} open` : '';
+        const more = r.errors.length > 1 ? ` (and ${r.errors.length - 1} more)` : '';
+        this.note(r.errors.length ? `Synced profiles${open}; ${r.errors[0]}${more}` : `Synced profiles${open}`);
+      } catch (e) {
+        throw new Error(`Sync failed: ${errText(e)}`);
+      } finally {
+        try {
+          await Promise.all([this.loadProfiles(), this.loadUpstream(), this.loadDispatches()]);
+        } finally {
+          this.emit({ syncing: false });
+        }
+      }
+    });
+  }
+
+  /** Starts the agent of a running primary VM on the conflict: the one given, else the one the device picks. */
+  dispatchConflict(id: string, vmId?: string) {
+    const ref = vmId ? this.vmRef(vmId) : null;
+    void this.run(async () => {
+      const st = await ok(this.agent.POST('/api/profiles/conflicts/{id}/dispatch', {
+        params: { path: { id } }, body: ref ? { engineId: ref.engine, vmName: ref.name } : {},
+      }));
+      this.dispatches = [...this.dispatches.filter(d => d.id !== st.id), st];
+      this.emit({ conflicts: this.conflictView() });
+    }, undefined);
+  }
+
+  /** Resolves at the store's engine with the profile, or (null) in favour of the deletion; profiles and the upstream view
+      are read again, a tracked file in conflict is checked again. */
+  async resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave> {
+    const engine = this.profileEngine();
+    if (!engine) return { ok: false, changed: false, text: 'No host to resolve it on' };
+    const name = this.openConflicts.find(c => c.id === id)?.profile;
+    try {
+      const body = profile === null ? { profile: null, delete: true } : { profile: profile as never };
+      const r = await ok(this.engine(engine).POST('/api/v1/profile-conflicts/{id}/resolve', { params: { path: { id } }, body }));
+      await Promise.all([this.loadProfiles(), this.loadUpstream()]);
+      if (name && this.s.upstream?.repos.some(repo => repo.files.some(f => f.profile === name && (f.state === 'conflict' || f.state === 'waiting')))) this.refreshUpstream();
+      if (r.status === 'recomputed') return { ok: false, changed: true, text: `${name ?? 'The profile'} changed meanwhile; it is in conflict again` };
+      return { ok: true, text: r.status === 'closed' ? 'Already resolved elsewhere' : profile === null ? `Resolved: ${name ?? 'the profile'} is deleted` : 'Resolved' };
+    } catch (e) {
+      return { ok: false, changed: false, text: errText(e) };
+    }
+  }
 
   refreshUpstream() {
     if (this.s.upstream?.running) return;

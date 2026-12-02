@@ -129,6 +129,34 @@ export interface Profile {
   forwards: { port: number; label: string }[];
 }
 
+/** What an agent this device started in a VM did with a profile conflict: running, resolved, failed (why) or skipped. */
+export interface ConflictDispatch {
+  state: 'running' | 'resolved' | 'failed' | 'skipped';
+  /** The VM the agent runs in, and its host's name. */
+  vm: string;
+  host: string;
+  message: string | null;
+  /** Started by the device on its own for a new conflict, not from the button. */
+  automatic: boolean;
+}
+
+/** An open profile conflict (design 9.6): the fields in conflict and both sides, for an agent or the user to resolve. */
+export interface ProfileConflict {
+  id: string;
+  profile: string;
+  fields: string[];
+  /** What both sides started from; null without one. */
+  base: Record<string, unknown> | null;
+  /** Local: the edit the conflict holds; null when it deleted the profile. */
+  ours: Record<string, unknown> | null;
+  /** Remote: the profile as the store holds it now; null when it was deleted. */
+  theirs: Record<string, unknown> | null;
+  /** Every field not in conflict, already merged. */
+  merged: Record<string, unknown> | null;
+  /** The agent this device last started on it; null when none. */
+  dispatch: ConflictDispatch | null;
+}
+
 export type JobKind = 'reprovision' | 'reinstall' | 'update' | 'restore' | 'create' | 'move';
 export type JobState = 'running' | 'failed' | 'done' | 'stopped';
 
@@ -460,6 +488,10 @@ export interface State {
   vms: Vm[];
   hosts: Host[];
   projects: Profile[];
+  /** The open profile conflicts with both sides, and what an agent started on each did; undefined before the first read. */
+  conflicts?: ProfileConflict[];
+  /** True while a profile sync pass (the Sync button) runs. */
+  syncing?: boolean;
   sync: { when: string; remote: string; rev: string };
   jobs: Job[];
   vaultRequests: VaultRequest[];
@@ -474,7 +506,7 @@ export interface State {
   /** The vault mode of each host; empty where the backend has none. */
   vaultModes: VaultMode[];
   /** Parts of the vault and projects whose route failed, with the error; each shows on its own page. */
-  problems: Partial<Record<'secrets' | 'requests' | 'history' | 'projects', string>>;
+  problems: Partial<Record<'secrets' | 'requests' | 'history' | 'projects' | 'conflicts', string>>;
   pairing: Pairing | null;
   revocation: Revocation | null;
   handout: NewUserHandout | null;
@@ -677,7 +709,14 @@ export interface Backend {
   addProject(name: string): void;
   /** Deletes a project profile from the account; VMs that use it keep what it installed. */
   deleteProfile(name: string): void;
+  /** Syncs profiles now: every host in the account's store reads its VMs' folders, this device syncs VMs on other hosts
+      and refreshes the upstream config repos; the notice says how it went. */
   syncProjects(): void;
+  /** Starts the agent of a running primary VM on an open conflict: the one given, else the device picks one. */
+  dispatchConflict(id: string, vmId?: string): void;
+  /** Resolves an open conflict with this profile (keep local, take remote, or an edited one), or with null in favour of
+      the deletion (keep a local deletion, take a remote one). */
+  resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave>;
   /** Fetches the upstream config repos now; their changes are merged into the shared profiles. */
   refreshUpstream(): void;
   /** Links an upstream config repo by URL (optional branch/ref) and returns the profile files found in it. */
