@@ -1,10 +1,10 @@
-import type { AgentId, Backend, CreateVmRequest, FileAction, FirstRun, FirstRunRequest, Host, HostProbe, HostUser, Job, JobKind, PhonePairingResult, Prefs, Profile, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignInInput, State, T3Thread, Upgrade, VaultFile, Vm } from './types';
+import type { AddHostRequest, AgentId, Backend, CreateVmRequest, FileAction, FirstRun, FirstRunRequest, Host, HostProbe, HostUser, HostVmAdmin, HostVmAdminPatch, Job, JobKind, PhonePairingResult, Prefs, Profile, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignInInput, State, T3Thread, Upgrade, VaultFile, Vm, VmUsage } from './types';
 import { NEXT_RELEASE, NIGHTLY_RELEASE, PAIR_WORDS, RECOVERY_CODE, REINSTALL_STEPS, REPROVISION_STEPS, SIGN_IN_BROWSER_TEXT, SIGN_IN_TEXT, sampleState } from './sample';
 import { activeJob, newer, vmUpdateTarget } from '../model/vm';
 import { AGENTS, agentSwitches, applies, applyPatch } from '../model/settings';
 import { updateParts } from '../model/update';
 import { buildPhonePairingUrl } from '../model/qr';
-import { spanText } from './api/map';
+import { normalizeProxyUrl, PROXY_URL_ERROR, spanText } from './api/map';
 
 /* An in-memory backend with invented data. It simulates jobs with progress, a failure with the repair agent's
    chat, vault requests, an agent asking for a new secret, an update of everything, pairing and revoking.
@@ -398,7 +398,33 @@ export class FakeBackend implements Backend {
   async t3Link(vmId: string): Promise<string> { return `https://${this.vmName(vmId)}.example:5177/pair#token=sample`; }
 
   openForward(vmId: string, port: number) { this.set(() => {}, `${this.vmName(vmId)}:${port} opens in the browser`); }
-  openChildConsole(_vmId: string, child: string) { this.set(() => {}, `Console of ${child} opens`); }
+  openConsole(vmId: string, child?: string) { this.set(() => {}, `Console of ${child ?? this.vmName(vmId)} opened in the browser`); }
+
+  deleteChild(vmId: string, child: string) {
+    this.set(d => {
+      const v = this.vm(d, vmId);
+      v.children = v.children.filter(c => c.name !== child);
+      for (const h of d.hosts) if (h.id === v.hostId) h.vms = h.vms.filter(x => x.name !== child);
+    }, `Deleting ${child}`);
+  }
+
+  deleteVm(vmId: string) {
+    const name = this.vmName(vmId);
+    this.set(d => {
+      const v = this.vm(d, vmId);
+      d.vms = d.vms.filter(x => x.id !== vmId);
+      d.jobs = d.jobs.filter(j => j.vmId !== vmId);
+      for (const h of d.hosts) if (h.id === v.hostId) { h.vms = h.vms.filter(x => x.name !== name && x.parent !== name); h.vmCount = Math.max(0, h.vmCount - 1); }
+    }, `Deleting ${name}`);
+  }
+
+  async vmUsage(vmId: string): Promise<VmUsage> {
+    const n = this.s.vms.findIndex(v => v.id === vmId) + 1;
+    const w = (tokens: number) => ({ tokens: tokens.toLocaleString('en-US'), cost: `$${(tokens / 250000).toFixed(2)}` });
+    return { windows: { today: w(41200 * n), month: w(1820400 * n), all: w(9240100 * n) }, raw: { vm: this.vmName(vmId) } };
+  }
+
+  exportVmUsage(vmId: string) { this.set(() => {}, `Usage of ${this.vmName(vmId)} saved`); }
 
   childPower(vmId: string, child: string, on: boolean) {
     this.set(d => {
@@ -552,6 +578,12 @@ export class FakeBackend implements Backend {
   }
 
   saveSettings(vmId: string, patch: SettingsPatch, when?: 'now' | 'later') {
+    if (patch.services?.t3ProxyUrl !== undefined) {
+      const url = normalizeProxyUrl(patch.services.t3ProxyUrl);
+      if (url === null) { this.set(() => {}, PROXY_URL_ERROR); return; }
+      this.set(d => { const v = this.vm(d, vmId); v.settings = applyPatch(v.settings, { services: { t3ProxyUrl: url } }); }, 'Saved; new pairing links use it');
+      return;
+    }
     const a = applies(patch);
     this.set(d => {
       const v = this.vm(d, vmId);
@@ -658,6 +690,10 @@ export class FakeBackend implements Backend {
     const n = name.trim();
     if (!n || this.s.projects.some(p => p.name === n)) return;
     this.set(d => { d.projects.push({ name: n, repos: [], sdks: {}, mcp: [], hostPackages: [], provisionCommands: [], forwards: [] }); }, `Added ${n}`);
+  }
+
+  deleteProfile(name: string) {
+    this.set(d => { d.projects = d.projects.filter(p => p.name !== name); for (const v of d.vms) v.projectsOn = v.projectsOn.filter(p => p !== name); }, `Deleted ${name}`);
   }
 
   syncProjects() { this.set(d => { d.sync.when = 'just now'; }, 'Synced'); }
@@ -938,6 +974,69 @@ export class FakeBackend implements Backend {
     this.set(d => { const h = this.host(d, hostId); if (h.admin) fn(h, d); }, notice);
   }
 
+  async addHost(req: AddHostRequest): Promise<void> {
+    const url = req.address.trim();
+    if (!url) throw new Error('Enter the host address');
+    if (req.signIn === 'token' && !(req.token ?? '').trim()) throw new Error('Enter your token for this host');
+    const name = url.replace(/^https?:\/\//, '').replace(/[:/].*$/, '') || 'host';
+    this.set(d => {
+      if (d.hosts.some(h => h.address === url)) return;
+      const base = d.hosts[d.hosts.length - 1];
+      d.hosts.push({ ...structuredClone(base), id: 'h' + this.seq++, name, address: url, admin: false, vmCount: 0, vms: [], users: [], jobs: [], audit: [], problem: null });
+    }, `Added ${name}`);
+  }
+
+  removeHost(hostId: string) {
+    const name = this.s.hosts.find(h => h.id === hostId)?.name ?? hostId;
+    this.set(d => { d.hosts = d.hosts.filter(h => h.id !== hostId); d.vms = d.vms.filter(v => v.hostId !== hostId); }, `Removed ${name}`);
+  }
+
+  private admin = new Map<string, HostVmAdmin>();
+
+  async hostVmAdmin(hostId: string, vm: string): Promise<HostVmAdmin> {
+    const key = `${hostId}/${vm}`;
+    const child = this.s.hosts.find(h => h.id === hostId)?.vms.find(v => v.name === vm)?.role === 'child';
+    let a = this.admin.get(key);
+    if (!a) {
+      a = {
+        overrides: child ? null : {
+          allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeHours: null, allowNeverLifetime: null, allowSharing: null,
+          effective: { allowChildCreation: true, maxRetainedChildren: 3, maxChildLifetimeHours: 72, allowNeverLifetime: false, allowSharing: true },
+        },
+        network: child ? null : { address: '', gateway: '', dns: [], maySetAddress: true, pending: false, appliesOn: 'restart' },
+        memoryFloor: child ? null : { minimumGb: null, effectiveMb: 2048, source: 'host', mayEdit: true },
+        nested: child ? null : { desired: false, current: false, pending: false, selectable: true, appliesOn: 'restart' },
+        idle: { timeoutMinutes: 60, action: 'save', maxTimeoutMinutes: 1440, forced: false },
+        problems: [],
+      };
+      this.admin.set(key, a);
+    }
+    return structuredClone(a);
+  }
+
+  async saveHostVmAdmin(hostId: string, vm: string, patch: HostVmAdminPatch): Promise<HostVmAdmin> {
+    const a = await this.hostVmAdmin(hostId, vm);
+    if (patch.part === 'overrides' && a.overrides) Object.assign(a.overrides, patch.value ?? { allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeHours: null, allowNeverLifetime: null, allowSharing: null });
+    if (patch.part === 'network' && a.network) Object.assign(a.network, patch.value, { pending: true });
+    if (patch.part === 'memoryFloor' && a.memoryFloor) a.memoryFloor.minimumGb = patch.value;
+    if (patch.part === 'nested' && a.nested) Object.assign(a.nested, { desired: patch.value, pending: patch.value !== a.nested.current });
+    if (patch.part === 'idle' && a.idle) Object.assign(a.idle, patch.value);
+    this.admin.set(`${hostId}/${vm}`, a);
+    this.set(() => {}, 'Saved');
+    return structuredClone(a);
+  }
+
+  reinventory(hostId: string) { this.hostSet(hostId, x => { x.health = { ...x.health, inventory: 'complete' }; }, 'Inventory read again'); }
+
+  prepareWindows(hostId: string, mediaId: string) {
+    this.hostSet(hostId, x => { const m = x.media.find(y => y.id === mediaId || y.name === mediaId); if (m) { m.preparable = false; m.state = 'preparing'; } }, 'Preparing the Windows image');
+  }
+
+  installPfx(hostId: string, pfxBase64: string, _password: string) {
+    if (!pfxBase64.trim()) { this.set(() => {}, 'That is not a PFX file'); return; }
+    this.hostSet(hostId, x => { x.cert = { subject: 'CN=' + x.name + '.example.net', validUntil: '13 Nov 2027', daysLeft: 365, sha256: '5E:21:…:0B:7C', issuer: 'Example Issuing CA' }; }, 'Certificate installed');
+  }
+
   updateHost(hostId: string) {
     const to = this.s.release;
     const h = this.s.hosts.find(x => x.id === hostId);
@@ -1045,9 +1144,13 @@ export class FakeBackend implements Backend {
     }, 'Download started');
   }
 
-  addWinKey(hostId: string, key: { product: string; edition: string; kind: 'Retail' | 'MAK' | 'KMS'; key: string }) {
+  addWinKey(hostId: string, key: { product: string; edition: string; kind: 'Retail' | 'MAK' | 'KMS'; key: string; budget?: number | null; notes?: string | null }) {
     if (key.key.trim().length < 5) return;
-    this.hostSet(hostId, x => { x.winKeys.push({ id: 'k' + this.seq++, product: key.product, edition: key.edition, kind: key.kind, partial: '•••••-•••••-•••••-•••••-' + key.key.trim().slice(-5).toUpperCase(), used: '0', held: false }); }, 'Key added');
+    const budget = key.kind === 'MAK' && key.budget ? key.budget : null;
+    this.hostSet(hostId, x => {
+      x.winKeys.push({ id: 'k' + this.seq++, product: key.product, edition: key.edition, kind: key.kind, partial: '•••••-•••••-•••••-•••••-' + key.key.trim().slice(-5).toUpperCase(),
+        used: budget ? `0 / ${budget}` : '0', held: false, budget, notes: key.notes?.trim() || null });
+    }, 'Key added');
   }
 
   removeWinKey(hostId: string, id: string) { this.hostSet(hostId, x => { x.winKeys = x.winKeys.filter(k => k.id !== id || k.held); }); }

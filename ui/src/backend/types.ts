@@ -23,7 +23,12 @@ export interface VmSettings {
   hw: { memGb: number; cpus: number; checkpoints: boolean; startWithHost: boolean };
   disk: { diskGb: number; ubuntu: string };
   idle: { afterMin: number; then: 'save' | 'shutdown' | 'never' };
-  services: { t3Web: boolean; vscodeWeb: boolean; vscodeTunnel: boolean; smb: boolean; mic: boolean; claudeLive: boolean; opencodeWatcher: boolean; t3ProxyUrl: string };
+  /** `t3Code`: T3 Code itself; `t3Web` its HTTPS web server (`t3CodeHttps`), which runs only while T3 Code is on;
+      `t3ProxyUrl`: the address the user reaches T3 Code at through their own proxy, applied to a running VM at once. */
+  services: {
+    t3Code: boolean; t3Web: boolean; t3Channel: Channel; t3Patched: boolean; t3AutoApprove: boolean;
+    vscodeWeb: boolean; vscodeTunnel: boolean; smb: boolean; mic: boolean; claudeLive: boolean; opencodeWatcher: boolean; t3ProxyUrl: string;
+  };
   identity: { gitName: string; gitEmail: string; keepCredentials: boolean; historyDays: '30' | '90' | 'all' };
   /** The coding agents chosen for the VM. One turned off stays installed but is no longer updated or configured. */
   agents: Record<AgentId, boolean>;
@@ -275,13 +280,15 @@ export interface HostVm {
   /** Current host path of this VM's virtual hard disk, when reported (Hyper-V). */
   diskPath?: string | null;
 }
-export interface HostMedia { name: string; owner: string; role: string; state: string; size: string; refs: number; created: string }
+/** `id`: the engine's media id; `preparable`: a Windows install image, ready and not yet prepared for unattended installs. */
+export interface HostMedia { id?: string; name: string; owner: string; role: string; state: string; size: string; refs: number; created: string; preparable?: boolean }
 /** `retry`: the engine retries this failed job (a provision or reinstall). */
 export interface HostJob { id: string; kind: string; vm: string; owner: string; state: 'running' | 'failed' | 'done'; phase: string; created: string; retry?: boolean }
 export interface AuditEntry { at: string; actor: string; action: string; target: string }
 export interface ConfigSection { name: string; json: string; updated: string }
 export interface Certificate { subject: string; validUntil: string; daysLeft: number; sha256: string; issuer: string }
-export interface WinKey { id: string; product: string; edition: string; kind: 'Retail' | 'MAK' | 'KMS'; partial: string; used: string; held: boolean }
+/** `budget`: how many activations a MAK may use (null: no budget kept); `notes`: the admin's own words. */
+export interface WinKey { id: string; product: string; edition: string; kind: 'Retail' | 'MAK' | 'KMS'; partial: string; used: string; held: boolean; budget?: number | null; notes?: string | null }
 export interface WinGuest { name: string; stage: string; activation: 'activated' | 'grace' | 'not activated'; keyId: string | null }
 export interface HostUpdate { at: string; from: string; to: string; state: 'done' | 'rolled back' | 'running' | 'failed'; by: string }
 
@@ -543,6 +550,38 @@ export interface HostProbe {
   known: boolean;
 }
 
+/** A VM's token usage per window, as its engine counts it. `raw`: the engine's answers, for the export. */
+export interface VmUsage {
+  windows: Record<'today' | 'month' | 'all', { tokens: string; cost: string } | null>;
+  raw: Record<string, unknown>;
+}
+
+/** A host to add: its address and the fingerprint the user confirmed, and the sign-in there. */
+export interface AddHostRequest { address: string; pin: string; signIn: 'windows' | 'token'; token?: string }
+
+/** An admin's controls of one VM. A part is null when the engine does not offer it for this VM (or the read failed). */
+export interface HostVmAdmin {
+  /** Per-VM delegation overrides; null fields follow the owner's allowance (`effective`). */
+  overrides: {
+    allowChildCreation: boolean | null; maxRetainedChildren: number | null; maxChildLifetimeHours: number | null;
+    allowNeverLifetime: boolean | null; allowSharing: boolean | null;
+    effective: { allowChildCreation: boolean; maxRetainedChildren: number; maxChildLifetimeHours: number | null; allowNeverLifetime: boolean; allowSharing: boolean };
+  } | null;
+  /** The VM's own address (Proxmox): a static IPv4 with prefix, its gateway and DNS servers; empty is DHCP. */
+  network: { address: string; gateway: string; dns: string[]; maySetAddress: boolean; pending: boolean; appliesOn: string } | null;
+  /** The VM's memory floor in GB; null follows the host's. */
+  memoryFloor: { minimumGb: number | null; effectiveMb: number | null; source: string; mayEdit: boolean } | null;
+  nested: { desired: boolean; current: boolean; pending: boolean; selectable: boolean; appliesOn: string } | null;
+  idle: { timeoutMinutes: number; action: 'save' | 'shutdown' | 'off'; maxTimeoutMinutes: number; forced: boolean } | null;
+  problems: string[];
+}
+export type HostVmAdminPatch =
+  | { part: 'overrides'; value: Omit<NonNullable<HostVmAdmin['overrides']>, 'effective'> | null }
+  | { part: 'network'; value: { address: string; gateway: string; dns: string[] } }
+  | { part: 'memoryFloor'; value: number | null }
+  | { part: 'nested'; value: boolean }
+  | { part: 'idle'; value: { timeoutMinutes: number; action: 'save' | 'shutdown' | 'off' } };
+
 /** How a profile save ended. */
 export type ProfileSave = { ok: true; text: string } | { ok: false; changed: boolean; text: string };
 
@@ -559,7 +598,16 @@ export interface Backend {
   t3Link(vmId: string): Promise<string>;
   /** Open a forwarded port in the browser. */
   openForward(vmId: string, port: number): void;
-  openChildConsole(vmId: string, child: string): void;
+  /** Opens the browser console of the VM itself (`child` omitted) or of one of its child VMs. */
+  openConsole(vmId: string, child?: string): void;
+  /** Deletes one of this primary VM's child VMs. */
+  deleteChild(vmId: string, child: string): void;
+  /** Deletes the user's own VM with everything on it; its child VMs go with it. */
+  deleteVm(vmId: string): void;
+  /** The VM's token usage: today, this month and all time, read when asked. */
+  vmUsage(vmId: string): Promise<VmUsage>;
+  /** Saves the VM's usage of every window as a JSON file. */
+  exportVmUsage(vmId: string): void;
   /** Starts or shuts down a child VM owned by this primary VM. */
   childPower(vmId: string, child: string, on: boolean): void;
   setVmPassword(vmId: string, password: string): void;
@@ -599,6 +647,8 @@ export interface Backend {
   /** Saves a profile document; `revision` is the one the editor read. Changed: the profile was reloaded. */
   saveProfile(name: string, doc: Record<string, unknown>, revision: number | undefined): Promise<ProfileSave>;
   addProject(name: string): void;
+  /** Deletes a project profile from the account; VMs that use it keep what it installed. */
+  deleteProfile(name: string): void;
   syncProjects(): void;
   /** Fetches the upstream config repos now; their changes are merged into the shared profiles. */
   refreshUpstream(): void;
@@ -657,6 +707,10 @@ export interface Backend {
   closeRevocation(): void;
 
   /* Hosts */
+  /** Adds a host with the fingerprint the user confirmed (`probeHost`). */
+  addHost(req: AddHostRequest): Promise<void>;
+  /** Removes a host from this device: its VMs stay where they are. */
+  removeHost(hostId: string): void;
   updateHost(hostId: string): void;
   updateHostVms(hostId: string): void;
   /** A solo host: let devices on the LAN reach it (before a second device pairs). */
@@ -677,6 +731,14 @@ export interface Backend {
   closeHandout(): void;
   hostVmAction(hostId: string, vm: string, action: 'start' | 'restart' | 'shutdown' | 'delete' | 'console' | 'rotate-token' | 'toggle-shared' | 'renew-lease'): void;
   saveHostVm(hostId: string, vm: string, patch: Partial<Pick<HostVm, 'cpus' | 'memMaxGb' | 'network'>>): void;
+  /** An admin's controls of one VM on a host (overrides, static address, memory floor, nested, idle policy), read when opened. */
+  hostVmAdmin(hostId: string, vm: string): Promise<HostVmAdmin>;
+  /** Saves one part of `hostVmAdmin`; resolves with the part as the engine now holds it. */
+  saveHostVmAdmin(hostId: string, vm: string, patch: HostVmAdminPatch): Promise<HostVmAdmin>;
+  /** Reads the host's inventory of VMs and disks again (`GET /host/capacity?refresh=true`). */
+  reinventory(hostId: string): void;
+  /** Prepares a Windows install image for unattended installs. */
+  prepareWindows(hostId: string, mediaId: string): void;
   deleteMedia(hostId: string, name: string): void;
   cleanupMedia(hostId: string): void;
   acquireWindows(hostId: string, product: string, edition: string, language: string): void;
@@ -690,6 +752,8 @@ export interface Backend {
   /** Returns an error message for invalid JSON, else null. */
   saveConfig(hostId: string, section: string, json: string): string | null;
   installCertificate(hostId: string, pem: string): void;
+  /** Installs a PKCS #12 certificate (`.pfx`, base64) with its password. */
+  installPfx(hostId: string, pfxBase64: string, password: string): void;
   removeCertificate(hostId: string): void;
 
   /* This device and Construct */

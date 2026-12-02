@@ -69,3 +69,16 @@ export function openExternal(w: Win & Pick<Window, 'open'>, url: string): void {
   if (framed) { framed.postMessage({ type: 'openExternal', url }); return; }
   try { w.open(url, '_blank', 'noopener'); } catch { /* no window here */ }
 }
+
+/** Hands a text file to the browser's (or WebView2's) save dialog. */
+export function saveFile(name: string, text: string, type = 'text/plain'): void {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiBackend } from '../../src/backend/api/backend';
 import { SseParser } from '../../src/backend/api/events';
-import { codingAgents, spanText } from '../../src/backend/api/map';
+import { codingAgents, consoleRoute, normalizeProxyUrl, PROXY_URL_ERROR, spanText } from '../../src/backend/api/map';
 import { activeJob, repairWhen, warnedJob } from '../../src/model/vm';
 import { updateParts } from '../../src/model/update';
 
@@ -376,9 +376,8 @@ describe('ApiBackend', () => {
     const { be, calls, settle } = world();
     await be.start();
     const before = calls.length;
-    be.saveSettings('atlas', { services: { t3ProxyUrl: 'https://x' } });
-    expect(be.snapshot().notice?.text).toBe('Not available yet');
     be.saveSettings('atlas', { identity: { historyDays: '90' } });
+    expect(be.snapshot().notice?.text).toBe('Not available yet');
     be.saveSettings('atlas', { disk: { diskGb: 120 } });
     be.setSharing('atlas', 'vscodeWeb', true);
     be.takeBack('no-such-lease');
@@ -444,17 +443,6 @@ describe('ApiBackend', () => {
     await settle();
     await settle();
     expect(doc).toEqual({ projects: ['webshop', 'toolkit'], settings: { aiTools: 'claude-code', smbShare: 'false' } });
-  });
-
-  it('shows T3 Code web on only where T3 Code is on, and switching it on turns both on', async () => {
-    const { be, on, calls, settle } = world();
-    on('GET', `/api/engines/${E1}/api/v1/vms/atlas/desired`, { json: { desired: { projects: [], settings: { t3Code: 'false', t3CodeHttps: 'true' } }, hash: 'h', updatedAt: null, updatedBy: null } });
-    on('PUT', `/api/engines/${E1}/api/v1/vms/atlas/desired`, b => ({ json: { desired: b, hash: 'h2', updatedAt: null, updatedBy: null } }));
-    await be.start();
-    expect(be.snapshot().vms.find(v => v.name === 'atlas')!.settings.services.t3Web).toBe(false);
-    be.saveSettings('atlas', { services: { t3Web: true } });
-    await settle();
-    expect(calls.find(c => c.method === 'PUT')!.body).toEqual({ projects: [], settings: { t3Code: 'true', t3CodeHttps: 'true' } });
   });
 
   it('stores the swap file size in the desired state, for the next reprovision', async () => {
@@ -2744,5 +2732,217 @@ describe('ApiBackend VM storage path and relocation', () => {
     await settle();
     expect(calls.some(c => c.method === 'POST' && c.path === `${P}/vms/atlas/storage/move` && (c.body as { destinationPath?: string })?.destinationPath === 'F:\\Single')).toBe(true);
     expect(be.snapshot().jobs.some(j => j.kind === 'move' && j.vmId === 'atlas')).toBe(true);
+  });
+});
+
+describe('ApiBackend: UI parity, group 1', () => {
+  const P = `/api/engines/${E1}/api/v1`;
+  const desired = (settings: Record<string, unknown>) => ({ json: { desired: { projects: [], settings }, hash: 'h', updatedAt: null, updatedBy: null } });
+
+  it('keeps T3 Code and its HTTPS web server apart: either turns off without changing the other', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/vms/atlas/desired`, desired({ t3Code: 'false', t3CodeHttps: 'true' }));
+    on('PUT', `${P}/vms/atlas/desired`, b => ({ json: { desired: b, hash: 'h2', updatedAt: null, updatedBy: null } }));
+    await be.start();
+    const svc = be.snapshot().vms.find(v => v.name === 'atlas')!.settings.services;
+    expect([svc.t3Code, svc.t3Web]).toEqual([false, true]);
+    be.saveSettings('atlas', { services: { t3Code: true } });
+    await settle();
+    expect(calls.filter(c => c.method === 'PUT').at(-1)!.body).toEqual({ projects: [], settings: { t3Code: 'true', t3CodeHttps: 'true' } });
+    be.saveSettings('atlas', { services: { t3Web: false } });
+    await settle();
+    expect(calls.filter(c => c.method === 'PUT').at(-1)!.body).toEqual({ projects: [], settings: { t3Code: 'false', t3CodeHttps: 'false' } });
+  });
+
+  it('reads and saves the T3 Code channel, Construct build and auto-approval', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/vms/atlas/desired`, desired({ t3Code: 'true', t3CodeChannel: 'nightly', t3CodePatched: 'true', t3CodeAutoApprove: 'false' }));
+    on('PUT', `${P}/vms/atlas/desired`, b => ({ json: { desired: b, hash: 'h2', updatedAt: null, updatedBy: null } }));
+    await be.start();
+    const svc = be.snapshot().vms.find(v => v.name === 'atlas')!.settings.services;
+    expect([svc.t3Channel, svc.t3Patched, svc.t3AutoApprove]).toEqual(['nightly', true, false]);
+    be.saveSettings('atlas', { services: { t3Channel: 'stable', t3AutoApprove: true } });
+    await settle();
+    expect(calls.find(c => c.method === 'PUT')!.body).toEqual({ projects: [], settings: { t3Code: 'true', t3CodeChannel: 'stable', t3CodePatched: 'true', t3CodeAutoApprove: 'true' } });
+    expect(be.snapshot().notice?.text).toBe('Saved, applies at the next reprovision');
+  });
+
+  it('saves the T3 proxy address normalized, says whether the running VM took it, and refuses an invalid one', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/vms/atlas/desired`, desired({ t3CodeProxyUrl: 'https://old.example.net' }));
+    let applied = true;
+    on('PUT', `${P}/vms/atlas/desired`, b => ({ json: { desired: b, hash: 'h2', updatedAt: null, updatedBy: null, t3CodeProxyUrlApplied: applied } }));
+    await be.start();
+    expect(be.snapshot().vms.find(v => v.name === 'atlas')!.settings.services.t3ProxyUrl).toBe('https://old.example.net');
+    be.saveSettings('atlas', { services: { t3ProxyUrl: ' https://t3.example.net:8443/ ' } });
+    await settle();
+    expect(calls.find(c => c.method === 'PUT')!.body).toEqual({ projects: [], settings: { t3CodeProxyUrl: 'https://t3.example.net:8443' } });
+    expect(be.snapshot().notice?.text).toBe('Saved; new pairing links use it');
+    applied = false;
+    be.saveSettings('atlas', { services: { t3ProxyUrl: '' } });
+    await settle();
+    expect(be.snapshot().notice?.text).toBe('Saved; atlas gets the address at its next reprovision');
+    const before = calls.length;
+    be.saveSettings('atlas', { services: { t3ProxyUrl: 'https://t3.example.net/path' } });
+    await settle();
+    expect(calls.length).toBe(before);
+    expect(be.snapshot().notice?.text).toBe(PROXY_URL_ERROR);
+  });
+
+  it('normalizes proxy addresses by the guest\'s rule', () => {
+    expect(normalizeProxyUrl('https://[2001:db8::1]:9443/')).toBe('https://[2001:db8::1]:9443');
+    expect(normalizeProxyUrl('http://192.0.2.10')).toBe('http://192.0.2.10');
+    expect(normalizeProxyUrl('  ')).toBe('');
+    for (const bad of ['ftp://x.example', 'https://u@x.example', 'https://x.example:0', 'https://x.example:65536', 'https://x.example?q', 'https://x.example#f']) expect(normalizeProxyUrl(bad)).toBeNull();
+  });
+
+  it('deletes a profile at the revision it read', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/profiles`, { json: [{ name: 'webshop', revision: 7 }] });
+    on('GET', `${P}/profiles/webshop`, { json: { name: 'webshop', revision: 7, profile: { name: 'webshop' } } });
+    on('DELETE', `${P}/profiles/webshop`, { json: { status: 'applied', revision: 8, file: null, conflictId: null, fields: null } });
+    await be.start();
+    be.deleteProfile('webshop');
+    await settle();
+    const del = calls.find(c => c.method === 'DELETE')!;
+    expect([del.path, del.query]).toEqual([`${P}/profiles/webshop`, '?baseRevision=7']);
+    expect(be.snapshot().notice?.text).toBe('Deleted webshop');
+  });
+
+  it('adds a host only with the confirmed fingerprint, and removes one from this device', async () => {
+    const { be, on, calls, settle } = world();
+    on('POST', '/api/engines/probe', { json: { url: 'https://lab.example.net:8443', pin: 'CAFE', known: null } });
+    on('POST', '/api/engines', { json: { id: E2, name: 'lab', url: 'https://lab.example.net:8443', pin: 'CAFE', engineId: 'y', enrolled: true, signedIn: true, store: false } });
+    on('DELETE', `/api/engines/${E1}`, { status: 204 });
+    await be.start();
+    await expect(be.addHost({ address: 'lab.example.net', pin: 'BEEF', signIn: 'token', token: 't' })).rejects.toThrow(/different certificate/);
+    await be.addHost({ address: 'lab.example.net', pin: 'cafe', signIn: 'token', token: ' t0k ' });
+    expect(calls.find(c => c.method === 'POST' && c.path === '/api/engines')!.body).toEqual({ address: 'https://lab.example.net:8443', pin: 'cafe', userToken: 't0k', windowsSignIn: false });
+    be.removeHost(E1);
+    await settle();
+    expect(calls.some(c => c.method === 'DELETE' && c.path === `/api/engines/${E1}`)).toBe(true);
+    expect(be.snapshot().notice?.text).toBe('Removed orchard');
+  });
+
+  it('deletes the user\'s own VM and a child VM on its engine', async () => {
+    const { be, on, calls, settle } = world();
+    on('DELETE', `${P}/vms/atlas`, { status: 202, json: { jobId: 'j1' } });
+    on('DELETE', `${P}/vms/atlas-kid`, { status: 202, json: { jobId: 'j2' } });
+    await be.start();
+    be.deleteChild('atlas', 'atlas-kid');
+    be.deleteVm('atlas');
+    await settle();
+    expect(calls.filter(c => c.method === 'DELETE').map(c => c.path)).toEqual([`${P}/vms/atlas-kid`, `${P}/vms/atlas`]);
+  });
+
+  it('reads a VM\'s token usage per window and leaves out a window that failed', async () => {
+    const { be, on } = world();
+    on('GET', `${P}/vms/atlas/usage`, (_b, url) => url.searchParams.get('window') === 'all'
+      ? { status: 500, json: { title: 'boom', status: 500 } }
+      : { json: { window: url.searchParams.get('window'), generatedAt: '', totals: { tokens: url.searchParams.get('window') === 'today' ? 1234.4 : 98765, costUsd: 1.5 }, byUser: [], byVm: [] } });
+    await be.start();
+    const u = await be.vmUsage('atlas');
+    expect(u.windows).toEqual({ today: { tokens: '1,234', cost: '$1.50' }, month: { tokens: '98,765', cost: '$1.50' }, all: null });
+    expect(Object.keys(u.raw)).toEqual(['today', 'month', 'all']);
+  });
+
+  it('opens the console of a VM and of a child VM through the agent', async () => {
+    const { be, on, calls, settle } = world();
+    on('POST', `/api/connections/${E1}/atlas/console`, { json: { url: 'http://127.0.0.1:6080/vnc.html#t' } });
+    await be.start();
+    be.openConsole('atlas');
+    be.openConsole('atlas', 'atlas-kid');
+    await settle();
+    expect(calls.filter(c => c.path.endsWith('/console')).map(c => c.body)).toEqual([{ child: null }, { child: 'atlas-kid' }]);
+    expect(be.snapshot().na).not.toContain('console');
+  });
+
+  it('routes a host VM\'s console through a VM of the user on that host', () => {
+    const vm = (id: string, name: string, children: string[] = []) => ({ id, name, hostId: E1, power: 'on', children: children.map(c => ({ name: c, os: '', left: '', power: 'on' })) });
+    const s = {
+      vms: [vm('atlas', 'atlas', ['atlas-kid'])],
+      hosts: [{ id: E1, vms: [{ name: 'kai-box', role: 'primary', shared: false }, { name: 'lab-shared', role: 'child', shared: true }] }],
+    } as unknown as Parameters<typeof consoleRoute>[0];
+    expect(consoleRoute(s, E1, 'atlas')).toEqual({ vmId: 'atlas' });
+    expect(consoleRoute(s, E1, 'atlas-kid')).toEqual({ vmId: 'atlas', child: 'atlas-kid' });
+    expect(consoleRoute(s, E1, 'lab-shared')).toEqual({ vmId: 'atlas', child: 'lab-shared' });
+    expect(consoleRoute(s, E1, 'kai-box')).toBeNull();
+  });
+
+  it('rotates a VM token and reprovisions the VM with it', async () => {
+    const { be, on, calls, settle } = world();
+    on('POST', `${P}/vms/kai-box/token`, { json: { vmToken: 'tok-ü', kind: 'primary', issuedAt: '' } });
+    on('POST', `${P}/vms/kai-box/jobs`, { status: 202, json: { jobId: 'j1', kind: 'provision', replayed: false } });
+    await be.start();
+    be.hostVmAction(E1, 'kai-box', 'rotate-token');
+    await settle();
+    expect(calls.find(c => c.path === `${P}/vms/kai-box/token`)!.body).toEqual({ kind: null });
+    const job = calls.find(c => c.path === `${P}/vms/kai-box/jobs`)!.body as { kind: string; secrets: { vmTokenB64: string } };
+    expect(job.kind).toBe('provision');
+    expect(new TextDecoder().decode(Uint8Array.from(atob(job.secrets.vmTokenB64), ch => ch.charCodeAt(0)))).toBe('tok-ü');
+    expect(be.snapshot().na).not.toContain('vm-token');
+  });
+
+  it('reads and saves a VM\'s admin controls on their own routes', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/vms/kai-box/overrides`, { json: { stored: null, effective: { maxPrimaries: 2, allowChildCreation: true, maxRetainedChildren: 3, cpuBudget: null, ramBudgetBytes: null, storageBudgetBytes: null, maxChildLifetimeSeconds: 259200, allowNeverLifetime: false, allowSharing: true, allowHostForwards: true, usage: {} } } });
+    on('GET', `${P}/vms/kai-box/network`, { json: { mode: null, effectiveMode: 'default', address: null, pendingMode: null, pendingAddress: null, desiredAddress: '192.0.2.20/24', gateway: '192.0.2.1', dns: ['192.0.2.53'], pending: false, maySwitchMode: true, maySetAddress: true, appliesOn: 'restart' } });
+    on('GET', `${P}/vms/kai-box/memory-floor`, { json: { minimumRamGb: null, hostMinimumRamBytes: null, effectiveMinimumRamMb: 2048, ramGb: 8, source: 'host', mayEdit: true } });
+    on('GET', `${P}/vms/kai-box/nested`, { status: 404, json: { title: 'not here', status: 404 } });
+    on('GET', `${P}/vms/kai-box/idle-policy`, { json: { timeoutMinutes: 30, action: 'save', maxTimeoutMinutes: 120, clamped: false, forceEnabled: false } });
+    for (const r of ['overrides', 'network', 'memory-floor', 'idle-policy']) on('PUT', `${P}/vms/kai-box/${r}`, { json: {} });
+    await be.start();
+    const a = await be.hostVmAdmin(E1, 'kai-box');
+    expect(a.overrides!.effective.maxChildLifetimeHours).toBe(72);
+    expect(a.network).toMatchObject({ address: '192.0.2.20/24', gateway: '192.0.2.1', dns: ['192.0.2.53'] });
+    expect(a.nested).toBeNull();
+    expect(a.problems).toEqual([]);
+    await be.saveHostVmAdmin(E1, 'kai-box', { part: 'overrides', value: { allowChildCreation: false, maxRetainedChildren: 1, maxChildLifetimeHours: 12, allowNeverLifetime: null, allowSharing: null } });
+    await be.saveHostVmAdmin(E1, 'kai-box', { part: 'network', value: { address: ' 192.0.2.30/24 ', gateway: '192.0.2.1', dns: ['192.0.2.53', ' '] } });
+    await be.saveHostVmAdmin(E1, 'kai-box', { part: 'memoryFloor', value: 4 });
+    await be.saveHostVmAdmin(E1, 'kai-box', { part: 'idle', value: { timeoutMinutes: 60, action: 'shutdown' } });
+    await settle();
+    const put = (r: string) => calls.find(c => c.method === 'PUT' && c.path === `${P}/vms/kai-box/${r}`)!.body;
+    expect(put('overrides')).toEqual({ allowChildCreation: false, maxRetainedChildren: 1, maxChildLifetimeSeconds: 43200, allowNeverLifetime: null, allowSharing: null });
+    expect(put('network')).toEqual({ address: '192.0.2.30/24', gateway: '192.0.2.1', dns: ['192.0.2.53'] });
+    expect(put('memory-floor')).toEqual({ minimumRamGb: 4 });
+    expect(put('idle-policy')).toEqual({ timeoutMinutes: 60, action: 'shutdown' });
+  });
+
+  it('re-inventories, prepares Windows media, keeps a MAK budget and notes, and installs a PFX', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/host/capacity`, { json: {} });
+    on('POST', `${P}/media/m1/prepare-windows`, { status: 202, json: { jobId: 'j' } });
+    on('POST', `${P}/host/windows/keys`, { json: {} });
+    on('PUT', `${P}/host/https/certificate`, { json: {} });
+    await be.start();
+    be.reinventory(E1);
+    be.prepareWindows(E1, 'm1');
+    be.addWinKey(E1, { product: 'Windows 11', edition: 'Pro', kind: 'MAK', key: 'AAAAA-BBBBB', budget: 5, notes: ' lab ' });
+    be.installPfx(E1, 'TUlJ\nQkFB', 'secret');
+    await settle();
+    expect(calls.find(c => c.path === `${P}/host/capacity`)!.query).toBe('?refresh=true');
+    expect(calls.some(c => c.method === 'POST' && c.path === `${P}/media/m1/prepare-windows`)).toBe(true);
+    expect(calls.find(c => c.path === `${P}/host/windows/keys`)!.body).toEqual({ product: 'Windows 11', edition: 'Pro', kind: 'MAK', key: 'AAAAA-BBBBB', budget: 5, notes: 'lab' });
+    expect(calls.find(c => c.path === `${P}/host/https/certificate`)!.body).toEqual({ certificatePem: null, privateKeyPem: null, pfx: 'TUlJQkFB', password: 'secret' });
+  });
+
+  it('switches desktop notifications on the agent and opens the log', async () => {
+    const { be, on, calls, settle } = world();
+    let notifications = true;
+    on('GET', '/api/device/settings', () => ({ json: { channel: 'stable', autoUpdate: false, startWithOs: false, notifications } }));
+    on('PUT', '/api/device/settings', b => { notifications = (b as { notifications: boolean }).notifications; return { json: { channel: 'stable', autoUpdate: false, startWithOs: false, notifications } }; });
+    on('POST', '/api/device/log', { status: 204 });
+    await be.start();
+    expect(be.snapshot().prefs.notifications).toBe(true);
+    be.setPrefs({ notifications: false });
+    be.openLog();
+    await settle();
+    expect(calls.find(c => c.method === 'PUT' && c.path === '/api/device/settings')!.body).toEqual({ notifications: false });
+    expect(calls.some(c => c.method === 'POST' && c.path === '/api/device/log')).toBe(true);
+    expect(be.snapshot().prefs.notifications).toBe(false);
+    expect(be.snapshot().na).not.toContain('notifications');
+    expect(be.snapshot().na).not.toContain('log');
+    expect(be.snapshot().na).not.toContain('t3-proxy');
   });
 });
