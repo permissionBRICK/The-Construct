@@ -187,6 +187,7 @@ if runs service; then
   # driver's PowerShell. The engine's own .NET tests are the engine group.
   step bash test/usage-report.test.sh
   step bash test/endpoint-refresh.test.sh
+  step bash test/construct-solo-host.test.sh
   step bash test/construct-expose.test.sh
   step bash test/isolate-env.test.sh
   step python3 test/project-forwards.test.py

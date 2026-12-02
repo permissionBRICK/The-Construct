@@ -852,6 +852,34 @@ write_configuration() {
 }
 run_step critical "Writing configuration to ${CONFIG_FILE}" write_configuration
 
+# 2. Solo host name (Hyper-V Default Switch with WSL2 on the PC): Windows' DNS can answer
+#    <host>.mshome.net with the unreachable WSL address; the VM's default gateway is the
+#    host. Pinned in /etc/hosts before anything below talks to the engine, and refreshed
+#    at boot and whenever a link becomes routable (the gateway changes with a Windows
+#    restart). See bin/construct-solo-host.sh. With another service URL it only removes
+#    a pin left earlier; without one nothing is installed.
+setup_solo_host() {
+  local unit_dir="${CONSTRUCT_SYSTEMD_DIR:-/etc/systemd/system}"
+  local bin_dir="${CONSTRUCT_BIN_DIR:-/usr/local/bin}"
+  local dispatcher_dir="${CONSTRUCT_NETWORKD_DISPATCHER_DIR:-/etc/networkd-dispatcher/routable.d}"
+  local systemctl_bin="${CONSTRUCT_SYSTEMCTL:-systemctl}"
+  install -d -m 0755 "${bin_dir}" "${unit_dir}" || return 1
+  install -m 0755 "${REPO_DIR}/bin/construct-solo-host.sh" "${bin_dir}/construct-solo-host.sh" || return 1
+  install -m 0644 "${REPO_DIR}/systemd/construct-solo-host.service" "${unit_dir}/construct-solo-host.service" || return 1
+  if [[ -d "$(dirname "${dispatcher_dir}")" ]]; then
+    install -d -m 0755 "${dispatcher_dir}" || return 1
+    install -m 0755 "${REPO_DIR}/systemd/networkd-dispatcher/50-construct-solo-host" "${dispatcher_dir}/50-construct-solo-host" || return 1
+  fi
+  "${systemctl_bin}" daemon-reload || return 1
+  "${systemctl_bin}" enable construct-solo-host.service || return 1
+  CONFIG_FILE="${CONFIG_FILE}" CONSTRUCT_SERVICE_URL="${CONSTRUCT_SERVICE_URL}" "${bin_dir}/construct-solo-host.sh"
+}
+if [[ -n "${CONSTRUCT_SERVICE_URL}" ]]; then
+  run_step optional "Checking the Solo host's name" setup_solo_host
+elif [[ -x "${CONSTRUCT_BIN_DIR:-/usr/local/bin}/construct-solo-host.sh" ]]; then
+  CONFIG_FILE="${CONFIG_FILE}" CONSTRUCT_SERVICE_URL="" "${CONSTRUCT_BIN_DIR:-/usr/local/bin}/construct-solo-host.sh" || true
+fi
+
 # Swap file (/swap.img) and zswap, early so the installs below already have it.
 # See bin/setup-swap.sh and docs/provisioning.md#swap-file.
 run_step optional "Setting up the swap file" bash "${REPO_DIR}/bin/setup-swap.sh" "${SWAP_SIZE_GB}"

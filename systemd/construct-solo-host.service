@@ -1,0 +1,13 @@
+[Unit]
+Description=Pin the Solo host's engine name to the Default Switch gateway when DNS points elsewhere
+Documentation=file:///opt/construct/repo/bin/construct-solo-host.sh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/construct-solo-host.sh
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

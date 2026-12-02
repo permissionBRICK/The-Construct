@@ -47,7 +47,7 @@
       What adopting a VM the old client made writes into the guest (Jobs/LocalVmAdoption.cs): the
       enrollment script and the helpers it installs, copied to guest\ next to the service.
     -->
-    <None Include="../../../bin/adopt-host.py;../../../bin/construct;../../../bin/construct-vm.sh;../../../bin/construct-expose.sh;../../../bin/construct-secret.sh;../../../bin/construct-config.sh;../../../bin/construct-idle-report.sh;../../../bin/construct-backup.sh"
+    <None Include="../../../bin/adopt-host.py;../../../bin/construct;../../../bin/construct-vm.sh;../../../bin/construct-expose.sh;../../../bin/construct-secret.sh;../../../bin/construct-config.sh;../../../bin/construct-idle-report.sh;../../../bin/construct-backup.sh;../../../bin/construct-solo-host.sh"
           Link="guest/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 

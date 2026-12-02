@@ -1,0 +1,7 @@
+#!/bin/sh
+# networkd-dispatcher (routable.d): a link came up; the Default Switch gateway may have
+# changed with a Windows restart. Never fails the dispatcher.
+if [ -x /usr/local/bin/construct-solo-host.sh ]; then
+  /usr/local/bin/construct-solo-host.sh
+fi
+exit 0

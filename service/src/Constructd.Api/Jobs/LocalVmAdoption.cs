@@ -40,7 +40,8 @@ public static class LocalVmAdoption
 
     /// <summary>The guest helpers <c>adopt-host.py</c> installs; the build copies them to <c>guest\</c>.</summary>
     public static readonly string[] GuestHelpers =
-        ["construct", "construct-vm.sh", "construct-expose.sh", "construct-secret.sh", "construct-config.sh", "construct-idle-report.sh", "construct-backup.sh"];
+        ["construct", "construct-vm.sh", "construct-expose.sh", "construct-secret.sh", "construct-config.sh", "construct-idle-report.sh", "construct-backup.sh",
+         "construct-solo-host.sh"];
 
     public static string GuestDirectory { get; } = Path.Combine(AppContext.BaseDirectory, "guest");
 
@@ -229,7 +230,7 @@ public static class LocalVmAdoption
         var exit = await ssh.RunAsync(target, $"python3 -c \"import base64;exec(base64.b64decode('{code}'))\" 2>&1", payload, said, TimeSpan.FromMinutes(2), ct);
         // adopt-host.py prints only fixed, credential-free messages.
         foreach (var line in said.Items) progress.Report("guest: " + line);
-        if (exit != 0) throw new VmAdoptionException("guest", $"The guest could not be switched to the engine (exit {exit}); it restored its files.");
+        if (exit != 0) throw new VmAdoptionException("guest", GuestFailure(said.Items, exit));
 
         // The account's backup key, so the VM encrypts its backups to the account from now on. Not required: a device enrols it later.
         // The admin CLI runs without the participation store: nothing to enrol there.
@@ -238,6 +239,20 @@ public static class LocalVmAdoption
             var added = await ssh.RunAsync(target, BackupScript.RecipientsAdd(Constructd.Api.Devices.AccountBackupKeys.Label), backupKey, null, TimeSpan.FromMinutes(2), ct);
             progress.Report(added == 0 ? "The account's backup key is enrolled" : $"The account's backup key was not enrolled (exit {added}); a device enrols it later");
         }
+    }
+
+    private const string GuestFailurePrefix = "Guest enrollment failed: ";
+
+    /// <summary>
+    /// The adoption's error when <c>adopt-host.py</c> failed: its own diagnostic (a fixed, credential-free sentence such as
+    /// "The guest cannot resolve the host address...") rather than only the exit code, which says nothing to the user.
+    /// </summary>
+    public static string GuestFailure(IReadOnlyList<string> said, int exit)
+    {
+        var reason = said.LastOrDefault(l => l.StartsWith(GuestFailurePrefix, StringComparison.Ordinal))?[GuestFailurePrefix.Length..].Trim();
+        return string.IsNullOrEmpty(reason)
+            ? $"The guest could not be switched to the engine (exit {exit}); it restored its files."
+            : $"The guest could not be switched to the engine: {reason.TrimEnd('.')} (exit {exit}); it restored its files.";
     }
 
     private sealed class Lines : IProgress<string>
