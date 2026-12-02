@@ -321,10 +321,11 @@ public sealed class ProfileSync : IDisposable
         var id = EngineReplica.ProfileId(name);
         var (found, baseValue) = baseRevision is > 0 ? await replica.ValueAtAsync(id, baseRevision.Value, ct) : (false, null);
 
-        // The writer's file is what it last saw (a fresh device, a stale client sending an unchanged file): no edit at all.
-        // The answer is the profile as it is now (deleted included), never a conflict with a change the writer did not make.
+        // The writer's file is what it last saw (a fresh device, a stale client sending an unchanged file): no edit at all,
+        // even when another edit (such as a deletion) waits in the outbox. The answer is the profile as it is now (deleted
+        // included), never a conflict with a change the writer did not make.
         if (profile is not null && found && baseValue is JsonObject && ProfileRules.Equivalent(profile, baseValue)
-            && !await replica.HasPendingAsync(id, ct) && await replica.GetAsync(id, ct) is { } now)
+            && await replica.GetAsync(id, ct) is { } now)
         {
             var unchanged = await WrittenAsync(replica, id, now.Revision, ct);
             if (vm is not null && unchanged is ProfileWriteOutcome.Written u)

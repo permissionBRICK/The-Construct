@@ -167,7 +167,8 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
             var script = RunScript(hex, job, conflict, Prompt(status.Id, status.Profile, job, conflict), status.Automatic, AgentTimeout);
             var result = await transport.RunRemoteScriptAsync(script, AgentTimeout + TimeSpan.FromMinutes(1), ct).ConfigureAwait(false);
             var lines = AgentProfileSync.Lines(result.Stdout).ToList();
-            reached = lines.Any(l => l.Length > 0);
+            reached = lines.Any(l => l == "ALREADY" || l == "TIMEOUT" || l.StartsWith("RESOLVED\t", StringComparison.Ordinal)
+                || (l.StartsWith("NORESOLVED\t", StringComparison.Ordinal) && int.TryParse(l["NORESOLVED\t".Length..], out _)));
             (state, message) = await FinishAsync(status, store, lines, result.Code, ct).ConfigureAwait(false);
         }
         catch (AgentFailure ex)
@@ -310,7 +311,7 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
             else
               : > "$dir/$hex.started"
             fi
-            printf '%s' '{{details}}' | base64 -d > "$jobs/.$job.json.tmp" && mv -f "$jobs/.$job.json.tmp" "$jobs/$job.json" || { printf 'NORESOLVED\tno-write\n'; exit 0; }
+            printf '%s' '{{details}}' | base64 -d > "$jobs/.$job.json.tmp" && mv -f "$jobs/.$job.json.tmp" "$jobs/$job.json" || { [ '{{(automatic ? 1 : 0)}}' = 1 ] && rm -f "$dir/$hex.started"; printf 'NORESOLVED\tno-write\n'; exit 0; }
             rm -f "$jobs/$job.resolved.json"
             prompt="$(printf '%s' '{{text}}' | base64 -d)"
             prompt="${prompt//@DIR@/$jobs}"
@@ -318,7 +319,7 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
             if command -v claude >/dev/null 2>&1; then set -- env IS_SANDBOX=1 claude -p --permission-mode bypassPermissions "$prompt"
             elif command -v codex >/dev/null 2>&1; then set -- codex exec --dangerously-bypass-approvals-and-sandbox "$prompt"
             elif command -v opencode >/dev/null 2>&1; then set -- opencode run "$prompt"
-            else printf 'NOAGENT\n'; exit 0; fi
+            else [ '{{(automatic ? 1 : 0)}}' = 1 ] && rm -f "$dir/$hex.started"; printf 'NOAGENT\n'; exit 0; fi
             work="${WORKSPACE_ROOT:-/root/repos}"
             [ -d "$work" ] || work="${HOME:-/}"
             ( cd "$work" && timeout {{seconds}} "$@" ) < /dev/null > "$jobs/$job.log" 2>&1

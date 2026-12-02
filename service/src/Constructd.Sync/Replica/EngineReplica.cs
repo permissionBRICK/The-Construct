@@ -608,14 +608,16 @@ public sealed partial class EngineReplica : IDisposable
                 var close = Sealed(key, conflictId, RecordKinds.Conflict, epoch, conflictRecord.Revision, true, RecordPayload.Rewrite(null, null, origins, _supported));
                 var allOrigins = origins.Concat(RecordPayload.OriginsOf(currentPayload));
 
-                // Deleted already (or never there): closing the conflict is all there is to do.
-                if (resolved is null && profile is not { Deleted: false })
+                // Never created in the store at all: closing the conflict is all there is to do. When a tombstone exists,
+                // include it in the batch below so a concurrent recreation fails with Stale and triggers a recheck, and the
+                // local replica records the tombstone revision atomically.
+                if (resolved is null && profile is null)
                 {
                     switch (await _store.BatchAsync([close.Write], ct))
                     {
                         case BatchOutcome.Accepted closed:
                             Upsert(null, closed.Records[0], null);
-                            return new ResolveOutcome.Resolved(profile?.Revision ?? 0, conflict.ProfileId);
+                            return new ResolveOutcome.Resolved(0, conflict.ProfileId);
                         case BatchOutcome.Stale:
                             return new ResolveOutcome.AlreadyClosed();
                         case BatchOutcome.Refused refusedClose:
