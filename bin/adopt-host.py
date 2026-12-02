@@ -106,24 +106,35 @@ def answers(address, port, timeout=2):
         return False
 
 
+def solo_host(url):
+    """(host, port) for a Solo engine's *.mshome.net service URL, else None."""
+    match = re.fullmatch(r"https://([A-Za-z0-9-]+\.mshome\.net):(\d{1,5})", url, re.IGNORECASE)
+    return (match.group(1).lower(), int(match.group(2))) if match else None
+
+
 def pin_solo_host(url, root=Path("/"), gateway=default_gateway, resolve=resolve_ipv4, probe=answers):
     """The check bin/construct-solo-host.sh makes at boot, before the guest first contacts a *.mshome.net host.
 
     With WSL2 on the PC, Windows' DNS answers <host>.mshome.net with the WSL address, which the VM cannot reach;
     the default gateway is the host. When the resolved address does not answer and the gateway does, the name is
     pinned to the gateway in /etc/hosts (other lines and the file's mode kept). Returns the pinned address or None.
+    With any other URL a pin left earlier is removed.
     """
-    match = re.fullmatch(r"https://([A-Za-z0-9-]+\.mshome\.net):(\d{1,5})", url, re.IGNORECASE)
+    hosts = root / "etc/hosts"
+    match = solo_host(url)
     if not match:
+        # Another engine (or none): a pin left by an earlier Solo adoption would misroute the name; remove it.
+        if hosts.exists() and SOLO_MARK in hosts.read_text():
+            text, mode = hosts.read_text(), hosts.stat().st_mode & 0o777
+            atomic_write(hosts, "".join(line + "\n" for line in text.splitlines() if SOLO_MARK not in line).encode(), mode)
         return None
-    host, port = match.group(1).lower(), int(match.group(2))
+    host, port = match
     gw = gateway()
     if not gw:
         return None
     resolved = resolve(host)
     if resolved == gw or (resolved and probe(resolved, port)) or not probe(gw, port):
         return None
-    hosts = root / "etc/hosts"
     text, mode = (hosts.read_text(), hosts.stat().st_mode & 0o777) if hosts.exists() else ("", 0o644)
     lines = [line for line in text.splitlines() if SOLO_MARK not in line]
     lines.append("%s %s %s" % (gw, host, SOLO_MARK))
@@ -153,6 +164,28 @@ def enroll(payload, root=Path("/"), verify=None, run=subprocess.run, solo=pin_so
     url = payload["serviceUrl"]
     if not re.fullmatch(r"https://[A-Za-z0-9.-]+:7462", url):
         raise EnrollmentError("invalid service URL")
+    # Everything below may change /etc/hosts (the Solo pin, or removing a stale one) before the host is verified: a
+    # failed adoption puts the file back exactly as it was, whichever step failed.
+    hosts = root / "etc/hosts"
+    snapshot = (hosts.read_bytes(), hosts.stat().st_mode & 0o777) if hosts.exists() else None
+    try:
+        install(payload, root, verify, run, solo, say, name, url)
+    except BaseException:
+        restore_hosts(hosts, snapshot)
+        raise
+
+
+def restore_hosts(hosts, snapshot):
+    try:
+        if snapshot is None:
+            hosts.unlink(missing_ok=True)
+        elif not hosts.exists() or hosts.read_bytes() != snapshot[0] or hosts.stat().st_mode & 0o777 != snapshot[1]:
+            atomic_write(hosts, *snapshot)
+    except OSError:
+        pass
+
+
+def install(payload, root, verify, run, solo, say, name, url):
     pinned = solo(url, root)
     if pinned:
         say("The host's name answered with an unreachable address; pinned it to the gateway %s." % pinned)
@@ -180,7 +213,7 @@ def enroll(payload, root=Path("/"), verify=None, run=subprocess.run, solo=pin_so
     changes[units / "construct-idle-report.service"] = (b"[Unit]\nDescription=Construct activity heartbeat\nAfter=network-online.target\n[Service]\nType=oneshot\nUser=root\nExecStart=/usr/local/bin/construct-idle-report.sh\n", 0o644)
     changes[units / "construct-idle-report.timer"] = (b"[Unit]\nDescription=Construct activity heartbeat timer\n[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\n[Install]\nWantedBy=timers.target\n", 0o644)
     # The Solo host check again at boot and whenever a link comes up: the gateway changes when Windows restarts.
-    solo_unit = SOLO_HELPER in payload.get("files", {})
+    solo_unit = SOLO_HELPER in payload.get("files", {}) and solo_host(url) is not None
     if solo_unit:
         changes[units / "construct-solo-host.service"] = (b"[Unit]\nDescription=Pin the Solo host's engine name to the Default Switch gateway when DNS points elsewhere\n"
                                                           b"Wants=network-online.target\nAfter=network-online.target\n[Service]\nType=oneshot\n"

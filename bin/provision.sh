@@ -856,8 +856,8 @@ run_step critical "Writing configuration to ${CONFIG_FILE}" write_configuration
 #    <host>.mshome.net with the unreachable WSL address; the VM's default gateway is the
 #    host. Pinned in /etc/hosts before anything below talks to the engine, and refreshed
 #    at boot and whenever a link becomes routable (the gateway changes with a Windows
-#    restart). See bin/construct-solo-host.sh. With another service URL it only removes
-#    a pin left earlier; without one nothing is installed.
+#    restart). See bin/construct-solo-host.sh. Installed only for a *.mshome.net service
+#    URL; with any other URL (or none) a unit, hook or pin left earlier is removed.
 setup_solo_host() {
   local unit_dir="${CONSTRUCT_SYSTEMD_DIR:-/etc/systemd/system}"
   local bin_dir="${CONSTRUCT_BIN_DIR:-/usr/local/bin}"
@@ -874,10 +874,24 @@ setup_solo_host() {
   "${systemctl_bin}" enable construct-solo-host.service || return 1
   CONFIG_FILE="${CONFIG_FILE}" CONSTRUCT_SERVICE_URL="${CONSTRUCT_SERVICE_URL}" "${bin_dir}/construct-solo-host.sh"
 }
-if [[ -n "${CONSTRUCT_SERVICE_URL}" ]]; then
+retire_solo_host() {
+  local unit_dir="${CONSTRUCT_SYSTEMD_DIR:-/etc/systemd/system}"
+  local dispatcher_dir="${CONSTRUCT_NETWORKD_DISPATCHER_DIR:-/etc/networkd-dispatcher/routable.d}"
+  local systemctl_bin="${CONSTRUCT_SYSTEMCTL:-systemctl}"
+  if [[ -e "${unit_dir}/construct-solo-host.service" ]]; then
+    "${systemctl_bin}" disable construct-solo-host.service || return 1
+    rm -f -- "${unit_dir}/construct-solo-host.service" || return 1
+    "${systemctl_bin}" daemon-reload || return 1
+  fi
+  rm -f -- "${dispatcher_dir}/50-construct-solo-host" || return 1
+  # Not an mshome.net URL: the script only removes a "# construct-solo-host" pin.
+  CONFIG_FILE="${CONFIG_FILE}" CONSTRUCT_SERVICE_URL="${CONSTRUCT_SERVICE_URL:-none}" bash "${REPO_DIR}/bin/construct-solo-host.sh"
+}
+solo_url_re='^https://[A-Za-z0-9-]+\.mshome\.net(:[0-9]{1,5})?(/.*)?$'
+if [[ "${CONSTRUCT_SERVICE_URL}" =~ ${solo_url_re} ]]; then
   run_step optional "Checking the Solo host's name" setup_solo_host
-elif [[ -x "${CONSTRUCT_BIN_DIR:-/usr/local/bin}/construct-solo-host.sh" ]]; then
-  CONFIG_FILE="${CONFIG_FILE}" CONSTRUCT_SERVICE_URL="" "${CONSTRUCT_BIN_DIR:-/usr/local/bin}/construct-solo-host.sh" || true
+else
+  run_step optional "Removing the Solo host check" retire_solo_host
 fi
 
 # Swap file (/swap.img) and zswap, early so the installs below already have it.

@@ -65,13 +65,13 @@ others_kept() { [[ "$(grep -v '# construct-solo-host' "${work}/hosts")" == "${ba
 ok "script parses" bash -n "${script}"
 
 # DNS answers with WSL's address, which does not answer; the gateway does.
-reset 192.0.2.1 172.20.0.1 192.0.2.1:7462
+reset 192.0.2.1 203.0.113.20 192.0.2.1:7462
 run
 ok "WSL answer: exits 0" test $? = 0
 ok "WSL answer: pinned to the gateway" grep -qx '192.0.2.1 pc.mshome.net # construct-solo-host' "${work}/hosts"
 ok "WSL answer: every other line kept, in order" others_kept
 ok "WSL answer: mode stays 0644" test "$(stat -c %a "${work}/hosts")" = 644
-ok "WSL answer: the resolved address was probed on the service port first" test "$(head -n 1 "${work}/probes")" = 172.20.0.1:7462
+ok "WSL answer: the resolved address was probed on the service port first" test "$(head -n 1 "${work}/probes")" = 203.0.113.20:7462
 ok "WSL answer: no temporary file left" test -z "$(find "${work}" -maxdepth 1 -name '.hosts.construct.*')"
 
 # Again: the name now resolves to the gateway (the pin); nothing changes.
@@ -100,7 +100,7 @@ ok "DNS = gateway: no pin" test "$(pinned)" = 0
 ok "DNS = gateway: nothing probed" test ! -e "${work}/probes"
 
 # Neither answers: nothing changes (no guess).
-reset 192.0.2.1 172.20.0.1
+reset 192.0.2.1 203.0.113.20
 run
 ok "nothing answers: exits 0" test $? = 0
 ok "nothing answers: no pin" test "$(pinned)" = 0
@@ -111,13 +111,13 @@ run
 ok "unresolvable: pinned to the gateway" test "$(pinned)" = 1
 
 # No default gateway: a safe no-op.
-reset '' 172.20.0.1
+reset '' 203.0.113.20
 run
 ok "no gateway: exits 0" test $? = 0
 ok "no gateway: hosts unchanged" others_kept
 
 # Not an mshome.net host: never pins, and removes a pin left earlier.
-reset 192.0.2.1 172.20.0.1 192.0.2.1:443 192.0.2.1:7462
+reset 192.0.2.1 203.0.113.20 192.0.2.1:443 192.0.2.1:7462
 run 'https://engine.example:7462'
 ok "other host: no pin" test "$(pinned)" = 0
 ok "other host: nothing probed" test ! -e "${work}/probes"
@@ -132,7 +132,7 @@ run ''
 ok "no service URL: the old pin is removed too" test "$(pinned)" = 0
 
 # The URL from config.env, and the default port 443.
-reset 192.0.2.1 172.20.0.1 192.0.2.1:443
+reset 192.0.2.1 203.0.113.20 192.0.2.1:443
 printf "CONSTRUCT_SERVICE_URL='https://PC.mshome.net'\n" >"${CONFIG_FILE}"
 CONSTRUCT_SERVICE_URL='' bash "${script}" 2>/dev/null
 ok "config.env URL, port 443: pinned (lower case)" grep -qx '192.0.2.1 pc.mshome.net # construct-solo-host' "${work}/hosts"
@@ -148,7 +148,7 @@ printf '%s\n' "$*" >>"${SOLO_TEST}/systemctl.calls"
 STUB
 chmod +x "${prov}/systemctl"
 eval "$(sed -n '/^setup_solo_host() {/,/^}/p' "${repo}/bin/provision.sh")"
-reset 192.0.2.1 172.20.0.1 192.0.2.1:7462
+reset 192.0.2.1 203.0.113.20 192.0.2.1:7462
 REPO_DIR="${repo}" CONSTRUCT_SERVICE_URL="${URL}" CONSTRUCT_BIN_DIR="${prov}/bin" CONSTRUCT_SYSTEMD_DIR="${prov}/units" \
   CONSTRUCT_NETWORKD_DISPATCHER_DIR="${prov}/networkd-dispatcher/routable.d" CONSTRUCT_SYSTEMCTL="${prov}/systemctl" \
   setup_solo_host 2>/dev/null
@@ -158,6 +158,35 @@ ok "provision: unit installed" cmp -s "${repo}/systemd/construct-solo-host.servi
 ok "provision: dispatcher hook installed 0755" test "$(stat -c %a "${prov}/networkd-dispatcher/routable.d/50-construct-solo-host")" = 755
 ok "provision: unit enabled" grep -qx 'enable construct-solo-host.service' "${work}/systemctl.calls"
 ok "provision: the check ran (pinned)" test "$(pinned)" = 1
+
+# Only a *.mshome.net URL installs the check; any other URL (or none) retires it.
+eval "$(grep -m1 '^solo_url_re=' "${repo}/bin/provision.sh")"
+# shellcheck disable=SC2154 # set by the eval above
+solo_url() { [[ "$1" =~ ${solo_url_re} ]]; }
+ok "provision gate: an mshome.net URL installs the check" solo_url 'https://pc.mshome.net:7462'
+not_solo_url() { ! solo_url "$1"; }
+ok "provision gate: another engine does not" not_solo_url 'https://engine.example:7462'
+ok "provision gate: a look-alike name does not" not_solo_url 'https://pc.mshome.net.example:7462'
+ok "provision gate: no URL does not" not_solo_url ''
+eval "$(sed -n '/^retire_solo_host() {/,/^}/p' "${repo}/bin/provision.sh")"
+reset 192.0.2.1 203.0.113.20 192.0.2.1:7462
+printf '192.0.2.1 pc.mshome.net # construct-solo-host\n' >>"${work}/hosts"
+: >"${work}/systemctl.calls"
+REPO_DIR="${repo}" CONSTRUCT_SERVICE_URL='https://engine.example:7462' CONSTRUCT_SYSTEMD_DIR="${prov}/units" \
+  CONSTRUCT_NETWORKD_DISPATCHER_DIR="${prov}/networkd-dispatcher/routable.d" CONSTRUCT_SYSTEMCTL="${prov}/systemctl" \
+  retire_solo_host 2>/dev/null
+ok "retire: the step succeeds" test $? = 0
+ok "retire: unit disabled, never enabled" sh -c "grep -qx 'disable construct-solo-host.service' '${work}/systemctl.calls' && ! grep -q '^enable' '${work}/systemctl.calls'"
+ok "retire: unit removed" test ! -e "${prov}/units/construct-solo-host.service"
+ok "retire: dispatcher hook removed" test ! -e "${prov}/networkd-dispatcher/routable.d/50-construct-solo-host"
+ok "retire: the stale pin is removed" test "$(pinned)" = 0
+ok "retire: other hosts lines kept" others_kept
+: >"${work}/systemctl.calls"
+REPO_DIR="${repo}" CONSTRUCT_SERVICE_URL='' CONSTRUCT_SYSTEMD_DIR="${prov}/units" \
+  CONSTRUCT_NETWORKD_DISPATCHER_DIR="${prov}/networkd-dispatcher/routable.d" CONSTRUCT_SYSTEMCTL="${prov}/systemctl" \
+  retire_solo_host 2>/dev/null
+ok "retire without a URL or anything installed: succeeds" test $? = 0
+ok "retire without anything installed: no systemctl" test ! -s "${work}/systemctl.calls"
 ok "the unit runs the installed script" grep -qx 'ExecStart=/usr/local/bin/construct-solo-host.sh' "${repo}/systemd/construct-solo-host.service"
 ok "the dispatcher hook parses" sh -n "${repo}/systemd/networkd-dispatcher/50-construct-solo-host"
 

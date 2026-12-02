@@ -113,7 +113,7 @@ class SoloHostPinTests(unittest.TestCase):
         self.hosts.chmod(0o644)
         self.probed = []
 
-    def pin(self, url=None, gw="192.0.2.1", dns="172.20.0.1", answering=("192.0.2.1", 7462)):
+    def pin(self, url=None, gw="192.0.2.1", dns="203.0.113.20", answering=("192.0.2.1", 7462)):
         def probe(address, port):
             self.probed.append((address, port))
             return (address, port) in [answering] if answering else False
@@ -123,7 +123,7 @@ class SoloHostPinTests(unittest.TestCase):
         self.assertEqual(self.pin(), "192.0.2.1")
         self.assertEqual(self.hosts.read_text(), self.BASE + "192.0.2.1 pc.mshome.net # construct-solo-host\n")
         self.assertEqual(self.hosts.stat().st_mode & 0o777, 0o644)
-        self.assertEqual(self.probed[0], ("172.20.0.1", 7462))
+        self.assertEqual(self.probed[0], ("203.0.113.20", 7462))
         # A new gateway (Windows restarted) replaces the pin; still one.
         self.assertEqual(self.pin(gw="192.0.2.129", dns="192.0.2.1", answering=("192.0.2.129", 7462)), "192.0.2.129")
         self.assertEqual(self.hosts.read_text(), self.BASE + "192.0.2.129 pc.mshome.net # construct-solo-host\n")
@@ -147,20 +147,28 @@ class SoloHostPinTests(unittest.TestCase):
         Out.stdout = ""
         self.assertIsNone(adopt.default_gateway(run=lambda *a, **k: Out()))
 
-    def test_enroll_pins_before_contacting_the_host_and_installs_the_boot_check(self):
+    def prepare(self, url=None):
         for directory in ["etc/construct", "etc/systemd/system", "usr/local/bin", "etc/networkd-dispatcher"]:
             (self.root / directory).mkdir(parents=True, exist_ok=True)
         (self.root / "etc/machine-id").write_text("a" * 32)
         (self.root / "etc/construct/config.env").write_text("T3CODE='true'\n")
-        order, said, calls = [], [], []
-        payload = dict(name="agent-vm", owner="PC\\alice", machineId="a" * 32, serviceUrl=self.URL, publicHost="pc", sshPort=2201,
-                       certificate="certificate fixture", vmToken="secret fixture",
-                       files={"construct": "#!/bin/sh\n", "construct-solo-host.sh": "#!/bin/sh\n"})
-        def solo(url, root):
-            order.append("pin")
-            return adopt.pin_solo_host(url, root, gateway=lambda: "192.0.2.1", resolve=lambda h: "172.20.0.1",
+        return dict(name="agent-vm", owner="PC\\alice", machineId="a" * 32, serviceUrl=url or self.URL, publicHost="pc", sshPort=2201,
+                    certificate="certificate fixture", vmToken="secret fixture",
+                    files={"construct": "#!/bin/sh\n", "construct-solo-host.sh": "#!/bin/sh\n"})
+
+    def solo(self, order=None):
+        def pin(url, root):
+            if order is not None:
+                order.append("pin")
+            return adopt.pin_solo_host(url, root, gateway=lambda: "192.0.2.1", resolve=lambda h: "203.0.113.20",
                                        probe=lambda a, p: a == "192.0.2.1")
-        adopt.enroll(payload, self.root, verify=lambda _: order.append("verify"), run=lambda args, **k: calls.append(args), solo=solo, say=said.append)
+        return pin
+
+    def test_enroll_pins_before_contacting_the_host_and_installs_the_boot_check(self):
+        payload = self.prepare()
+        order, said, calls = [], [], []
+        adopt.enroll(payload, self.root, verify=lambda _: order.append("verify"), run=lambda args, **k: calls.append(args),
+                     solo=self.solo(order), say=said.append)
         self.assertEqual(order, ["pin", "verify"])
         self.assertIn("192.0.2.1 pc.mshome.net # construct-solo-host", self.hosts.read_text())
         self.assertEqual(len(said), 1)
@@ -170,6 +178,49 @@ class SoloHostPinTests(unittest.TestCase):
         hook = self.root / "etc/networkd-dispatcher/routable.d/50-construct-solo-host"
         self.assertEqual(hook.stat().st_mode & 0o777, 0o755)
         self.assertIn(["systemctl", "enable", "construct-solo-host.service"], calls)
+
+    def test_failed_host_verification_after_the_pin_restores_hosts(self):
+        payload = self.prepare()
+        self.hosts.chmod(0o640)
+        def verify(_):
+            self.assertIn("# construct-solo-host", self.hosts.read_text())
+            raise adopt.EnrollmentError("host returned a different VM identity")
+        with self.assertRaises(adopt.EnrollmentError):
+            adopt.enroll(payload, self.root, verify=verify, run=lambda args, **k: None, solo=self.solo())
+        self.assertEqual(self.hosts.read_text(), self.BASE)
+        self.assertEqual(self.hosts.stat().st_mode & 0o777, 0o640)
+        self.assertFalse((self.root / "etc/systemd/system/construct-solo-host.service").exists())
+
+    def test_failed_systemctl_after_the_pin_restores_hosts(self):
+        payload = self.prepare()
+        def fail(args, **kwargs):
+            if args[:2] == ["systemctl", "enable"]:
+                raise subprocess.CalledProcessError(1, args)
+        with self.assertRaises(subprocess.CalledProcessError):
+            adopt.enroll(payload, self.root, verify=lambda _: None, run=fail, solo=self.solo())
+        self.assertEqual(self.hosts.read_text(), self.BASE)
+        self.assertFalse((self.root / "etc/systemd/system/construct-solo-host.service").exists())
+        self.assertFalse((self.root / "etc/networkd-dispatcher/routable.d/50-construct-solo-host").exists())
+
+    def test_other_engine_installs_no_solo_unit_and_drops_a_stale_pin(self):
+        payload = self.prepare("https://engine-host:7462")
+        self.hosts.write_text(self.BASE + "192.0.2.1 pc.mshome.net # construct-solo-host\n")
+        calls = []
+        adopt.enroll(payload, self.root, verify=lambda _: None, run=lambda args, **k: calls.append(args))
+        self.assertEqual(self.hosts.read_text(), self.BASE)
+        self.assertFalse((self.root / "etc/systemd/system/construct-solo-host.service").exists())
+        self.assertFalse((self.root / "etc/networkd-dispatcher/routable.d/50-construct-solo-host").exists())
+        self.assertNotIn(["systemctl", "enable", "construct-solo-host.service"], calls)
+
+    def test_failed_adoption_puts_back_a_stale_pin_it_removed(self):
+        payload = self.prepare("https://engine-host:7462")
+        pinned = self.BASE + "192.0.2.1 pc.mshome.net # construct-solo-host\n"
+        self.hosts.write_text(pinned)
+        def verify(_):
+            raise adopt.EnrollmentError("host returned a different VM identity")
+        with self.assertRaises(adopt.EnrollmentError):
+            adopt.enroll(payload, self.root, verify=verify, run=lambda args, **k: None)
+        self.assertEqual(self.hosts.read_text(), pinned)
 
 
 if __name__ == "__main__":
