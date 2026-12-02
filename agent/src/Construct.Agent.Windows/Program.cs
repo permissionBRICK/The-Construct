@@ -172,7 +172,10 @@ internal static class Program
         Application.ThreadException += (_, e) => Log(e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => { if (e.ExceptionObject is Exception ex) Log(ex); };
         var origin = new Uri(host.BaseUrl);
-        using var tray = new TrayShell(host.Agent, host.Device, origin, host.Token, Path.Combine(defaults.DataDirectory, "webview2"), Log);
+        var upgradeService = host.Upgrade;
+        var agent = host.Agent;
+        using var tray = new TrayShell(agent, host.Device, origin, host.Token, Path.Combine(defaults.DataDirectory, "webview2"), Log,
+            settled: () => agent.Device() is { Registered: true, RecoveryUnconfirmed: false } && !upgradeService.InProgress);
         host.Device.Shell = tray;
         // The tray icon's place is chosen once, on the first start from app\: the place an older install had, or the
         // taskbar; after that it stays wherever the user puts it (Windows keeps it per path, and app\ never changes).

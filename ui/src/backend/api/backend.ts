@@ -212,6 +212,8 @@ export class ApiBackend implements Backend {
   private upgradeItems: Map<string, Upgrade['items'][number]> | null = null;
   /** A new recovery code is being asked for (a reload before the user confirmed the last one); one at a time. */
   private issuing = false;
+  /** A code reissue held back while this page was hidden (see deferWhileHidden); run once it shows. */
+  private hiddenReissue: (() => void) | null = null;
   /** The issue of the code on screen; the confirm names it, so a code replaced since is never confirmed. */
   private codeIssue = 0;
   private writersTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1014,10 +1016,43 @@ export class ApiBackend implements Backend {
     return true;
   }
 
+  /** True while this page is hidden: a pre-warmed tray pop-out, or a window in the background. A new code would
+      silently replace the one another (visible) window shows, so the reissue waits until this page shows, and then
+      runs only if a code is still needed. */
+  private deferWhileHidden(again: () => void): boolean {
+    if (typeof document === 'undefined' || !document.hidden) return false;
+    if (!this.hiddenReissue) {
+      const onVisible = () => {
+        if (document.hidden) return;
+        document.removeEventListener('visibilitychange', onVisible);
+        const run = this.hiddenReissue;
+        this.hiddenReissue = null;
+        run?.();
+      };
+      document.addEventListener('visibilitychange', onVisible);
+    }
+    this.hiddenReissue = again;
+    return true;
+  }
+
+  /** The first run's reissue once a hidden page shows: only while the setup is still unconfirmed and no code is on screen. */
+  private async reissueFirstRunIfNeeded() {
+    const fr = this.s.firstRun;
+    if (fr && (fr.busy || (fr.step === 'code' && fr.code))) return;
+    try {
+      const st = await ok(this.agent.GET('/api/state'));
+      if (!st.device.registered || !st.device.recoveryUnconfirmed) return;
+      await this.reissueFirstRunCode(st.device.account ?? null);
+    } catch (e) {
+      if (this.s.firstRun) this.emit({ firstRun: { ...this.s.firstRun, problem: errText(e) } });
+    }
+  }
+
   /** The recovery step after a reload: set up already but the code never confirmed. A new code replaces it; the old one
       stops working. Nothing happens before the setup (the device-name form runs it). */
   private async reissueUpgradeCode() {
     if (this.issuing) return;
+    if (this.deferWhileHidden(() => void this.reissueUpgradeCode())) return;
     this.issuing = true;
     try {
       const st = await ok(this.agent.GET('/api/state'));
@@ -1038,6 +1073,7 @@ export class ApiBackend implements Backend {
   /** The first run's code after a reload, as above. */
   private async reissueFirstRunCode(account: string | null) {
     if (this.issuing) return;
+    if (this.deferWhileHidden(() => void this.reissueFirstRunIfNeeded())) return;
     this.issuing = true;
     const base = { step: 'code' as const, localAddress: null, thisPc: null, restart: null, pairing: null, account };
     this.emit({ firstRun: { ...base, busy: true, problem: null, code: null } });

@@ -116,6 +116,12 @@ public sealed class UpgradeService
     }
 
     /// <summary>
+    /// True while the one-time upgrade has started and is not finished: its dialog, not the normal screens, is what the
+    /// windows show (cheap: reads bridge.json only).
+    /// </summary>
+    public bool InProgress => Bridge.Read() is { HasStarted: true } bridge && bridge.Stage is not (BridgeState.Converted or BridgeState.Fresh);
+
+    /// <summary>
     /// True when this device was installed fresh on the new Construct rather than upgrading from an old client:
     /// either explicitly marked <see cref="BridgeState.Fresh"/> (by fresh setup or first registration), or already
     /// registered while <c>bridge.json</c> has never started an upgrade. In the real upgrade wizard the engine step

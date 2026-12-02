@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
@@ -202,6 +203,8 @@ internal sealed class AgentWindow : Form
         try
         {
             await _web.EnsureCoreWebView2Async(await _runtime.EnvironmentAsync());
+            // Before the page loads: a pre-warmed surface starts hidden.
+            SyncVisibility();
             var core = _web.CoreWebView2;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = false;
@@ -303,6 +306,38 @@ internal sealed class AgentWindow : Form
         if (!Uri.TryCreate(link, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || Own(link)) return;
         try { using var _ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); }
         catch (Exception ex) { _log(ex); }
+    }
+
+    /// <summary>
+    /// The WinForms control keeps its controller to itself; it is the one field of that type. Null if a later WebView2
+    /// package changes that (the visibility then follows the control's own handling only).
+    /// </summary>
+    private static readonly FieldInfo? ControllerField = typeof(WebView2)
+        .GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+        .FirstOrDefault(f => f.FieldType == typeof(CoreWebView2Controller));
+
+    /// <summary>
+    /// Tells WebView2 whether this surface shows, so the page's <c>document.hidden</c> is true while the form is hidden.
+    /// A pre-warmed pop-out (never shown yet) otherwise counts as visible: its page took a new recovery code while the
+    /// window showed the one it just issued.
+    /// </summary>
+    private void SyncVisibility()
+    {
+        if (_web.IsDisposed || Broken) return;
+        try
+        {
+            if (ControllerField?.GetValue(_web) is CoreWebView2Controller controller && controller.IsVisible != Visible) controller.IsVisible = Visible;
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or COMException)
+        {
+            _log(ex);
+        }
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        SyncVisibility();
     }
 
     public void Shutdown()
