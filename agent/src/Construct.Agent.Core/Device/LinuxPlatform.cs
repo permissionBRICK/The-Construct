@@ -72,20 +72,7 @@ public sealed class LinuxPlatform : IDevicePlatform, IAgentLauncher
     /// </summary>
     public async Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct)
     {
-        var desktop = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
-        if (!desktop || Find("zenity") is not { } zenity) throw NotAvailable.Feature("A save dialog (zenity)");
-        var start = new ProcessStartInfo(zenity) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
-        start.ArgumentList.Add("--file-selection");
-        start.ArgumentList.Add("--save");
-        start.ArgumentList.Add("--confirm-overwrite");
-        start.ArgumentList.Add("--filename=" + Path.Combine(DownloadsFolder(), suggestedName));
-        if (extension is not null) start.ArgumentList.Add($"--file-filter={filterLabel ?? extension.ToUpperInvariant()} | *.{extension}");
-        using var process = Process.Start(start) ?? throw NotAvailable.Feature("A save dialog (zenity)");
-        using var closeOnCancel = ct.Register(() => { try { process.Kill(); } catch (InvalidOperationException) { } });
-        var chosen = (await process.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false)).Trim('\n', '\r');
-        await process.WaitForExitAsync(ct).ConfigureAwait(false);
-        if (process.ExitCode == 1) return SaveFileResult.Cancel;
-        if (process.ExitCode != 0 || chosen.Length == 0) throw NotAvailable.Feature("A save dialog (zenity)");
+        if (await PickSavePathAsync(suggestedName, filterLabel, extension, ct).ConfigureAwait(false) is not { } chosen) return SaveFileResult.Cancel;
         try
         {
             await File.WriteAllTextAsync(chosen, content, new System.Text.UTF8Encoding(false), ct).ConfigureAwait(false);
@@ -96,6 +83,30 @@ public sealed class LinuxPlatform : IDevicePlatform, IAgentLauncher
         }
 
         return SaveFileResult.At(chosen);
+    }
+
+    public Task<string?> PickSavePathAsync(string suggestedName, string? filterLabel, string? extension, CancellationToken ct) =>
+        ZenityAsync(["--save", "--confirm-overwrite", "--filename=" + Path.Combine(DownloadsFolder(), suggestedName)], filterLabel, extension, "A save dialog (zenity)", ct);
+
+    /// <summary><c>zenity --file-selection</c> for an existing file; exit 1 is the user's cancel.</summary>
+    public Task<string?> PickOpenPathAsync(string? filterLabel, string? extension, CancellationToken ct) =>
+        ZenityAsync(["--filename=" + DownloadsFolder() + Path.DirectorySeparatorChar], filterLabel, extension, "An open dialog (zenity)", ct);
+
+    private async Task<string?> ZenityAsync(IEnumerable<string> arguments, string? filterLabel, string? extension, string feature, CancellationToken ct)
+    {
+        var desktop = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
+        if (!desktop || Find("zenity") is not { } zenity) throw NotAvailable.Feature(feature);
+        var start = new ProcessStartInfo(zenity) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        start.ArgumentList.Add("--file-selection");
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        if (extension is not null) start.ArgumentList.Add($"--file-filter={filterLabel ?? extension.ToUpperInvariant()} | *.{extension}");
+        using var process = Process.Start(start) ?? throw NotAvailable.Feature(feature);
+        using var closeOnCancel = ct.Register(() => { try { process.Kill(); } catch (InvalidOperationException) { } });
+        var chosen = (await process.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false)).Trim('\n', '\r');
+        await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        if (process.ExitCode == 1) return null;
+        if (process.ExitCode != 0 || chosen.Length == 0) throw NotAvailable.Feature(feature);
+        return chosen;
     }
 
     /// <summary><c>XDG_DOWNLOAD_DIR</c>'s usual place, <c>~/Downloads</c>, when it is there; else the home.</summary>

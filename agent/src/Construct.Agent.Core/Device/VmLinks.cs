@@ -418,7 +418,7 @@ public sealed class VmLinks : IAsyncDisposable
             await current.DisposeAsync().ConfigureAwait(false);
         }
 
-        _capture ??= new SharedAudioCapture(microphone);
+        _capture ??= new SharedAudioCapture(microphone, selectDevice: () => _settings.Read().MicDevice);
         var audio = new AudioSession(link.Transport, _processes, _audioServers, _capture, _ => Changed());
         link.MicError = null;
         if (await audio.EnableAsync(ct).ConfigureAwait(false)) link.Audio = audio;

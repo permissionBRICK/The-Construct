@@ -124,7 +124,8 @@ public static class AgentVaultRoutes
         api.MapPost("/engines/{engine}/vms/{vm}/jobs", async (DeviceAgent agent, string engine, string vm, [FromBody] JsonObject body, CancellationToken ct) =>
                 Answer(await agent.StartVmJobAsync(engine, vm, body, ct)))
             .WithTags("agent").WithName("StartVmJobWithCredentials").Produces<JobStartedWithCredentials>(StatusCodes.Status202Accepted)
-            .WithDescription("The engine's POST /vms/{name}/jobs. Credentials go with a provision or a reinstall." + WithCredentials);
+            .WithDescription("The engine's POST /vms/{name}/jobs. Credentials go with a provision or a reinstall. A reinstall with backupMode existing gets the named " +
+                "backup's key in secrets.backupKey, unwrapped here with the account's backup key (409 backup-key-not-held when none opens it)." + WithCredentials);
         api.MapPost("/engines/{engine}/vms", async (DeviceAgent agent, string engine, [FromBody] JsonObject body, CancellationToken ct) =>
                 Answer(await agent.CreateVmAsync(engine, body, ct)))
             .WithTags("agent").WithName("CreateVmWithCredentials").Produces<JobStartedWithCredentials>(StatusCodes.Status202Accepted)

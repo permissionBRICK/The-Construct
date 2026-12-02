@@ -26,7 +26,29 @@ public sealed partial class DeviceAgent
         var found = GitCloneCredentialSet.None;
         if (Kind(body) is "provision" or "reinstall" && !Carries(body))
             found = await ForVmAsync(entry, vm, Projects(body["desired"]), ct).ConfigureAwait(false);
+        body = await WithExistingBackupKeyAsync(entry, vm, body, ct).ConfigureAwait(false);
         return await ForwardAsync(entry, $"api/v1/vms/{Uri.EscapeDataString(vm)}/jobs", With(body, found), found, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A reinstall that restores a stored backup (<c>backupMode: existing</c>) needs that backup's key <c>E</c>: unwrapped
+    /// here with the account's <c>B</c> as for a restore, and handed only to the job in its secrets. A body that already
+    /// carries <c>secrets.backupKey</c>, or any other job, goes as it is.
+    /// </summary>
+    private async Task<JsonObject> WithExistingBackupKeyAsync(EngineEntry entry, string vm, JsonObject body, CancellationToken ct)
+    {
+        if (Kind(body) != "reinstall" || body["backupMode"] is not JsonValue mode || !mode.TryGetValue<string>(out var m) || m != "existing") return body;
+        if (body["secrets"] is JsonObject given && given["backupKey"] is not null) return body;
+        if (body["backupId"] is not JsonValue idValue || !idValue.TryGetValue<string>(out var backupId) || !BackupFileFormat.IsBackupId(backupId))
+            throw new AgentFailure(400, "invalid-request", "A reinstall from a stored backup names it in backupId (32 lowercase hex digits).");
+        var keysFile = await EngineSendAsync(entry, HttpMethod.Get,
+                $"api/v1/vms/{Uri.EscapeDataString(vm)}/backups/{backupId}/keys", null, ct).ConfigureAwait(false)
+            ?? throw new AgentFailure(404, "not-found", "The backup has no keys file.");
+        var backupKey = await UnwrapBackupKeyAsync(keysFile.ToJsonString(), backupId, ct).ConfigureAwait(false);
+        var copy = (JsonObject)body.DeepClone();
+        if (copy["secrets"] is not JsonObject secrets) copy["secrets"] = secrets = new JsonObject();
+        secrets["backupKey"] = backupKey;
+        return copy;
     }
 
     /// <summary><c>POST /vms</c>: a create with settings provisions the new VM, which is the caller's own; credentials for its profiles.</summary>

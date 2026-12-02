@@ -28,7 +28,7 @@ public sealed class FakePlatform : IDevicePlatform, IAgentLauncher, IDisposable
 
     public IToastRaiser? Notifications { get; init; }
 
-    public IAudioCapture? Microphone { get; init; }
+    public IAudioCapture? Microphone { get; set; }
 
     public IShareMapper? Shares { get; init; }
 
@@ -75,6 +75,26 @@ public sealed class FakePlatform : IDevicePlatform, IAgentLauncher, IDisposable
         if (SaveDialog(suggestedName) is not { } path) return Task.FromResult(SaveFileResult.Cancel);
         Saved.Enqueue((suggestedName, content, filterLabel, extension, path));
         return Task.FromResult(SaveFileResult.At(path));
+    }
+
+    public Task<string?> PickSavePathAsync(string suggestedName, string? filterLabel, string? extension, CancellationToken ct)
+    {
+        if (SaveDialog is null) return Task.FromException<string?>(NotAvailable.Feature("A save dialog"));
+        Picked.Enqueue(("save:" + suggestedName, filterLabel, extension));
+        return Task.FromResult(SaveDialog(suggestedName));
+    }
+
+    /// <summary>What the open dialog does: null (the default) has none (not available); else it answers the chosen path, or null for a cancel.</summary>
+    public Func<string?>? OpenDialog { get; set; }
+
+    /// <summary>Each save and open dialog shown: <c>save:&lt;suggested name&gt;</c> or <c>open</c>, with its filter.</summary>
+    public ConcurrentQueue<(string Dialog, string? FilterLabel, string? Extension)> Picked { get; } = new();
+
+    public Task<string?> PickOpenPathAsync(string? filterLabel, string? extension, CancellationToken ct)
+    {
+        if (OpenDialog is null) return Task.FromException<string?>(NotAvailable.Feature("An open dialog"));
+        Picked.Enqueue(("open", filterLabel, extension));
+        return Task.FromResult(OpenDialog());
     }
 
     /// <summary>Construct's patched T3 Code desktop app is installed here.</summary>
