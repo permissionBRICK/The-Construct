@@ -5523,6 +5523,7 @@ export interface components {
             t3CodePatched?: null | string;
             t3CodeAutoApprove?: null | string;
             t3CodeHttps?: null | string;
+            t3CodeProxyUrl?: null | string;
             dockerRegistryMirrors?: null | string;
             externalHost?: null | string;
             /** Format: int32 */
@@ -6210,6 +6211,7 @@ export interface components {
             /** Format: date-time */
             updatedAt: null | string;
             updatedBy: null | string;
+            t3CodeProxyUrlApplied?: null | boolean;
         };
         VmIdentityResponse: {
             vmName: string;
