@@ -144,8 +144,9 @@ public sealed class AgentProfileSync : IAsyncDisposable
                     updated += await SyncVmAsync(view, vm, errors, ct).ConfigureAwait(false);
                     synced++;
                 }
-                catch (AgentFailure ex)
+                catch (Exception ex) when (ex is AgentFailure or IOException or TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception)
                 {
+                    // One VM that cannot be read does not stop the others.
                     errors.Add($"{vm.Vm}: {ex.Message}");
                 }
             }
@@ -214,31 +215,40 @@ public sealed class AgentProfileSync : IAsyncDisposable
                 }
 
                 var body = new JsonObject { ["profile"] = profile, ["baseRevision"] = entry.Revision };
-                if (await SubmitAsync(store, vm, entry, HttpMethod.Put, "profiles/" + Uri.EscapeDataString(entry.Name), body, errors, ct).ConfigureAwait(false) is { } write)
+                var sent = await SubmitAsync(store, vm, entry, HttpMethod.Put, "profiles/" + Uri.EscapeDataString(entry.Name), body, errors, ct).ConfigureAwait(false);
+                if (sent.Write is { } write)
                 {
                     writes.Add(write);
                     updated++;
                 }
 
+                // Not taken: the edit stays unsettled, so nothing overwrites it and the next pass sends it again.
                 handled.Add(entry.Name);
-                seen[entry.Name] = new SeenProfile(entry.Revision, entry.Fingerprint);
+                if (sent.Taken) seen[entry.Name] = new SeenProfile(entry.Revision, entry.Fingerprint);
             }
             else if (entry.Marker)
             {
                 // `construct project delete` could not reach the engine: the marker is the deletion.
                 var path = "profiles/" + Uri.EscapeDataString(entry.Name) + (entry.Revision is { } r ? "?baseRevision=" + r : "");
+                var taken = true;
                 if (await store.GetAsync(entry.Name, ct).ConfigureAwait(false) is null)
                 {
-                    writes.Add(new VmProfileWrite(entry.Name, entry.Fingerprint, entry.Revision ?? 0, null));
+                    writes.Add(new VmProfileWrite(entry.Name, entry.Fingerprint, store.Tombstones.GetValueOrDefault(entry.Name, entry.Revision ?? 0), null));
                 }
-                else if (await SubmitAsync(store, vm, entry, HttpMethod.Delete, path, null, errors, ct).ConfigureAwait(false) is { } write)
+                else
                 {
-                    writes.Add(write);
-                    updated++;
+                    var sent = await SubmitAsync(store, vm, entry, HttpMethod.Delete, path, null, errors, ct).ConfigureAwait(false);
+                    taken = sent.Taken;
+                    if (sent.Write is { } write)
+                    {
+                        writes.Add(write);
+                        updated++;
+                    }
                 }
 
+                // Not taken: the marker stays, nothing restores the file, and the next pass sends the deletion again.
                 handled.Add(entry.Name);
-                seen[entry.Name] = new SeenProfile(entry.Revision, entry.Fingerprint);
+                if (taken) seen[entry.Name] = new SeenProfile(entry.Revision, entry.Fingerprint);
             }
             else
             {
@@ -266,16 +276,15 @@ public sealed class AgentProfileSync : IAsyncDisposable
         }
 
         // A profile deleted elsewhere: removed from the folder, only when the VM still holds what this device last saw there
-        // and the store's engine says it is gone (an empty list is never taken as "everything deleted").
-        if (store.Names.Count > 0)
+        // and the store's engine lists its tombstone at a revision after the VM's (the last profile of all included; a
+        // name merely missing from the list is never taken as deleted).
+        foreach (var entry in read.Entries)
         {
-            foreach (var entry in read.Entries)
-            {
-                if (entry.File is null || !settled.Contains(entry.Name) || store.Names.Contains(entry.Name) || store.Conflicted.Contains(entry.Name)) continue;
-                if (!seen.TryGetValue(entry.Name, out var known) || known.Fingerprint != entry.Fingerprint) continue;
-                if (await store.GetAsync(entry.Name, ct).ConfigureAwait(false) is not null) continue;
-                writes.Add(new VmProfileWrite(entry.Name, entry.Fingerprint, entry.Revision ?? 0, null));
-            }
+            if (entry.File is null || !settled.Contains(entry.Name) || store.Names.Contains(entry.Name) || store.Conflicted.Contains(entry.Name)) continue;
+            if (!store.Tombstones.TryGetValue(entry.Name, out var deletedAt) || deletedAt <= (entry.Revision ?? 0)) continue;
+            if (!seen.TryGetValue(entry.Name, out var known) || known.Fingerprint != entry.Fingerprint) continue;
+            if (await store.GetAsync(entry.Name, ct).ConfigureAwait(false) is not null) continue;
+            writes.Add(new VmProfileWrite(entry.Name, entry.Fingerprint, deletedAt, null));
         }
 
         // Names the VM no longer has at all are forgotten, so a later file is compared with the store again.
@@ -304,10 +313,14 @@ public sealed class AgentProfileSync : IAsyncDisposable
     }
 
     /// <summary>
-    /// A VM edit sent to the store's engine; the guarded write of its answer (null when there is nothing to write: a
-    /// conflict, an edit queued at the engine, a refusal).
+    /// What became of a VM edit sent to the store's engine. <paramref name="Taken"/>: the engine took it (written, queued
+    /// or held in a conflict); otherwise it failed (refused, the engine or its store not reachable, an answer not
+    /// understood) and stays the VM's edit, sent again at the next pass. <paramref name="Write"/>: the guarded write of
+    /// a written answer into the folder.
     /// </summary>
-    private async Task<VmProfileWrite?> SubmitAsync(StoreView store, RunningVm vm, VmProfileEntry entry, HttpMethod method, string path, JsonObject? body,
+    private sealed record Submission(bool Taken, VmProfileWrite? Write);
+
+    private async Task<Submission> SubmitAsync(StoreView store, RunningVm vm, VmProfileEntry entry, HttpMethod method, string path, JsonObject? body,
         List<string> errors, CancellationToken ct)
     {
         JsonNode? answer;
@@ -315,23 +328,30 @@ public sealed class AgentProfileSync : IAsyncDisposable
         {
             answer = await _engines.SendAsync(store.Id, method, path, body, ct).ConfigureAwait(false);
         }
-        catch (AgentFailure ex)
+        catch (Exception ex) when (ex is AgentFailure or HttpRequestException or IOException or JsonException or InvalidOperationException)
         {
-            errors.Add($"{vm.Vm}: {entry.Name} was not taken: {ex.Message}");
-            return null;
+            errors.Add($"{vm.Vm}: {entry.Name} was not taken; it is sent again at the next sync: {ex.Message}");
+            return new Submission(false, null);
         }
 
         store.Forget(entry.Name);
-        var status = answer?["status"]?.GetValue<string>();
+        var status = answer?["status"] is JsonValue s && s.TryGetValue<string>(out var text) ? text : null;
         if (status == "conflict")
         {
             store.Conflicted.Add(entry.Name);
-            return null;
+            return new Submission(true, null);
         }
 
-        if (status != "written" || answer?["revision"] is not JsonValue revision || !revision.TryGetValue<long>(out var at)) return null;
-        var file = answer["file"] is JsonValue f && f.TryGetValue<string>(out var text) ? Encoding.UTF8.GetBytes(text) : null;
-        return new VmProfileWrite(entry.Name, entry.Fingerprint, at, file);
+        if (status == "queued") return new Submission(true, null);
+        var revision = answer?["revision"] as JsonValue;
+        if (status == "written" && revision is not null && revision.TryGetValue<long>(out var at))
+        {
+            var file = answer!["file"] is JsonValue f && f.TryGetValue<string>(out var content) ? Encoding.UTF8.GetBytes(content) : null;
+            return new Submission(true, new VmProfileWrite(entry.Name, entry.Fingerprint, at, file));
+        }
+
+        errors.Add($"{vm.Vm}: {entry.Name} was not taken (the engine answered '{status}'); it is sent again at the next sync.");
+        return new Submission(false, null);
     }
 
     internal static IEnumerable<string> Lines(string output) => output.Split('\n').Select(l => l.TrimEnd('\r'));
@@ -367,10 +387,24 @@ public sealed class AgentProfileSync : IAsyncDisposable
 
         public HashSet<string> Conflicted { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>The profiles the store deleted, at the revision of their deletion (the engine's tombstones).</summary>
+        public Dictionary<string, long> Tombstones { get; } = new(StringComparer.Ordinal);
+
         public async Task LoadAsync(CancellationToken ct)
         {
-            foreach (var item in (await engines.GetAsync(Id, "profiles", ct).ConfigureAwait(false) as JsonArray ?? []).OfType<JsonObject>())
-                if (item["name"]?.GetValue<string>() is { } name && VmProfileFolder.SafeName(name)) Names.Add(name);
+            foreach (var item in (await engines.GetAsync(Id, "profiles?includeDeleted=true", ct).ConfigureAwait(false) as JsonArray ?? []).OfType<JsonObject>())
+            {
+                if (item["name"]?.GetValue<string>() is not { } name || !VmProfileFolder.SafeName(name)) continue;
+                if (item["deleted"] is JsonValue d && d.TryGetValue<bool>(out var deleted) && deleted)
+                {
+                    if (item["revision"] is JsonValue r && r.TryGetValue<long>(out var revision)) Tombstones[name] = revision;
+                }
+                else
+                {
+                    Names.Add(name);
+                }
+            }
+
             foreach (var conflict in (await engines.GetAsync(Id, "profile-conflicts", ct).ConfigureAwait(false) as JsonArray ?? []).OfType<JsonObject>())
                 if (conflict["profile"]?.GetValue<string>() is { } profile) Conflicted.Add(profile);
         }

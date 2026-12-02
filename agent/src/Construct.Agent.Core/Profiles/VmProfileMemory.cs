@@ -74,6 +74,15 @@ public sealed class VmProfileMemory
         }
     }
 
+    /// <summary>Forgets an automatic dispatch that never reached a VM, so the next pass tries again.</summary>
+    public void UnmarkDispatched(string conflictId)
+    {
+        lock (_lock)
+        {
+            if (Load().Dispatched.Remove(conflictId)) Save();
+        }
+    }
+
     private Content Load()
     {
         if (_content is not null) return _content;

@@ -37,11 +37,11 @@ public sealed class ProfileSyncTests : IDisposable
 
     private FolderVm Vm(string engine, string name) => _vms.GetOrAdd(VmLinks.Key(engine, name), _ => new FolderVm(Path.Combine(_root, engine + "-" + name)));
 
-    private AgentProfileSync Sync(bool auto = false, bool syncAfterResolve = false)
+    private AgentProfileSync Sync(bool auto = false, bool syncAfterResolve = false, string data = "agent")
     {
         var sync = new AgentProfileSync(_engines, () => _vms.Keys.Order(StringComparer.Ordinal).Select(k => new RunningVm(k.Split('/')[0], k.Split('/')[1])).ToArray(),
             (engine, vm) => _vms.TryGetValue(VmLinks.Key(engine, vm), out var folder) ? folder.Transport : throw new AgentFailure(409, "vm-not-running", "The VM is not running."),
-            Path.Combine(_root, "agent"), TimeProvider.System) { AutoDispatch = auto };
+            Path.Combine(_root, data), TimeProvider.System) { AutoDispatch = auto };
         sync.Dispatch.AgentTimeout = TimeSpan.FromSeconds(20);
         sync.Dispatch.SyncAfterResolve = syncAfterResolve;
         return sync;
@@ -157,6 +157,113 @@ public sealed class ProfileSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task An_edit_the_store_did_not_take_is_never_overwritten_and_is_sent_again()
+    {
+        var vm = Vm("remote", "lab-vm");
+        _engines.Put("web", Web);
+        await using var sync = Sync();
+        await sync.SyncAsync(full: false, default);
+        var webRev = vm.Rev("web");
+
+        // The VM edits web while the store's engine cannot take it.
+        vm.Write("web.json", Web.Replace("\"20\"", "\"22\""));
+        _engines.Failing.Add("web");
+        var first = await sync.SyncAsync(full: false, default);
+        Assert.Contains(first.Errors, e => e.Contains("web was not taken", StringComparison.Ordinal));
+        var second = await sync.SyncAsync(full: false, default);
+        Assert.Contains(second.Errors, e => e.Contains("web was not taken", StringComparison.Ordinal));
+
+        // Neither pass wrote the store's older content over the edit.
+        Assert.Equal("22", vm.Profile("web")!["sdks"]!["node"]!.GetValue<string>());
+        Assert.Equal(webRev, vm.Rev("web"));
+        Assert.Equal("20", _engines.Profile("web")!["sdks"]!["node"]!.GetValue<string>());
+        Assert.Equal(2, _engines.Calls.Count(c => c == "store PUT profiles/web"));
+
+        // Once the engine takes edits again, the next pass sends it.
+        _engines.Failing.Clear();
+        await sync.SyncAsync(full: false, default);
+        Assert.Equal("22", _engines.Profile("web")!["sdks"]!["node"]!.GetValue<string>());
+        Assert.Equal(_engines.Revision("web"), vm.Rev("web"));
+    }
+
+    [Fact]
+    public async Task A_deletion_the_store_did_not_take_keeps_its_marker_and_is_sent_again()
+    {
+        var vm = Vm("remote", "lab-vm");
+        _engines.Put("web", Web);
+        _engines.Put("db", Db);
+        await using var sync = Sync();
+        await sync.SyncAsync(full: false, default);
+        var rev = vm.Rev("db");
+
+        vm.Delete("db.json");
+        vm.Write(".deleted/db", "");
+        _engines.Failing.Add("db");
+        await sync.SyncAsync(full: false, default);
+        await sync.SyncAsync(full: false, default);
+
+        // The marker stays and the file is not restored from the store.
+        Assert.True(vm.Exists(".deleted/db"));
+        Assert.False(vm.Exists("db.json"));
+        Assert.NotNull(_engines.Profile("db"));
+        Assert.Equal(2, _engines.Calls.Count(c => c == $"store DELETE profiles/db?baseRevision={rev}"));
+
+        _engines.Failing.Clear();
+        await sync.SyncAsync(full: false, default);
+        Assert.Null(_engines.Profile("db"));
+        Assert.False(vm.Exists(".deleted/db"));
+        Assert.False(vm.Exists("db.json"));
+    }
+
+    [Fact]
+    public async Task Deleting_the_last_profile_removes_it_from_the_folder()
+    {
+        var vm = Vm("remote", "lab-vm");
+        _engines.Put("web", Web);
+        await using var sync = Sync();
+        await sync.SyncAsync(full: false, default);
+        Assert.True(vm.Exists("web.json"));
+
+        // The store lists no live profile at all, only web's tombstone: the deletion still reaches the VM.
+        _engines.Remove("web");
+        await sync.SyncAsync(full: false, default);
+        Assert.False(vm.Exists("web.json"));
+        Assert.Equal(_engines.Deleted("web"), vm.Rev("web"));
+        Assert.DoesNotContain(_engines.Calls, c => c.Contains(" PUT ", StringComparison.Ordinal));
+
+        // An engine that lists no tombstones: an empty list is never taken as "everything deleted".
+        _engines.Put("db", Db);
+        await sync.SyncAsync(full: false, default);
+        _engines.NoTombstones = true;
+        _engines.Remove("db");
+        await sync.SyncAsync(full: false, default);
+        Assert.True(vm.Exists("db.json"));
+    }
+
+    [Fact]
+    public async Task A_fresh_device_finds_an_unchanged_file_of_a_profile_deleted_since_and_removes_it_without_a_conflict()
+    {
+        var vm = Vm("remote", "lab-vm");
+        _engines.Put("web", Web);
+        _engines.Put("db", Db);
+        await using (var first = Sync())
+            await first.SyncAsync(full: false, default);
+        var rev = vm.Rev("web");
+
+        // Deleted elsewhere; this device starts without memory of the VM (a new device, or its data lost).
+        _engines.Remove("web");
+        await using var fresh = Sync(data: "fresh");
+        var summary = await fresh.SyncAsync(full: false, default);
+
+        Assert.Equal(rev, _engines.PutBases["web"]);
+        Assert.Empty(_engines.Conflicts);
+        Assert.Equal(0, summary.Conflicts);
+        Assert.False(vm.Exists("web.json"));
+        Assert.Equal(_engines.Deleted("web"), vm.Rev("web"));
+        Assert.True(vm.Exists("db.json"));
+    }
+
+    [Fact]
     public async Task A_missing_file_is_restored_and_an_edit_made_during_the_write_is_kept()
     {
         var vm = Vm("remote", "lab-vm");
@@ -217,9 +324,11 @@ public sealed class ProfileSyncTests : IDisposable
         // The agent read the conflict where the prompt said; both files are gone from the VM afterwards.
         Assert.Contains("\"theirs\"", vm.AgentSaw);
         var hex = id["conflict:".Length..];
-        Assert.False(vm.Exists($".state/conflicts/{hex}.json"));
-        Assert.False(vm.Exists($".state/conflicts/{hex}.resolved.json"));
+        Assert.Contains("/.state/conflicts/dispatch/" + hex + "-", vm.AgentPath);
+        Assert.Empty(vm.Files(".state/conflicts/dispatch", "*.json"));
+        Assert.True(vm.Exists($".state/conflicts/{hex}.started"));
         Assert.Equal("700", vm.Mode(".state/conflicts"));
+        Assert.Equal("700", vm.Mode(".state/conflicts/dispatch"));
 
         // The resolution was synced at once: the store's engine had its pass and the VM holds the resolved profile.
         Assert.Contains("store POST profiles/sync", _engines.Calls);
@@ -248,7 +357,7 @@ public sealed class ProfileSyncTests : IDisposable
         Assert.Contains(reason, status.Message, StringComparison.Ordinal);
         Assert.Single(_engines.Conflicts);
         Assert.DoesNotContain(_engines.Calls, c => c.Contains("/resolve", StringComparison.Ordinal));
-        Assert.False(vm.Exists($".state/conflicts/{id["conflict:".Length..]}.resolved.json"));
+        Assert.Empty(vm.Files(".state/conflicts/dispatch", "*.json"));
     }
 
     [Fact]
@@ -312,6 +421,66 @@ public sealed class ProfileSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task An_automatic_dispatch_that_found_no_reachable_VM_is_tried_again()
+    {
+        var vm = Vm("remote", "lab-vm");
+        _engines.Put("web", Web);
+        var id = _engines.OpenConflict("web");
+        vm.Agent = path => File.WriteAllText(path, Web.Replace("\"20\"", "\"26\""));
+        await using var sync = Sync(auto: true);
+
+        // The VM is listed as running but cannot be reached: not counted as dispatched.
+        vm.Offline = true;
+        await sync.SyncAsync(full: false, default);
+        await sync.Dispatch.IdleAsync();
+        Assert.Equal("failed", Assert.Single(sync.Dispatch.Statuses()).State);
+        Assert.False(sync.Memory.Dispatched(id));
+        Assert.Equal(0, vm.AgentRuns);
+
+        // Once it answers, the next pass dispatches it.
+        vm.Offline = false;
+        await sync.SyncAsync(full: false, default);
+        await sync.Dispatch.IdleAsync();
+        Assert.Equal("resolved", Assert.Single(sync.Dispatch.Statuses()).State);
+        Assert.True(sync.Memory.Dispatched(id));
+        Assert.Equal(1, vm.AgentRuns);
+        Assert.Empty(_engines.Conflicts);
+    }
+
+    [Fact]
+    public async Task Of_many_automatic_starts_on_one_conflict_exactly_one_claims_it()
+    {
+        // Two automatic starts racing (this device, the guest's heartbeat): only one creates the claim.
+        var folder = Path.Combine(_root, "race");
+        var bin = Path.Combine(_root, "race-bin");
+        Directory.CreateDirectory(folder);
+        Directory.CreateDirectory(bin);
+        File.WriteAllText(Path.Combine(bin, "claude"), "#!/bin/bash\nsleep 0.2\nexit 0\n");
+        File.SetUnixFileMode(Path.Combine(bin, "claude"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var conflict = new JsonObject { ["id"] = "conflict:abcd", ["profile"] = "web" };
+
+        var runs = Enumerable.Range(0, 8).Select(async i =>
+        {
+            var script = ProfileConflictDispatch.RunScript("abcd", $"abcd-{i:x12}", conflict, "resolve @DIR@", automatic: true, TimeSpan.FromSeconds(5));
+            var start = new ProcessStartInfo("bash", "-s") { RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false };
+            start.Environment["CONSTRUCT_PROJECTS_STORE"] = folder;
+            start.Environment["PATH"] = bin + ":" + Environment.GetEnvironmentVariable("PATH");
+            start.Environment["WORKSPACE_ROOT"] = folder;
+            using var process = Process.Start(start)!;
+            await process.StandardInput.WriteAsync(script);
+            process.StandardInput.Close();
+            var output = await process.StandardOutput.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            return output.Trim();
+        }).ToArray();
+        var outputs = await Task.WhenAll(runs);
+
+        Assert.Single(outputs, o => o.StartsWith("NORESOLVED", StringComparison.Ordinal));
+        Assert.Equal(7, outputs.Count(o => o == "ALREADY"));
+        Assert.True(File.Exists(Path.Combine(folder, ".state", "conflicts", "abcd.started")));
+    }
+
+    [Fact]
     public async Task The_local_API_syncs_and_dispatches()
     {
         await using var agent = await TestAgent.StartAsync();
@@ -342,7 +511,7 @@ public sealed class ProfileSyncTests : IDisposable
             File.WriteAllText(Path.Combine(_bin, "claude"), """
                 #!/bin/bash
                 for a; do p="$a"; done
-                details="$(printf '%s' "$p" | grep -o '/[^ ]*/[0-9a-f]*\.json' | grep -v resolved | head -n 1)"
+                details="$(printf '%s' "$p" | grep -o '/[^ ]*/[0-9a-f-]*\.json' | grep -v resolved | head -n 1)"
                 out="$(printf '%s' "$p" | grep -o '/[^ ]*\.resolved\.json' | head -n 1)"
                 printf '%s\n%s\n' "$details" "$out" > "$FAKE_AGENT_CALL"
                 while [ ! -e "$FAKE_AGENT_DONE" ]; do sleep 0.05; done
@@ -362,6 +531,15 @@ public sealed class ProfileSyncTests : IDisposable
         public int AgentRuns { get; private set; }
 
         public string AgentSaw { get; private set; } = "";
+
+        /// <summary>The path of the details file the agent was given.</summary>
+        public string AgentPath { get; private set; } = "";
+
+        /// <summary>While set, every script fails as an unreachable VM would.</summary>
+        public bool Offline { get; set; }
+
+        public string[] Files(string directory, string pattern) =>
+            Directory.Exists(Path.Combine(Folder, directory)) ? Directory.GetFiles(Path.Combine(Folder, directory), pattern) : [];
 
         /// <summary>Runs in the VM just before a write script (an edit crossing the write).</summary>
         public Action? BeforeWrite { get; set; }
@@ -387,6 +565,7 @@ public sealed class ProfileSyncTests : IDisposable
 
         private async Task<ProcessResult> RunAsync(string script, CancellationToken ct)
         {
+            if (Offline) throw new IOException("ssh: connect to host: Connection timed out");
             if (script.Contains("\nop ", StringComparison.Ordinal)) BeforeWrite?.Invoke();
             var call = Path.Combine(Path.GetDirectoryName(Folder)!, "agent-call");
             var done = Path.Combine(Path.GetDirectoryName(Folder)!, "agent-done");
@@ -410,6 +589,7 @@ public sealed class ProfileSyncTests : IDisposable
                 if (File.Exists(call) && File.ReadAllLines(call) is [var details, var resolved, ..] && details.Length > 0)
                 {
                     AgentRuns++;
+                    AgentPath = details;
                     AgentSaw = File.ReadAllText(details);
                     Agent?.Invoke(resolved);
                     File.Delete(call);
@@ -429,6 +609,8 @@ public sealed class ProfileSyncTests : IDisposable
     {
         private readonly object _lock = new();
         private readonly Dictionary<string, (long Revision, JsonObject Profile)> _profiles = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, long> _tombstones = new(StringComparer.Ordinal);
+        private readonly Dictionary<(string, long), JsonObject> _history = [];
         private long _revision;
         private int _conflicts;
 
@@ -438,6 +620,12 @@ public sealed class ProfileSyncTests : IDisposable
 
         public Dictionary<string, long?> PutBases { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>Profiles whose PUT and DELETE fail as if the store's engine could not reach its store.</summary>
+        public HashSet<string> Failing { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>When set, <c>GET profiles</c> lists no tombstones (an engine before includeDeleted).</summary>
+        public bool NoTombstones { get; set; }
+
         public IReadOnlyList<EngineView> List() =>
         [
             new("store", "Home", "https://store.example.test", new string('A', 64), "engine-store", true, true, true),
@@ -446,12 +634,30 @@ public sealed class ProfileSyncTests : IDisposable
 
         public void Put(string name, string json)
         {
-            lock (_lock) _profiles[name] = (++_revision, JsonNode.Parse(json)!.AsObject());
+            lock (_lock) Store(name, JsonNode.Parse(json)!.AsObject());
         }
 
         public void Remove(string name)
         {
-            lock (_lock) _profiles.Remove(name);
+            lock (_lock) Tombstone(name);
+        }
+
+        public long? Deleted(string name)
+        {
+            lock (_lock) return _tombstones.TryGetValue(name, out var at) ? at : null;
+        }
+
+        private void Store(string name, JsonObject profile)
+        {
+            _profiles[name] = (++_revision, (JsonObject)profile.DeepClone());
+            _history[(name, _revision)] = (JsonObject)profile.DeepClone();
+            _tombstones.Remove(name);
+        }
+
+        private long Tombstone(string name)
+        {
+            _profiles.Remove(name);
+            return _tombstones[name] = ++_revision;
         }
 
         public JsonObject? Profile(string name)
@@ -490,10 +696,15 @@ public sealed class ProfileSyncTests : IDisposable
                 return Task.FromResult<JsonNode?>((method.Method, parts) switch
                 {
                     ("POST", ["profiles", "sync"]) => new JsonObject { ["vms"] = 0, ["profiles"] = _profiles.Count, ["conflicts"] = Conflicts.Count },
-                    ("GET", ["profiles"]) => new JsonArray(_profiles.Select(p => (JsonNode)new JsonObject { ["name"] = p.Key, ["revision"] = p.Value.Revision }).ToArray()),
+                    ("GET", ["profiles"]) => new JsonArray(_profiles.Select(p => (JsonNode)new JsonObject { ["name"] = p.Key, ["revision"] = p.Value.Revision, ["deleted"] = false })
+                        .Concat(query.Length > 1 && query[1] == "includeDeleted=true" && !NoTombstones
+                            ? _tombstones.Select(t => (JsonNode)new JsonObject { ["name"] = t.Key, ["revision"] = t.Value, ["deleted"] = true })
+                            : []).ToArray()),
                     ("GET", ["profiles", var name]) => _profiles.TryGetValue(name, out var p)
                         ? new JsonObject { ["name"] = name, ["revision"] = p.Revision, ["profile"] = p.Profile.DeepClone() }
                         : throw new AgentFailure(404, "not-found", "No such profile."),
+                    ("PUT" or "DELETE", ["profiles", var name]) when Failing.Contains(name) =>
+                        throw new AgentFailure(503, "store-unavailable", "The store is not reachable; edits stay queued."),
                     ("PUT", ["profiles", var name]) => Write(name, body!["profile"]!.AsObject(), body["baseRevision"]?.GetValue<long>()),
                     ("DELETE", ["profiles", var name]) => Delete(name),
                     ("GET", ["profile-conflicts"]) => new JsonArray(Conflicts.Select(c => c.DeepClone()).ToArray()),
@@ -506,23 +717,31 @@ public sealed class ProfileSyncTests : IDisposable
         private JsonObject Write(string name, JsonObject profile, long? baseRevision)
         {
             PutBases[name] = baseRevision;
+
+            // As the engine: a file unchanged since its base is no edit; the answer is the profile as it is now.
+            if (baseRevision is { } b && _history.TryGetValue((name, b), out var at) && ProfileRules.Equivalent(profile, at))
+            {
+                return _profiles.TryGetValue(name, out var now)
+                    ? new JsonObject { ["status"] = "written", ["revision"] = now.Revision, ["file"] = Encoding.UTF8.GetString(VmProfileFolder.Format(now.Profile)) }
+                    : new JsonObject { ["status"] = "written", ["revision"] = _tombstones[name], ["file"] = null };
+            }
+
             if (_profiles.TryGetValue(name, out var current) && baseRevision != current.Revision && !ProfileRules.Equivalent(profile, current.Profile))
                 return new JsonObject { ["status"] = "conflict", ["conflictId"] = OpenConflict(name), ["fields"] = new JsonArray("sdks.node") };
-            _profiles[name] = (++_revision, (JsonObject)profile.DeepClone());
+            if (!_profiles.ContainsKey(name) && _tombstones.ContainsKey(name) && baseRevision is not null)
+                return new JsonObject { ["status"] = "conflict", ["conflictId"] = "conflict:dead", ["fields"] = new JsonArray("deleted") };
+            Store(name, profile);
             return new JsonObject { ["status"] = "written", ["revision"] = _revision, ["file"] = Encoding.UTF8.GetString(VmProfileFolder.Format(profile)) };
         }
 
-        private JsonObject Delete(string name)
-        {
-            _profiles.Remove(name);
-            return new JsonObject { ["status"] = "written", ["revision"] = ++_revision, ["file"] = null };
-        }
+        private JsonObject Delete(string name) =>
+            new() { ["status"] = "written", ["revision"] = Tombstone(name), ["file"] = null };
 
         private JsonObject Resolve(string id, JsonObject profile)
         {
             if (Conflicts.RemoveAll(c => c["id"]!.GetValue<string>() == id) == 0) return new JsonObject { ["status"] = "closed" };
             var name = profile["name"]!.GetValue<string>();
-            _profiles[name] = (++_revision, (JsonObject)profile.DeepClone());
+            Store(name, profile);
             return new JsonObject { ["status"] = "written", ["revision"] = _revision, ["file"] = Encoding.UTF8.GetString(VmProfileFolder.Format(profile)) };
         }
     }

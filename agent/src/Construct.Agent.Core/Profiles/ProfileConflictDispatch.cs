@@ -23,12 +23,16 @@ public sealed record DispatchConflictRequest(string? EngineId = null, string? Vm
 
 /// <summary>
 /// Resolves a profile conflict with the agent installed in one of the user's running primary VMs, on any engine (one
-/// outside the account's store included, whose VMs the store never reaches). Over SSH the conflict goes to
-/// <c>/opt/construct/projects/.state/conflicts/&lt;hex&gt;.json</c> and the VM's agent (<c>claude</c>, <c>codex</c> or
-/// <c>opencode</c>) runs on it with a prompt derived from <c>config/profile-conflict-prompt.md</c>, writing its resolution to
-/// <c>&lt;hex&gt;.resolved.json</c>. This device checks that profile and resolves the conflict at the store's engine, then
-/// cleans up in the VM and syncs. One job per conflict at a time, in the background; its status is kept for the UI
-/// (<see cref="Statuses"/>, <c>profiles</c> events). New conflicts are dispatched automatically at most once each.
+/// outside the account's store included, whose VMs the store never reaches). The job claims the conflict in the VM with
+/// <c>.state/conflicts/&lt;hex&gt;.started</c>, created atomically (<c>construct project conflicts --start</c> claims it the
+/// same way), so the guest's heartbeat and this device never start two agents on one conflict. Over SSH the conflict
+/// goes to <c>.state/conflicts/dispatch/&lt;hex&gt;-&lt;job&gt;.json</c>, out of the way of the guest's own conflict files,
+/// and the VM's agent (<c>claude</c>, <c>codex</c> or <c>opencode</c>) runs on it with a prompt derived from
+/// <c>config/profile-conflict-prompt.md</c>, writing its resolution to <c>&lt;hex&gt;-&lt;job&gt;.resolved.json</c> there.
+/// This device checks that profile and resolves the conflict at the store's engine, then cleans up in the VM and syncs.
+/// One job per conflict at a time, in the background; its status is kept for the UI (<see cref="Statuses"/>,
+/// <c>profiles</c> events). New conflicts are dispatched automatically at most once each, counted once a job started
+/// in a running VM that could be reached.
 /// </summary>
 public sealed partial class ProfileConflictDispatch : IAsyncDisposable
 {
@@ -101,6 +105,9 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
         lock (_statuses)
         {
             if (_statuses.TryGetValue(id, out var current) && current.State == "running") return current;
+
+            // Counted as dispatched only now that a running VM takes the job (released again if it cannot be reached).
+            if (automatic && !_memory.MarkDispatched(id)) throw new AgentFailure(409, "already-dispatched", "This conflict was dispatched automatically before.");
             status = new ConflictDispatchStatus(id, profile, target.Engine, target.Vm, "running", null, _time.GetUtcNow(), null, automatic);
             _statuses[id] = status;
             _jobs.RemoveAll(j => j.IsCompleted);
@@ -111,7 +118,11 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
         return status;
     }
 
-    /// <summary>Dispatches each open conflict not dispatched before, when a running primary VM is there to take it.</summary>
+    /// <summary>
+    /// Dispatches each open conflict not dispatched before, when a running primary VM is there to take it. A conflict
+    /// counts as dispatched once a job started in a VM that could be reached; one that found no VM, or whose VM could not
+    /// be reached, is tried again at the next pass.
+    /// </summary>
     public async Task DispatchNewAsync(CancellationToken ct)
     {
         if (_sync.StoreEngine() is not { } store || _vms().Count == 0) return;
@@ -123,8 +134,6 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
                 if (_statuses.TryGetValue(id, out var current) && current.State == "running") continue;
             }
 
-            // Noted first: whatever happens, this conflict is never dispatched automatically again.
-            if (!_memory.MarkDispatched(id)) continue;
             try { await DispatchAsync(id, null, null, automatic: true, ct).ConfigureAwait(false); }
             catch (AgentFailure) { }
         }
@@ -148,14 +157,18 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
     private async Task RunAsync(ConflictDispatchStatus status, string store, JsonObject conflict, CancellationToken ct)
     {
         var hex = status.Id["conflict:".Length..];
+        var job = hex + "-" + Guid.NewGuid().ToString("n")[..12];
         string state = "failed", message;
+        var reached = false;
         ISshTransport? transport = null;
         try
         {
             transport = _transport(status.Engine, status.Vm);
-            var script = RunScript(hex, conflict, Prompt(status.Id, status.Profile, conflict), status.Automatic, AgentTimeout);
+            var script = RunScript(hex, job, conflict, Prompt(status.Id, status.Profile, job, conflict), status.Automatic, AgentTimeout);
             var result = await transport.RunRemoteScriptAsync(script, AgentTimeout + TimeSpan.FromMinutes(1), ct).ConfigureAwait(false);
-            (state, message) = await FinishAsync(status, store, AgentProfileSync.Lines(result.Stdout).ToList(), result.Code, ct).ConfigureAwait(false);
+            var lines = AgentProfileSync.Lines(result.Stdout).ToList();
+            reached = lines.Any(l => l.Length > 0);
+            (state, message) = await FinishAsync(status, store, lines, result.Code, ct).ConfigureAwait(false);
         }
         catch (AgentFailure ex)
         {
@@ -170,9 +183,12 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
             message = $"{status.Vm} could not be reached: {ex.Message}";
         }
 
+        // The VM never ran the job: an automatic dispatch is tried again once a VM can be reached.
+        if (status.Automatic && !reached) _memory.UnmarkDispatched(status.Id);
+
         if (transport is not null && state != "skipped")
         {
-            try { await transport.RunRemoteScriptAsync(CleanupScript(hex), ShortSsh, CancellationToken.None).ConfigureAwait(false); }
+            try { await transport.RunRemoteScriptAsync(CleanupScript(job), ShortSsh, CancellationToken.None).ConfigureAwait(false); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { }
         }
 
@@ -232,11 +248,10 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
     /// <summary>
     /// The prompt, derived from <c>config/profile-conflict-prompt.md</c>: the agent writes its resolution to a file this
     /// device checks and sends, since the VM itself may be on an engine that cannot (E12). <c>@DIR@</c> is the VM's
-    /// conflicts directory, filled in by the script.
+    /// job's directory (<c>.state/conflicts/dispatch</c>), filled in by the script.
     /// </summary>
-    internal static string Prompt(string id, string profile, JsonObject conflict)
+    internal static string Prompt(string id, string profile, string job, JsonObject conflict)
     {
-        var hex = id["conflict:".Length..];
         var fields = string.Join(", ", (conflict["fields"] as JsonArray ?? []).Select(f => f?.ToString() ?? ""));
         return $"""
             A Construct project profile is in conflict: two changes (from VMs, the user's device or an upstream config repo)
@@ -245,7 +260,7 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
 
             Conflict: {id}
             Fields in conflict: {fields}
-            Details: @DIR@/{hex}.json
+            Details: @DIR@/{job}.json
 
             The details file is JSON with `base` (what both sides started from; null when there was none), `ours` (one side's
             edit; null means it deleted the profile), `theirs` (the profile as it is now; null means it was deleted) and
@@ -256,7 +271,7 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
             1. Read the details file. Start from `merged` and decide only the fields listed above. Keep what both sides
                meant where you can: for a list, usually both sides' additions; for a value, the one that fits the project
                as it is now. Look at the project's repositories under /root/repos if that helps.
-            2. Write the complete resolved profile as one JSON object to @DIR@/{hex}.resolved.json. Its "name" stays
+            2. Write the complete resolved profile as one JSON object to @DIR@/{job}.resolved.json. Its "name" stays
                "{profile}" and it uses only the profile fields (name, repos, sdks, mcp, hostPackages, provisionCommands,
                forwards, tests). Construct checks it and resolves the conflict with it; do not run
                `construct project resolve` yourself.
@@ -268,13 +283,16 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
     }
 
     /// <summary>
-    /// Writes the conflict into the VM, runs its agent with a time limit and prints <c>RESOLVED\t&lt;base64&gt;</c>,
-    /// <c>NORESOLVED\t&lt;exit&gt;</c>, <c>TIMEOUT</c>, <c>NOAGENT</c> or (automatic, an agent was already started on it
-    /// in that VM) <c>ALREADY</c>.
+    /// Claims the conflict in the VM, writes it there as job <paramref name="job"/>, runs its agent with a time limit and
+    /// prints <c>RESOLVED\t&lt;base64&gt;</c>, <c>NORESOLVED\t&lt;exit&gt;</c>, <c>TIMEOUT</c>, <c>NOAGENT</c> or (automatic,
+    /// an agent was already started on it in that VM) <c>ALREADY</c>. The claim, <c>&lt;hex&gt;.started</c>, is created
+    /// with <c>noclobber</c>: of two automatic starts (this device, the guest's heartbeat) exactly one gets it. A dispatch
+    /// the user asked for takes the conflict whether claimed or not.
     /// </summary>
-    internal static string RunScript(string hex, JsonObject conflict, string prompt, bool automatic, TimeSpan timeout)
+    internal static string RunScript(string hex, string job, JsonObject conflict, string prompt, bool automatic, TimeSpan timeout)
     {
         if (!hex.All(Uri.IsHexDigit)) throw new ArgumentException("Not a conflict id.", nameof(hex));
+        if (!job.All(c => Uri.IsHexDigit(c) || c == '-')) throw new ArgumentException("Not a job name.", nameof(job));
         var details = Convert.ToBase64String(Encoding.UTF8.GetBytes(conflict.ToJsonString(new JsonSerializerOptions { WriteIndented = true })));
         var text = Convert.ToBase64String(Encoding.UTF8.GetBytes(prompt));
         var seconds = Math.Max(1, (int)timeout.TotalSeconds);
@@ -282,15 +300,20 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
             set -u
             store="${CONSTRUCT_PROJECTS_STORE:-/opt/construct/projects}"
             dir="$store/.state/conflicts"
+            jobs="$dir/dispatch"
             hex='{{hex}}'
+            job='{{job}}'
             umask 077
-            mkdir -p "$dir" && chmod 700 "$dir" || { printf 'NORESOLVED\tno-dir\n'; exit 0; }
-            if [ '{{(automatic ? 1 : 0)}}' = 1 ] && [ -e "$dir/$hex.started" ]; then printf 'ALREADY\n'; exit 0; fi
-            printf '%s' '{{details}}' | base64 -d > "$dir/.$hex.json.tmp" && mv -f "$dir/.$hex.json.tmp" "$dir/$hex.json" || { printf 'NORESOLVED\tno-write\n'; exit 0; }
-            rm -f "$dir/$hex.resolved.json"
-            : > "$dir/$hex.started"
+            mkdir -p "$dir" "$jobs" && chmod 700 "$dir" "$jobs" || { printf 'NORESOLVED\tno-dir\n'; exit 0; }
+            if [ '{{(automatic ? 1 : 0)}}' = 1 ]; then
+              ( set -C; : > "$dir/$hex.started" ) 2>/dev/null || { printf 'ALREADY\n'; exit 0; }
+            else
+              : > "$dir/$hex.started"
+            fi
+            printf '%s' '{{details}}' | base64 -d > "$jobs/.$job.json.tmp" && mv -f "$jobs/.$job.json.tmp" "$jobs/$job.json" || { printf 'NORESOLVED\tno-write\n'; exit 0; }
+            rm -f "$jobs/$job.resolved.json"
             prompt="$(printf '%s' '{{text}}' | base64 -d)"
-            prompt="${prompt//@DIR@/$dir}"
+            prompt="${prompt//@DIR@/$jobs}"
             PATH="$PATH:$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin"
             if command -v claude >/dev/null 2>&1; then set -- env IS_SANDBOX=1 claude -p --permission-mode bypassPermissions "$prompt"
             elif command -v codex >/dev/null 2>&1; then set -- codex exec --dangerously-bypass-approvals-and-sandbox "$prompt"
@@ -298,20 +321,22 @@ public sealed partial class ProfileConflictDispatch : IAsyncDisposable
             else printf 'NOAGENT\n'; exit 0; fi
             work="${WORKSPACE_ROOT:-/root/repos}"
             [ -d "$work" ] || work="${HOME:-/}"
-            ( cd "$work" && timeout {{seconds}} "$@" ) < /dev/null > "$dir/$hex.log" 2>&1
+            ( cd "$work" && timeout {{seconds}} "$@" ) < /dev/null > "$jobs/$job.log" 2>&1
             code=$?
-            if [ -s "$dir/$hex.resolved.json" ]; then printf 'RESOLVED\t%s\n' "$(base64 < "$dir/$hex.resolved.json" | tr -d '\n')"
+            if [ -s "$jobs/$job.resolved.json" ]; then printf 'RESOLVED\t%s\n' "$(base64 < "$jobs/$job.resolved.json" | tr -d '\n')"
             elif [ "$code" = 124 ]; then printf 'TIMEOUT\n'
             else printf 'NORESOLVED\t%s\n' "$code"; fi
             """;
     }
 
-    /// <summary>Removes the conflict and its resolution from the VM (the agent's log and the started marker stay).</summary>
-    internal static string CleanupScript(string hex) => $$"""
-        set -u
-        dir="${CONSTRUCT_PROJECTS_STORE:-/opt/construct/projects}/.state/conflicts"
-        rm -f "$dir/{{hex}}.json" "$dir/{{hex}}.resolved.json" "$dir/.{{hex}}.json.tmp"
-        """;
+    /// <summary>Removes the job's conflict and resolution from the VM (the agent's log and the claim stay).</summary>
+    internal static string CleanupScript(string job) => job.All(c => Uri.IsHexDigit(c) || c == '-')
+        ? $$"""
+            set -u
+            dir="${CONSTRUCT_PROJECTS_STORE:-/opt/construct/projects}/.state/conflicts/dispatch"
+            rm -f "$dir/{{job}}.json" "$dir/{{job}}.resolved.json" "$dir/.{{job}}.json.tmp"
+            """
+        : throw new ArgumentException("Not a job name.", nameof(job));
 
     public async ValueTask DisposeAsync()
     {
