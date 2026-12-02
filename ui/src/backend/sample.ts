@@ -7,7 +7,7 @@ const settings = (memGb: number, cpus: number): VmSettings => ({
   hw: { memGb, cpus, checkpoints: false, startWithHost: true },
   disk: { diskGb: 120, ubuntu: '24.04' },
   idle: { afterMin: 30, then: 'never' },
-  services: { t3Web: true, vscodeWeb: true, vscodeTunnel: false, smb: false, mic: false, claudeLive: true, opencodeWatcher: true, t3ProxyUrl: 'https://t3.example.net' },
+  services: { t3Code: true, t3Web: true, t3Channel: 'stable', t3Patched: true, t3AutoApprove: false, vscodeWeb: true, vscodeTunnel: false, smb: false, mic: false, claudeLive: true, opencodeWatcher: true, t3ProxyUrl: 'https://t3.example.net' },
   identity: { gitName: 'Alex Example', gitEmail: 'alex@example.net', keepCredentials: false, historyDays: '90' },
   agents: { 'claude-code': true, codex: true, opencode: true, antigravity: false },
   swap: { sizeGb: 'auto' },

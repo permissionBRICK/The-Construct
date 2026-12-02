@@ -105,7 +105,7 @@ function Reveal() {
 
 /** A host's certificate fingerprint as the agent read it, to compare with the one its admin sees, before the
     host is added. */
-function PinConfirm({ probe, onYes, onNo }: { probe: HostProbe; onYes: () => void; onNo: () => void }) {
+export function PinConfirm({ probe, onYes, onNo }: { probe: HostProbe; onYes: () => void; onNo: () => void }) {
   return (
     <div class="blk pin" role="group" aria-label="Host fingerprint">
       <div class="bh"><Icon n="shield" /><b class="m">{probe.url}</b></div>
@@ -116,7 +116,7 @@ function PinConfirm({ probe, onYes, onNo }: { probe: HostProbe; onYes: () => voi
 }
 
 /** Probing a host and holding what it presented until the user confirms it; a new address starts over. */
-function usePin() {
+export function usePin() {
   const { be } = useApp();
   const [probe, setProbe] = useState<HostProbe | null>(null);
   const [busy, setBusy] = useState(false);

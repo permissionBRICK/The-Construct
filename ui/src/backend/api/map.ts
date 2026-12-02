@@ -1,7 +1,7 @@
 import type { components as E } from '../generated/engine';
 import type { components as A } from '../generated/agent';
 import { AGENTS, agentSwitches, DEFAULT_AGENTS } from '../../model/settings';
-import type { Agent, Backup, Device, Everything, Forward, Host, HostJob, HostUpdate, HostUser, HostVm, Job, JobKind, Lease, PhoneApprover, Power, Profile, Repair, RepairMessage, Secret, SettingsPatch, Upgrade, Upstream, VaultEvent, VaultFile, VaultRequest, Vm, VmSettings, WinGuest, WinKey } from '../types';
+import type { Agent, Backup, Device, Everything, Forward, Host, HostJob, HostUpdate, HostUser, HostVm, HostVmAdmin, Job, JobKind, Lease, PhoneApprover, Power, Profile, Repair, RepairMessage, Secret, SettingsPatch, State, Upgrade, Upstream, VaultEvent, VaultFile, VaultRequest, Vm, VmSettings, VmUsage, WinGuest, WinKey } from '../types';
 
 /* From what the agent and the engines report to the pieces of `State`. Pure functions, no I/O: each takes
    the responses it needs and leaves out what they do not say. */
@@ -42,6 +42,11 @@ export type HostWindows = E['schemas']['HostWindowsResponse'];
 export type HostCapabilities = E['schemas']['HostCapabilitiesResponse'];
 export type IsoCatalog = E['schemas']['IsoCatalogResponse'];
 export type ConnectionView = A['schemas']['ConnectionView'];
+export type VmOverrides = E['schemas']['VmOverridesResponse'];
+export type VmNetworkView = E['schemas']['VmNetworkSettingsView'];
+export type MemoryFloorView = E['schemas']['PrimaryMemoryFloorView'];
+export type NestedView = E['schemas']['VmNestedResponse'];
+export type IdlePolicyView = E['schemas']['IdlePolicyResponse'];
 export type EverythingView = A['schemas']['EverythingView'];
 
 /** `2026-11-13T19:18:40.85+00:00` → `2026-11-13 19:18` (UTC, as the engine stores it). */
@@ -91,26 +96,44 @@ export interface VmParts {
 }
 
 /* A VM's settings that live in its desired state (7.5): the engine's ProvisionSettings, which the guest reads
-   as `true`/`false` strings; null keeps the guest's own default, shown here as that default. */
-const SERVICES: [keyof VmSettings['services'], keyof ProvisionSettings, boolean][] = [
-  ['t3Web', 't3CodeHttps', true], ['vscodeWeb', 'vsCodeServeWeb', true], ['vscodeTunnel', 'vsCodeTunnel', false], ['smb', 'smbShare', true],
+   as `true`/`false` strings; null keeps the guest's own default, shown here as that default. Each switch is its own
+   field: T3 Code (`t3Code`) and its HTTPS web server (`t3CodeHttps`) are saved apart, so turning one off never
+   changes the other (the page holds the web server's switch while T3 Code is off). */
+type Toggle = 't3Code' | 't3Web' | 't3Patched' | 't3AutoApprove' | 'vscodeWeb' | 'vscodeTunnel' | 'smb' | 'mic' | 'claudeLive' | 'opencodeWatcher';
+const SERVICES: [Toggle, keyof ProvisionSettings, boolean][] = [
+  ['t3Code', 't3Code', true], ['t3Web', 't3CodeHttps', true], ['t3Patched', 't3CodePatched', false], ['t3AutoApprove', 't3CodeAutoApprove', false],
+  ['vscodeWeb', 'vsCodeServeWeb', true], ['vscodeTunnel', 'vsCodeTunnel', false], ['smb', 'smbShare', true],
   ['mic', 'micPassthrough', false], ['claudeLive', 'claudePartialStreaming', true], ['opencodeWatcher', 'openCodeBackgroundWatcher', false],
 ];
 const flag = (v: unknown, d: boolean) => (v === 'true' || v === true ? true : v === 'false' || v === false ? false : d);
 
 function services(p: ProvisionSettings | null | undefined): VmSettings['services'] {
-  const out = { t3ProxyUrl: '' } as VmSettings['services'];
-  for (const [k, f, d] of SERVICES) (out as Record<string, unknown>)[k] = flag(p?.[f], d);
-  // T3 Code's web server runs only where T3 Code itself is on.
-  out.t3Web = out.t3Web && flag(p?.t3Code, true);
+  const out = { t3Channel: p?.t3CodeChannel === 'nightly' ? 'nightly' : 'stable', t3ProxyUrl: p?.t3CodeProxyUrl ?? '' } as VmSettings['services'];
+  for (const [k, f, d] of SERVICES) out[k] = flag(p?.[f], d);
   return out;
 }
 
-/** A Services, Identity or swap patch as the fields of ProvisionSettings it changes; fields the page does not show are not named. */
+export const PROXY_URL_ERROR = 'Enter an http(s) address without a path, query or fragment, e.g. https://t3.example.net:8443, or leave it empty.';
+
+/** The T3 Code proxy address in the form the engine and `construct config set t3-proxy-url` store it: an http(s)
+    origin (host name, IPv4 or bracketed IPv6, optional port 1-65535), one trailing slash dropped; "" removes it.
+    Null when it is not one. */
+export function normalizeProxyUrl(value: string): string | null {
+  let v = value.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, '');
+  if (v.endsWith('/')) v = v.slice(0, -1);
+  if (v === '') return '';
+  const m = /^https?:\/\/(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::(\d{1,5}))?$/.exec(v);
+  if (!m || (m[1] !== undefined && (Number(m[1]) < 1 || Number(m[1]) > 65535))) return null;
+  return v;
+}
+
+/** A Services, Identity or swap patch as the fields of ProvisionSettings it changes; fields the page does not show are not named.
+    A proxy address is sent in its normal form when it has one (the engine refuses one that has none). */
 export function settingsFields(patch: SettingsPatch): Partial<ProvisionSettings> {
   const out: Record<string, unknown> = {};
   for (const [k, f] of SERVICES) if (patch.services?.[k] !== undefined) out[f] = patch.services[k] ? 'true' : 'false';
-  if (patch.services?.t3Web) out.t3Code = 'true';
+  if (patch.services?.t3Channel !== undefined) out.t3CodeChannel = patch.services.t3Channel;
+  if (patch.services?.t3ProxyUrl !== undefined) out.t3CodeProxyUrl = normalizeProxyUrl(patch.services.t3ProxyUrl) ?? patch.services.t3ProxyUrl;
   if (patch.identity?.gitName !== undefined) out.gitUserName = patch.identity.gitName.trim() || null;
   if (patch.identity?.gitEmail !== undefined) out.gitEmail = patch.identity.gitEmail.trim() || null;
   if (patch.identity?.keepCredentials !== undefined) out.gitCredentialStore = patch.identity.keepCredentials;
@@ -134,6 +157,19 @@ export function codingAgents(d: DesiredState | null | undefined): string[] {
   if (!saved) return DEFAULT_AGENTS;
   const known: string[] = AGENTS.map(a => a.id);
   return [...new Set(saved.split(',').map(t => t.trim()).filter(t => known.includes(t)))];
+}
+
+/** Where a host VM's console opens from (`ConsoleOperator`): the user's own primary VM itself, the parent of one of the
+    user's child VMs, or, for a VM shared on the host, a running primary VM of the user there. Null: no way from here. */
+export function consoleRoute(s: Pick<State, 'vms' | 'hosts'>, hostId: string, vm: string): { vmId: string; child?: string } | null {
+  const mine = s.vms.filter(v => v.hostId === hostId);
+  const own = mine.find(v => v.name === vm);
+  if (own) return { vmId: own.id };
+  const parent = mine.find(v => v.children.some(c => c.name === vm));
+  if (parent) return { vmId: parent.id, child: vm };
+  const hv = s.hosts.find(h => h.id === hostId)?.vms.find(v => v.name === vm);
+  const via = hv?.shared && hv.role === 'child' ? mine.find(v => v.power === 'on') : undefined;
+  return via ? { vmId: via.id, child: vm } : null;
 }
 
 export function toAgents(a: AgentsResponse | null | undefined): Agent[] {
@@ -366,7 +402,42 @@ export function allowanceOf(u: HostUser): E['schemas']['UserAllowance'] {
 }
 
 export function toMedia(m: MediaItem): Host['media'][number] {
-  return { name: m.name, owner: m.owner, role: m.role, state: m.state, size: bytes(m.sizeBytes), refs: m.references, created: when(m.created) };
+  return {
+    id: m.id, name: m.name, owner: m.owner, role: m.role, state: m.state, size: bytes(m.sizeBytes), refs: m.references, created: when(m.created),
+    preparable: !!m.windows && !m.windows.prepared && m.role === 'install' && m.state === 'ready',
+  };
+}
+
+const usageText = (u: UsageSummary) => ({ tokens: Math.round(u.totals.tokens).toLocaleString('en-US'), cost: `$${u.totals.costUsd.toFixed(2)}` });
+
+/** One VM's usage per window; a window whose read failed is null. `raw` keeps the engine's answers for the export. */
+export function toVmUsage(read: Partial<Record<'today' | 'month' | 'all', UsageSummary | null>>): VmUsage {
+  const w = (k: 'today' | 'month' | 'all') => { const u = read[k]; return u ? usageText(u) : null; };
+  return { windows: { today: w('today'), month: w('month'), all: w('all') }, raw: { ...read } };
+}
+
+const hours = (s: number | null | undefined) => (s === null || s === undefined ? null : Math.round((s / 3600) * 10) / 10);
+
+/** The admin controls of one VM from what each route answered; a part whose route failed (or does not apply) is null. */
+export function toHostVmAdmin(o: VmOverrides | null, n: VmNetworkView | null, m: MemoryFloorView | null, x: NestedView | null, i: IdlePolicyView | null,
+  problems: string[] = []): HostVmAdmin {
+  return {
+    overrides: o && {
+      allowChildCreation: o.stored?.allowChildCreation ?? null, maxRetainedChildren: o.stored?.maxRetainedChildren ?? null,
+      maxChildLifetimeHours: hours(o.stored?.maxChildLifetimeSeconds), allowNeverLifetime: o.stored?.allowNeverLifetime ?? null, allowSharing: o.stored?.allowSharing ?? null,
+      effective: {
+        allowChildCreation: o.effective.allowChildCreation, maxRetainedChildren: o.effective.maxRetainedChildren, maxChildLifetimeHours: hours(o.effective.maxChildLifetimeSeconds),
+        allowNeverLifetime: o.effective.allowNeverLifetime, allowSharing: o.effective.allowSharing,
+      },
+    },
+    network: n && {
+      address: n.desiredAddress ?? n.address ?? '', gateway: n.gateway ?? '', dns: [...(n.dns ?? [])], maySetAddress: n.maySetAddress, pending: n.pending, appliesOn: n.appliesOn ?? '',
+    },
+    memoryFloor: m && { minimumGb: m.minimumRamGb ?? null, effectiveMb: m.effectiveMinimumRamMb ?? null, source: m.source, mayEdit: m.mayEdit },
+    nested: x && { desired: x.desired, current: x.current, pending: x.pending, selectable: x.selectable && x.available, appliesOn: x.appliesOn },
+    idle: i && { timeoutMinutes: i.timeoutMinutes, action: i.action === 'save' || i.action === 'shutdown' ? i.action : 'off', maxTimeoutMinutes: i.maxTimeoutMinutes, forced: !!i.forceEnabled },
+    problems,
+  };
 }
 
 export function toUsage(u: UsageSummary, window: Host['usage']['window']): Host['usage'] {
@@ -449,7 +520,10 @@ export function toWindows(w: HostWindows | null): { winKeys: WinKey[]; winGuests
   const held = new Set(guests.map(g => g.keyId).filter(Boolean));
   const kind = (k: string): WinKey['kind'] => (/mak/i.test(k) ? 'MAK' : /kms/i.test(k) ? 'KMS' : 'Retail');
   return {
-    winKeys: (w?.keys ?? []).map(k => ({ id: k.id, product: k.product, edition: k.edition, kind: kind(k.kind), partial: k.partialKey, used: String(k.used), held: held.has(k.id) })),
+    winKeys: (w?.keys ?? []).map(k => ({
+      id: k.id, product: k.product, edition: k.edition, kind: kind(k.kind), partial: k.partialKey, used: k.budget ? `${k.used} / ${k.budget}` : String(k.used), held: held.has(k.id),
+      budget: k.budget ?? null, notes: k.notes || null,
+    })),
     winGuests: guests.map(g => ({
       name: g.vmName,
       stage: g.stage,
