@@ -231,7 +231,9 @@ def write(con, sqlite3, fn):
 def keys(con, sqlite3, table):
     # How a matching row is addressed again for the update. Rowid tables: the rowid under a
     # name the table does not shadow with a column of its own. WITHOUT ROWID tables: their
-    # primary key. None: no stable key, the table is updated by the match condition alone.
+    # primary key. A rowid table that shadows all three rowid names and has no primary key:
+    # a UNIQUE index over plain columns if it has one, else the whole row (every column,
+    # compared with IS). Either way each update names exactly the rows it found.
     try:
         info = con.execute('PRAGMA table_info(%s)' % qi(table)).fetchall()
     except sqlite3.Error:
@@ -246,11 +248,28 @@ def keys(con, sqlite3, table):
         except sqlite3.Error:
             break
     pk = [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
-    return [qi(c) for c in pk] or None
+    if pk:
+        return [qi(c) for c in pk]
+    try:
+        for idx in con.execute('PRAGMA index_list(%s)' % qi(table)).fetchall():
+            # (seq, name, unique, origin, partial); older SQLite lists only the first three.
+            if not idx[2] or (len(idx) > 4 and idx[4]):
+                continue
+            cols = con.execute('PRAGMA index_info(%s)' % qi(idx[1])).fetchall()
+            if cols and all(c[1] is not None and c[1] >= 0 and c[2] for c in cols):
+                return [qi(c[2]) for c in cols]
+    except sqlite3.Error:
+        pass
+    return [qi(r[1]) for r in info] or None
 
 
 def hit_sql(cols, n):
-    return ' OR '.join('instr(CAST(%s AS TEXT), :p%d) > 0' % (qi(c), i) for c in cols for i in range(n))
+    return ' OR '.join(hit_col(c, n) for c in cols)
+
+
+def hit_col(column, n):
+    c = qi(column)
+    return '(' + ' OR '.join('instr(CAST(%s AS TEXT), :p%d) > 0' % (c, i) for i in range(n)) + ')'
 
 
 def matches(con, sqlite3, table, cols, key, n, values):
@@ -260,49 +279,64 @@ def matches(con, sqlite3, table, cols, key, n, values):
     return patient(sqlite3, lambda: con.execute(sql, params).fetchall())
 
 
-def update_sql(table, column, n, where=''):
-    # One statement per column for all patterns: :p0..:pN are the patterns (longest first,
-    # so the innermost replace() handles it before a shorter variant can split it), :m0..:mN
-    # their masks. Blobs are rewritten as blobs, everything else through replace() as text.
-    c = qi(column)
-
+def update_sql(table, cols, n, where):
+    # ONE statement for every matched column of the addressed rows: :p0..:pN are the
+    # patterns (longest first, so the innermost replace() handles it before a shorter
+    # variant can split it), :m0..:mN their masks. Blobs are rewritten as blobs, everything
+    # else through replace() as text; a column without a match keeps its value (and type).
+    # All columns change together, so masking one primary-key column cannot make the row
+    # unreachable for the next one.
     def masked(x):
         for i in range(n):
             x = 'replace(%s, :p%d, :m%d)' % (x, i, i)
         return x
-    hit = ' OR '.join('instr(CAST(%s AS TEXT), :p%d) > 0' % (c, i) for i in range(n))
-    if where:
-        hit = '(%s) AND (%s)' % (where, hit)
-    return ("UPDATE %s SET %s = CASE WHEN typeof(%s) = 'blob' THEN CAST(%s AS BLOB) ELSE %s END WHERE %s"
-            % (qi(table), c, c, masked('CAST(%s AS TEXT)' % c), masked(c), hit))
+    sets = []
+    for column in cols:
+        c = qi(column)
+        sets.append("%s = CASE WHEN %s THEN CASE WHEN typeof(%s) = 'blob' THEN CAST(%s AS BLOB) ELSE %s END ELSE %s END"
+                    % (c, hit_col(column, n), c, masked('CAST(%s AS TEXT)' % c), masked(c), c))
+    return 'UPDATE %s SET %s WHERE (%s) AND (%s)' % (qi(table), ', '.join(sets), where, hit_sql(cols, n))
+
+
+def row_where(key, rows, params):
+    terms = []
+    for j, row in enumerate(rows):
+        parts = []
+        for h, (k, v) in enumerate(zip(key, row)):
+            params['k%d_%d' % (j, h)] = v
+            parts.append('%s IS :k%d_%d' % (k, j, h))
+        terms.append('(' + ' AND '.join(parts) + ')')
+    return ' OR '.join(terms)
 
 
 def update_rows(con, sqlite3, table, cols, n, values, key, batch):
     # Only the matched rows, by key, with the match condition repeated: a row the app
     # changed or deleted since the scan is simply not touched.
-    params = dict(values)
-    if key is None:
-        where = ''
-    else:
-        terms = []
-        for j, row in enumerate(batch):
-            parts = []
-            for h, (k, v) in enumerate(zip(key, row)):
-                params['k%d_%d' % (j, h)] = v
-                parts.append('%s = :k%d_%d' % (k, j, h))
-            terms.append('(' + ' AND '.join(parts) + ')')
-        where = ' OR '.join(terms)
-
     def run():
+        params = dict(values)
+        try:
+            return max(0, con.execute(update_sql(table, cols, n, row_where(key, batch, params)), params).rowcount)
+        except sqlite3.Error as e:
+            if busy_error(sqlite3, e) or not con.in_transaction:
+                raise
+        # One odd row or column (STRICT type, UNIQUE clash, read-only virtual table) must
+        # not stop the rest: row by row, then column by column for a row that still fails.
         done = 0
-        for c in cols:
+        for row in batch:
+            params = dict(values)
+            where = row_where(key, [row], params)
             try:
-                done += max(0, con.execute(update_sql(table, c, n, where), params).rowcount)
+                done += max(0, con.execute(update_sql(table, cols, n, where), params).rowcount)
+                continue
             except sqlite3.Error as e:
-                # One odd column (STRICT type, UNIQUE clash, read-only virtual table) must
-                # not stop the rest, unless the error ended the transaction or is a lock.
                 if busy_error(sqlite3, e) or not con.in_transaction:
                     raise
+            for c in cols:
+                try:
+                    done += max(0, con.execute(update_sql(table, [c], n, where), params).rowcount)
+                except sqlite3.Error as e:
+                    if busy_error(sqlite3, e) or not con.in_transaction:
+                        raise
         return done
     return write(con, sqlite3, run)
 
@@ -360,18 +394,14 @@ def scrub_db(uri, sqlite3, pats):
             try:
                 # A second pass catches what the app wrote into the table meanwhile.
                 for _ in range(PASSES):
-                    if key is None:
-                        found = matches(con, sqlite3, t, cols, ['1'], n, values)[:1]
-                    else:
-                        found = matches(con, sqlite3, t, cols, key, n, values)
+                    found = matches(con, sqlite3, t, cols, key, n, values) if key else []
                     if not found:
                         break
                     touched.add(t)
-                    if key is None:
-                        changed += update_rows(con, sqlite3, t, cols, n, values, None, found)
-                        continue
-                    for b in range(0, len(found), BATCH):
-                        changed += update_rows(con, sqlite3, t, cols, n, values, key, found[b:b + BATCH])
+                    # Stay well under SQLite's bound-parameter limit (999 on old builds).
+                    size = max(1, min(BATCH, (900 - 2 * n) // len(key)))
+                    for b in range(0, len(found), size):
+                        changed += update_rows(con, sqlite3, t, cols, n, values, key, found[b:b + size])
             except sqlite3.Error as e:
                 rollback(con)
                 errors.append(describe(e))
@@ -428,7 +458,7 @@ def scrub_sqlite(path, pats):
         # The -wal could not be emptied (an app's reader or writer was always in the way).
         # What counts is whether the secret is still on disk: once every row is scrubbed
         # and checkpointed, a -wal that only holds the app's newer frames is clean.
-        if contains(path, pats) or streamed(path + '-wal', pats):
+        if contains(path, pats) or streamed(path + b'-wal', pats):
             return 'partial', changed, 'database busy, write-ahead log not checkpointed'
     if status == 'ok' and contains(path, pats):
         # Rows deleted before secure_delete was on leave their bytes in free pages. Rebuild
@@ -448,8 +478,10 @@ def scrub_sqlite(path, pats):
             pass
         finally:
             con.close()
-        if contains(path, pats):
-            status, why = 'partial', 'secret still in the database file'
+    # The last word is the bytes on disk, the -wal included: even after a TRUNCATE the
+    # app may have appended frames to it again (with a secret it wrote meanwhile).
+    if status == 'ok' and (contains(path, pats) or streamed(path + b'-wal', pats)):
+        status, why = 'partial', 'secret still in the database file or its write-ahead log'
     return status, changed, why
 
 

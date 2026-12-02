@@ -457,8 +457,9 @@ ok "DONE comes last, one R line per request" \
 ok "the clean's work dir is gone" test -z "$(find "${cvd}" -maxdepth 1 -name 'clean.*')"
 ok "clean prints no errors" test ! -s "${tmp}/clean.err"
 
-# notes: body x2 + data x1, the odd table x1, mixed: t + j + c, docs (FTS5) x1.
-if [[ "${fts5}" == yes ]]; then db_changed=8; else db_changed=7; fi
+# Rows, each updated once for all its columns: notes x2, the odd table x1, mixed x1,
+# docs (FTS5) x1.
+if [[ "${fts5}" == yes ]]; then db_changed=5; else db_changed=4; fi
 ok "sqlite: reported ok with every changed row counted" test "$(result "${db}")" = "ok ${db_changed}"
 python3 - "${db}" "${fts5}" >"${tmp}/db.check" 2>&1 <<'PY'
 import os, sqlite3, sys
@@ -566,6 +567,21 @@ con.execute('BEGIN')
 con.execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)'
             ' INSERT INTO filler SELECT i, %s FROM n' % ', '.join(['hex(randomblob(200))'] * len(cols)))
 con.execute('COMMIT')
+# The big table itself holds secrets too: 200 of its rows in two columns each.
+con.execute('UPDATE filler SET c5 = c5 || ?, c9 = ? || c9 WHERE id % 50 = 0', (S1, S2))
+# No usable rowid name (all three are columns) and no key: rows are addressed by their
+# whole content, a bounded batch at a time, never by one full-table UPDATE.
+con.execute('CREATE TABLE shadow(rowid TEXT, _rowid_ TEXT, oid TEXT, body TEXT)')
+con.execute('BEGIN')
+con.execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)'
+            ' INSERT INTO shadow SELECT i, hex(randomblob(8)), NULL, hex(randomblob(300)) FROM n')
+con.execute("UPDATE shadow SET body = 'pw ' || ? || body WHERE CAST(rowid AS INTEGER) % 100 = 0", (S1,))
+con.execute('COMMIT')
+# A composite primary key with the secret in four of its columns: all of them must be
+# masked, although masking the first one changes the key the others are addressed by.
+con.execute('CREATE TABLE ck(a TEXT, b TEXT, c TEXT, d TEXT, v TEXT, PRIMARY KEY(a, b, c, d)) WITHOUT ROWID')
+con.execute('INSERT INTO ck VALUES (?, ?, ?, ?, ?)', ('a' + S1, 'b' + S1, S2 + 'c', 'd' + S1, 'v ' + S1))
+con.execute('INSERT INTO ck VALUES (?, ?, ?, ?, ?)', ('a', 'b', 'c', 'd', 'clean'))
 con.execute('CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)')
 con.executemany('INSERT INTO notes(body) VALUES (?)', [('note %d %s' % (i, S1),) for i in range(60)])
 con.execute('CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID')
@@ -619,9 +635,9 @@ PY
 sleep 0.3
 : >"${tmp}/writer.stop"
 wait "${writer}" 2>/dev/null
-# notes 60 rows, kv 2 (one WITHOUT ROWID table), events 1.
+# filler 200 rows, shadow 30, ck 1, notes 60, kv 2 (WITHOUT ROWID tables), events 1.
 ok "live db: reported ok (done) with every changed row counted" \
-  grep -qx "R${tab}ok${tab}$(b64 "${conc}")${tab}63" "${tmp}/live.out"
+  grep -qx "R${tab}ok${tab}$(b64 "${conc}")${tab}294" "${tmp}/live.out"
 ok "live db: the app's writer kept committing during the clean" grep -qE '^writes=[1-9][0-9]* busy=0$' "${tmp}/writer.out"
 ok "live db: zero SQLITE_BUSY / locked errors in the app's writer" sh -c "! grep -q '^error:' '${tmp}/writer.out'"
 ok "live db: clean prints no errors" test ! -s "${tmp}/live.err"
@@ -640,6 +656,15 @@ kv = con.execute('SELECT k, v FROM kv ORDER BY k').fetchall()
 check('WITHOUT ROWID table masked', kv == [('a', 'token=' + '*' * len(S1)), ('b', 'pw=' + '*' * len(S2)), ('c', 'harmless')])
 check('JSON column masked', con.execute('SELECT j FROM events').fetchone()[0] == '{"secret":"' + '*' * len(S2J) + '"}')
 check('filler rows intact', con.execute('SELECT count(*) FROM filler').fetchone()[0] == 10000)
+check('filler secrets masked in both columns', con.execute(
+    'SELECT count(*) FROM filler WHERE substr(c5, -?) = ? AND substr(c9, 1, ?) = ?',
+    (len(S1), '*' * len(S1), len(S2), '*' * len(S2))).fetchone()[0] == 200)
+check('shadowed-rowid table masked', con.execute(
+    "SELECT count(*) FROM shadow WHERE body LIKE 'pw ' || ? || '%'", ('*' * len(S1),)).fetchone()[0] == 30
+    and con.execute('SELECT count(*) FROM shadow').fetchone()[0] == 3000)
+check('composite key masked in every key column', con.execute('SELECT a, b, c, d, v FROM ck ORDER BY v').fetchall() == [
+    ('a', 'b', 'c', 'd', 'clean'),
+    ('a' + '*' * len(S1), 'b' + '*' * len(S1), '*' * len(S2) + 'c', 'd' + '*' * len(S1), 'v ' + '*' * len(S1))])
 check('integrity_check ok', con.execute('PRAGMA integrity_check').fetchone()[0] == 'ok')
 PY
 while IFS= read -r line; do
