@@ -54,6 +54,8 @@ public static class HostAdminComposition
         services.AddSingleton<Constructd.Api.Jobs.VmNetworkSettings>();
         services.AddSingleton<IVmNestedDriver>(sp => (IVmNestedDriver)sp.GetRequiredService<IHypervisorDriver>());
         services.AddSingleton<Constructd.Api.Jobs.PrimaryNestedSettings>();
+        services.AddSingleton<Constructd.Api.Jobs.PrimaryBootSettings>();
+        services.AddSingleton<Constructd.Api.Jobs.PrimaryDiskSettings>();
         services.AddSingleton<Constructd.Api.Jobs.ChildLifecycleJobs>();
         services.AddSingleton<Constructd.Api.Jobs.LifecycleJobAdmission>();
         services.AddSingleton<Constructd.Api.Jobs.CascadeJobs>();

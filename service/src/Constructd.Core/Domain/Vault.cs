@@ -89,11 +89,12 @@ public sealed record VaultScrubFile(string Path, string PathB64, string Action, 
 /// <see cref="Files"/>. Kind: <c>scan</c>, <c>agent</c> (agent logs, redacted without asking) or
 /// <c>decision</c> (files the user chose to redact or delete). Patterns are computed when the job is
 /// delivered, which needs <c>K</c>. A <see cref="LogsOnly"/> scan searches only the agent data directories, and a file
-/// it finds outside the agent logs is kept without asking.
+/// it finds outside the agent logs is kept without asking. A delivered job the user forgot keeps <see cref="ForgottenAt"/>:
+/// it is never delivered again and no longer waits, but the guest may still report the work it already started.
 /// </summary>
 public sealed record VaultScrubJob(string Id, string Owner, string Vm, string Step, string Kind, IReadOnlyList<VaultSecretCopy> Items,
     IReadOnlyList<VaultScrubFile> Files, string? Origin, DateTimeOffset CreatedAt, DateTimeOffset NotBefore, DateTimeOffset? DeliveredAt,
-    IReadOnlyList<string> Unscannable, bool LogsOnly = false) : IVaultRecord;
+    IReadOnlyList<string> Unscannable, bool LogsOnly = false, DateTimeOffset? ForgottenAt = null) : IVaultRecord;
 
 /// <summary>A file outside the agent logs that holds a secret; it waits for the user's keep/redact/delete.</summary>
 public sealed record VaultFileDecision(string Id, string Owner, string Vm, string Path, string PathB64, IReadOnlyList<int> Indexes,

@@ -1,4 +1,4 @@
-import type { AddHostRequest, AgentId, Backend, CreateVmRequest, FileAction, FirstRun, FirstRunRequest, Host, HostProbe, HostUser, HostVmAdmin, HostVmAdminPatch, Job, JobKind, PhonePairingResult, Prefs, Profile, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignInInput, State, T3Thread, Upgrade, VaultFile, Vm, VmUsage } from './types';
+import type { AddHostRequest, AgentId, Backend, Microphone, ReinstallBackup, UpstreamPushResult, CreateVmRequest, FileAction, FirstRun, FirstRunRequest, Host, HostProbe, HostUser, HostVmAdmin, HostVmAdminPatch, Job, JobKind, PhonePairingResult, Prefs, Profile, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignInInput, State, T3Thread, Upgrade, VaultFile, Vm, VmUsage } from './types';
 import { NEXT_RELEASE, NIGHTLY_RELEASE, PAIR_WORDS, RECOVERY_CODE, REINSTALL_STEPS, REPROVISION_STEPS, SIGN_IN_BROWSER_TEXT, SIGN_IN_TEXT, sampleState } from './sample';
 import { activeJob, newer, vmUpdateTarget } from '../model/vm';
 import { AGENTS, agentSwitches, applies, applyPatch } from '../model/settings';
@@ -479,7 +479,13 @@ export class FakeBackend implements Backend {
 
   reprovision(vmId: string) { this.startJob(vmId, 'reprovision'); }
 
-  reinstall(vmId: string, _freshImage: boolean) { this.startJob(vmId, 'reinstall'); }
+  /** Keeps what was asked for the reinstall's last run, for tests. */
+  lastReinstall: { vmId: string; freshImage: boolean; backup: ReinstallBackup } | null = null;
+
+  reinstall(vmId: string, freshImage: boolean, backup: ReinstallBackup = { mode: 'save' }) {
+    this.lastReinstall = { vmId, freshImage, backup };
+    this.startJob(vmId, 'reinstall');
+  }
 
   updateEverything() {
     const s = this.s;
@@ -754,6 +760,16 @@ export class FakeBackend implements Backend {
     return { id, url: repo.url, commit: 'a'.repeat(40), results };
   }
 
+  async pushUpstream(id: string, profiles?: string[], _message?: string): Promise<UpstreamPushResult> {
+    const repo = this.s.upstream?.repos.find(r => r.id === id);
+    if (!repo) throw new Error('No such linked repository.');
+    const files = repo.files.filter(f => !profiles?.length || profiles.includes(f.profile));
+    const results = files.map(f => ({ profile: f.profile, path: f.path ?? f.profile + '.json', state: f.state === 'conflict' ? 'conflict' : 'pushed', message: null }));
+    const pushed = results.filter(r => r.state === 'pushed').length;
+    this.set(() => {}, pushed ? `Pushed ${pushed} profile${pushed === 1 ? '' : 's'} to main` : 'Nothing to push; upstream has these versions');
+    return { branch: 'main', commit: pushed ? 'c0ffee' + String(this.seq++).padStart(34, '0') : null, results };
+  }
+
   async removeUpstreamRepo(id: string) {
     this.set(d => {
       if (!d.upstream) return;
@@ -788,6 +804,13 @@ export class FakeBackend implements Backend {
     const b = this.s.vms.find(v => v.id === vmId)?.backups.find(x => x.id === backupId);
     if (b) this.startJob(vmId, 'restore');
   }
+
+  saveBackupFile(vmId: string, backupId: string) {
+    const v = this.s.vms.find(x => x.id === vmId);
+    if (v?.backups.some(b => b.id === backupId)) this.set(() => {}, `Backup saved to Downloads/${v.name}-backup.cbak`);
+  }
+
+  restoreBackupFile(vmId: string) { if (this.s.vms.some(v => v.id === vmId)) this.startJob(vmId, 'restore'); }
 
   pinBackup(vmId: string, backupId: string, pinned: boolean) {
     this.set(d => { const b = this.vm(d, vmId).backups.find(x => x.id === backupId); if (b) b.pinned = pinned; });
@@ -898,6 +921,10 @@ export class FakeBackend implements Backend {
   }
 
   setAutoApprove(name: string, on: boolean) { this.set(d => { const x = d.secrets.find(s => s.name === name); if (x) x.auto = on; }); }
+
+  forgetScrubs(hostId: string, vm: string) {
+    this.set(d => { d.scrubs = (d.scrubs ?? []).filter(x => !(x.hostId === hostId && x.vm === vm)); }, 'Forgotten');
+  }
 
   takeBack(leaseId: string) { this.set(d => { d.leases = d.leases.filter(l => l.id !== leaseId); }, 'Taken back and scrubbed'); }
 
@@ -1241,7 +1268,11 @@ export class FakeBackend implements Backend {
   enableAutoUpdateFromTip() { this.set(d => { d.autoUpdateTip = false; d.prefs = { ...d.prefs, autoUpdate: true }; }, 'Automatic updates enabled'); }
 
   showRecoveryCode() { return RECOVERY_CODE; }
-  exportRecoveryCode(how: 'file' | 'print') { this.set(() => {}, how === 'file' ? 'Saved as a file' : 'Printing'); }
+  exportRecoveryCode(how: 'file' | 'print', code: string[]) { if (code.length) this.set(() => {}, how === 'file' ? 'Saved as a file' : 'Printing'); }
+
+  async microphones(): Promise<Microphone[]> {
+    return [{ id: 'mic-built-in', name: 'Built-in microphone', isDefault: true }, { id: 'mic-headset', name: 'Headset microphone', isDefault: false }];
+  }
   openLog() { this.set(() => {}, 'Log opens'); }
 
   /** The upgrade's steps in their order; the close step waits for VS Code, which the fake closes by itself. */

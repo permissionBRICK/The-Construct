@@ -1,6 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using Construct.Agent.Tests.Support;
+using Construct.Companion.Core.Abstractions;
+using Construct.Companion.Core.Audio;
+using Construct.Companion.Fakes;
 
 namespace Construct.Agent.Tests;
 
@@ -113,5 +117,69 @@ public sealed class DeviceRouteTests
         Assert.Equal("invalid-request", refused["code"]!.GetValue<string>());
         Assert.Empty(agent.Platform.Saved);
         Assert.Equal("Not a file extension.", Http.SaveFileRules.Problem(new Http.SaveFileRequest("a.json", "x", null, "j/s")) ?? "");
+    }
+
+    /// <summary>A microphone with two capture devices that records which device each capture opened.</summary>
+    private sealed class TwoMicrophones : IAudioCapture
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<string?> Opened { get; } = new();
+
+        public Task<IReadOnlyList<AudioDevice>> EnumerateDevicesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<AudioDevice>>([new("{0.0.1.00000000}.{built-in}", "Built-in microphone", true), new("{0.0.1.00000000}.{headset}", "Headset")]);
+
+        public async IAsyncEnumerable<ReadOnlyMemory<byte>> CaptureAsync(string? deviceId, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            Opened.Enqueue(deviceId);
+            yield return new byte[] { 1, 2 };
+            await Task.Delay(Timeout.Infinite, cancellationToken).ContinueWith(_ => { }, TaskScheduler.Default);
+        }
+    }
+
+    [Fact]
+    public async Task Microphones_are_listed_and_the_chosen_device_is_kept_with_empty_meaning_the_system_default()
+    {
+        await using var agent = await TestAgent.StartAsync();
+
+        // No microphone support on this device (Linux): an empty list, the system default.
+        var none = await agent.GetAsync("api/device/microphones");
+        Assert.Empty(none["devices"]!.AsArray());
+        Assert.Null(none["selected"]);
+        Assert.Null((await agent.GetAsync("api/device/settings"))["micDevice"]);
+
+        agent.Platform.Microphone = new TwoMicrophones();
+        var listed = await agent.GetAsync("api/device/microphones");
+        Assert.Equal(["Built-in microphone", "Headset"], listed["devices"]!.AsArray().Select(d => d!["name"]!.GetValue<string>()).ToArray());
+        Assert.True(listed["devices"]![0]!["isDefault"]!.GetValue<bool>());
+
+        using (var chosen = await agent.Api.PutAsJsonAsync("api/device/settings", new { micDevice = "{0.0.1.00000000}.{headset}" }))
+            Assert.Equal(HttpStatusCode.OK, chosen.StatusCode);
+        Assert.Equal("{0.0.1.00000000}.{headset}", (await agent.GetAsync("api/device/microphones"))["selected"]!.GetValue<string>());
+        // Another change leaves the choice as it is.
+        using (var other = await agent.Api.PutAsJsonAsync("api/device/settings", new { autoUpdate = true }))
+            Assert.Equal("{0.0.1.00000000}.{headset}", (await agent.GetAsync("api/device/settings"))["micDevice"]!.GetValue<string>());
+
+        using (var bad = await agent.Api.PutAsJsonAsync("api/device/settings", new { micDevice = "a\u0001b" }))
+            Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        using (var reset = await agent.Api.PutAsJsonAsync("api/device/settings", new { micDevice = "" }))
+            Assert.Equal(HttpStatusCode.OK, reset.StatusCode);
+        Assert.Null((await agent.GetAsync("api/device/microphones"))["selected"]);
+    }
+
+    [Fact]
+    public async Task The_shared_capture_opens_the_device_chosen_when_it_starts()
+    {
+        var microphone = new TwoMicrophones();
+        string? choice = null;
+        await using var capture = new SharedAudioCapture(microphone, selectDevice: () => choice);
+
+        var first = new FakeAudioConnection();
+        await (await capture.AttachAsync(first, CancellationToken.None)).DisposeAsync();
+        choice = "{0.0.1.00000000}.{headset}";
+        var second = new FakeAudioConnection();
+        var held = await capture.AttachAsync(second, CancellationToken.None);
+        var until = DateTime.UtcNow.AddSeconds(10);
+        while (microphone.Opened.Count < 2 && DateTime.UtcNow < until) await Task.Delay(20);
+        await held.DisposeAsync();
+        Assert.Equal([null, "{0.0.1.00000000}.{headset}"], microphone.Opened.ToArray());
     }
 }

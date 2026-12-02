@@ -84,9 +84,59 @@ internal sealed partial class WindowsPlatform : IDevicePlatform, IAgentLauncher
     /// The Windows save dialog on its own STA thread, owned by an invisible top-most form so it shows in front of the
     /// agent's window; the file is written as UTF-8 without a BOM. Closing the dialog is a cancel.
     /// </summary>
-    public Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct)
+    public async Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct)
     {
-        var done = new TaskCompletionSource<SaveFileResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (await PickSavePathAsync(suggestedName, filterLabel, extension, ct).ConfigureAwait(false) is not { } chosen) return SaveFileResult.Cancel;
+        try
+        {
+            await File.WriteAllTextAsync(chosen, content, new UTF8Encoding(false), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new AgentFailure(409, "save-failed", "The file could not be saved there: " + ex.Message);
+        }
+
+        return SaveFileResult.At(chosen);
+    }
+
+    public Task<string?> PickSavePathAsync(string suggestedName, string? filterLabel, string? extension, CancellationToken ct) =>
+        DialogAsync(owner =>
+        {
+            using var dialog = new System.Windows.Forms.SaveFileDialog
+            {
+                FileName = suggestedName,
+                InitialDirectory = DownloadsFolder(),
+                OverwritePrompt = true,
+                AddExtension = extension is not null,
+                DefaultExt = extension ?? "",
+                Filter = Filter(filterLabel, extension),
+            };
+            return dialog.ShowDialog(owner) == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(dialog.FileName) ? dialog.FileName : null;
+        }, "save-dialog", ct);
+
+    public Task<string?> PickOpenPathAsync(string? filterLabel, string? extension, CancellationToken ct) =>
+        DialogAsync(owner =>
+        {
+            using var dialog = new System.Windows.Forms.OpenFileDialog
+            {
+                InitialDirectory = DownloadsFolder(),
+                CheckFileExists = true,
+                Multiselect = false,
+                Filter = Filter(filterLabel, extension),
+            };
+            return dialog.ShowDialog(owner) == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(dialog.FileName) ? dialog.FileName : null;
+        }, "open-dialog", ct);
+
+    private static string Filter(string? filterLabel, string? extension) =>
+        extension is null ? "All files (*.*)|*.*" : $"{filterLabel ?? extension.ToUpperInvariant() + " file"} (*.{extension})|*.{extension}|All files (*.*)|*.*";
+
+    /// <summary>
+    /// Runs a file dialog on its own STA thread over an invisible topmost owner, so it comes up in front of the window
+    /// that asked; the chosen path, or null for the user's cancel.
+    /// </summary>
+    private static Task<string?> DialogAsync(Func<System.Windows.Forms.IWin32Window, string?> show, string name, CancellationToken ct)
+    {
+        var done = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             try
@@ -98,26 +148,13 @@ internal sealed partial class WindowsPlatform : IDevicePlatform, IAgentLauncher
                 };
                 owner.Show();
                 owner.Activate();
-                using var dialog = new System.Windows.Forms.SaveFileDialog
-                {
-                    FileName = suggestedName,
-                    InitialDirectory = DownloadsFolder(),
-                    OverwritePrompt = true,
-                    AddExtension = extension is not null,
-                    DefaultExt = extension ?? "",
-                    Filter = extension is null ? "All files (*.*)|*.*" : $"{filterLabel ?? extension.ToUpperInvariant() + " file"} (*.{extension})|*.{extension}|All files (*.*)|*.*",
-                };
-                if (dialog.ShowDialog(owner) != System.Windows.Forms.DialogResult.OK || string.IsNullOrEmpty(dialog.FileName)) { done.TrySetResult(SaveFileResult.Cancel); return; }
-                File.WriteAllText(dialog.FileName, content, new UTF8Encoding(false));
-                done.TrySetResult(SaveFileResult.At(dialog.FileName));
+                done.TrySetResult(show(owner));
             }
             catch (Exception ex)
             {
-                done.TrySetException(ex is IOException or UnauthorizedAccessException
-                    ? new AgentFailure(409, "save-failed", "The file could not be saved there: " + ex.Message)
-                    : ex);
+                done.TrySetException(ex);
             }
-        }) { IsBackground = true, Name = "save-dialog" };
+        }) { IsBackground = true, Name = name };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         return done.Task.WaitAsync(ct);

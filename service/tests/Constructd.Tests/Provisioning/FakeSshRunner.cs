@@ -24,6 +24,8 @@ public partial class FakeSshRunner : ISshRunner
     public Func<SshCall, (int Exit, string[] Lines)> Provision { get; set; } = _ => (0, Clean);
     public Func<SshCall, (int Exit, string[] Lines)> ProjectPhase { get; set; } = _ => (0, Clean);
     public Func<SshCall, (int Exit, string[] Lines)> AgentUpdate { get; set; } = _ => (0, ["updated"]);
+    /// <summary>The guest's answer to a VS Code web script (<c>VsCodeWebScript</c>, on stdin).</summary>
+    public Func<SshCall, (int Exit, string[] Lines)> VsCodeWeb { get; set; } = _ => (0, ["vscode-web installed=yes active=yes"]);
     public int UnpackExit { get; set; }
     public bool RebootRequired { get; set; }
     public string? SudoPrompt { get; set; }
@@ -89,6 +91,7 @@ public partial class FakeSshRunner : ISshRunner
             "agent-update" => AgentUpdate(call),
             "copy" => (command.Contains("tar -xzf", StringComparison.Ordinal) ? UnpackExit : 0, []),
             "applied" => (0, Marker.Select(kv => $"{kv.Key}={kv.Value}").ToArray()),
+            _ when standardInput?.Contains("code-serve-web", StringComparison.Ordinal) == true => VsCodeWeb(call),
             _ when command.Contains("reboot-required", StringComparison.Ordinal) => (0, [RebootRequired ? "yes" : "no"]),
             _ when command.Contains("s/^SSH_USER=//p", StringComparison.Ordinal) => (0, GuestSeedUser is null ? [] : [GuestSeedUser]),
             _ when command.Contains("construct-usage-report.sh", StringComparison.Ordinal) && command.Contains("--agents", StringComparison.Ordinal) =>

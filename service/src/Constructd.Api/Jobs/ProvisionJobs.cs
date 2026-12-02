@@ -92,16 +92,57 @@ public sealed class ProvisionTargets(IHypervisorDriver driver, ConstructdOptions
 
     public Task ForgetHostKeyAsync(SshTarget target, CancellationToken ct) => ForgetAsync(target, ct);
 
+    private static readonly SemaphoreSlim KnownHostsGate = new(1, 1);
+
+    /// <summary>Pins exactly <paramref name="keys"/> (<c>type base64</c>, read from the VM over an authenticated session) for the target's address.</summary>
+    public static async Task PinAsync(SshTarget target, IReadOnlyList<string> keys, CancellationToken ct)
+    {
+        if (target.KnownHostsFile is not { Length: > 0 } file || keys.Count == 0) return;
+        await KnownHostsGate.WaitAsync(ct);
+        try
+        {
+            var text = File.Exists(file) ? await File.ReadAllTextAsync(file, ct) : "";
+            var pinned = KnownHosts.Replace(text, target.Host, target.Port, keys);
+            if (pinned == text) return;
+            var temp = $"{file}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllTextAsync(temp, pinned, ct);
+                File.Move(temp, file, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(temp); } catch { }
+                throw;
+            }
+        }
+        finally { KnownHostsGate.Release(); }
+    }
+
     /// <summary>Removes the stored host key of the target's address from its known_hosts file; the next connection learns the key the VM presents.</summary>
     public static async Task ForgetAsync(SshTarget target, CancellationToken ct)
     {
         if (target.KnownHostsFile is not { Length: > 0 } file || !File.Exists(file)) return;
-        var text = await File.ReadAllTextAsync(file, ct);
-        var kept = KnownHosts.Remove(text, target.Host, target.Port);
-        if (kept == text) return;
-        var temp = file + ".tmp";
-        await File.WriteAllTextAsync(temp, kept, ct);
-        File.Move(temp, file, overwrite: true);
+        await KnownHostsGate.WaitAsync(ct);
+        try
+        {
+            if (!File.Exists(file)) return;
+            var text = await File.ReadAllTextAsync(file, ct);
+            var kept = KnownHosts.Remove(text, target.Host, target.Port);
+            if (kept == text) return;
+            var temp = $"{file}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllTextAsync(temp, kept, ct);
+                File.Move(temp, file, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(temp); } catch { }
+                throw;
+            }
+        }
+        finally { KnownHostsGate.Release(); }
     }
 }
 
@@ -125,7 +166,7 @@ public sealed class ProvisionRequestException(int status, string code, string me
 /// </summary>
 public sealed record ProvisionSubmission(string RequestId, string? Commit, VmDesiredState? Desired, bool DeferProjectCommands, JobSecretBag Secrets,
     string Kind = JobKinds.Provision, string? BackupId = null, bool FreshImage = false, string? Device = null, bool StartStopped = false,
-    VmTokenKind? RotateVmToken = null);
+    VmTokenKind? RotateVmToken = null, string? BackupMode = null);
 
 /// <summary>
 /// Accepts <c>provision</c>, <c>reinstall</c> and <c>restore</c> jobs (design 7.1): a repeated <c>requestId</c> returns the job it started,
@@ -279,8 +320,12 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
         {
             if (driver is ExternalEndpointDriver)
                 throw new ProvisionRequestException(409, "unsupported-capability", "An external machine cannot be reinstalled by the engine.");
-            if (!(await backups.ConfigAsync(ct)).Enabled)
+            var mode = request.BackupMode ?? ReinstallBackupModes.Save;
+            if (mode == ReinstallBackupModes.Save && !(await backups.ConfigAsync(ct)).Enabled)
                 throw new ProvisionRequestException(409, "backups-disabled", "A reinstall keeps the VM's config in a host backup, and config backups are disabled on this host.");
+            if (mode == ReinstallBackupModes.Existing && (request.BackupId is not { } chosen || await backups.Store.GetAsync(chosen, ct) is not { IsComplete: true } stored
+                    || !BackupCoordinator.Belongs(stored, vm)))
+                throw new ProvisionRequestException(404, "not-found", "No such complete backup of this VM.");
         }
 
         var commit = SourceCommit(request.Commit);
@@ -351,14 +396,19 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
             }
             var channel = HostUpdateTrust.Settings(await config.GetAsync<UpdatesConfig>("updates", ct), options).Channel;
             var opKey = request.RotateVmToken is not null ? $"rotate-token:{request.RequestId}" : request.RequestId;
-            var queued = new Job(id, request.Kind, vm.Name, vm.Owner, JobState.Queued, [], null, null, clock.UtcNow, null,
+            // A reinstall records its backup mode and chosen backup from the start: a retry of a run that failed (or was cut
+            // off by an engine restart) before anything else was written repeats exactly that reinstall.
+            object? initial = request.Kind == JobKinds.Reinstall
+                ? ReinstallJob.Pending(request.BackupMode ?? ReinstallBackupModes.Save, request.BackupId)
+                : null;
+            var queued = new Job(id, request.Kind, vm.Name, vm.Owner, JobState.Queued, [], initial, null, clock.UtcNow, null,
                 actor, opKey, request.Kind == JobKinds.Reinstall ? ReinstallJob.Steps[0] : startFirst ? ProvisionStart.Step : ProvisionJob.Steps[0]);
             await jobs.UpsertAsync(queued, ct);
             // Before it runs: a job that fails at once starts its repair from what is known here.
             devices.Remember(id, request.Device);
             Func<IProgress<string>, CancellationToken, Task<JobOutcome>> work = request.Kind == JobKinds.Reinstall
                 ? (progress, token) => reinstall.RunAsync(new ReinstallRun(id, vm, commit, state, channel, options.Iso.SeedUser, request.FreshImage,
-                    request.Secrets), progress, token)
+                    request.Secrets, request.BackupMode ?? ReinstallBackupModes.Save, request.BackupId), progress, token)
                 : async (progress, token) =>
                 {
                     var dial = target;

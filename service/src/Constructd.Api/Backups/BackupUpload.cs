@@ -63,12 +63,17 @@ internal sealed class BackupUpload(HttpContext http, Vm vm, ConfigBackup backup,
 
         await using (await backups.LockAsync(vm.Owner, vm.Name, CancellationToken.None))
         {
-            if (await _store.GetAsync(backup.Id, CancellationToken.None) is not { IsOpen: true })
+            if (await _store.GetAsync(backup.Id, CancellationToken.None) is not { IsOpen: true } current)
             {
                 DeleteFiles();
                 backups.EndUpload(backup.Id, upload);
                 return BackupEndpoints.Fail(http, 409, "backup-not-open", "The session was closed during the upload.");
             }
+            // An import says which payload it brings: one that differs is refused here, before it completes, counts as the
+            // VM's latest backup or makes rotation remove an older one. Nothing is recorded against the VM's schedule.
+            if (current.Origin == BackupOrigins.Import && current.Sha256 is { Length: > 0 } expected
+                && !string.Equals(expected, sha256, StringComparison.OrdinalIgnoreCase))
+                return await CloseLockedAsync(new(409, "backup-corrupt", "The uploaded payload does not match the digest the import named; it was not stored.", null));
             _files.Publish(vm.Owner, vm.Name, backup.Id);
             var completedAt = clock.UtcNow;
             // Only a host-requested pre-reinstall backup pins itself; a slot's trigger is always "slot".

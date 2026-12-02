@@ -18,7 +18,7 @@ public sealed class RecoveryMarks(IHostConfigStore config)
     /// just before the delete, so from then on a retry starts at the create step.
     /// </summary>
     public sealed record Reinstall(DateTimeOffset Created, bool Active, string? JobId, string? BackupId, string? Fingerprint,
-        bool Nested, DateTimeOffset? DeletedAt);
+        bool Nested, DateTimeOffset? DeletedAt, string? Mode = null);
 
     /// <summary>A restore into the VM: set before the guest runs it, <paramref name="CompletedAt"/> when it finished.</summary>
     public sealed record Restore(DateTimeOffset Created, string BackupId, string JobId, DateTimeOffset StartedAt, DateTimeOffset? CompletedAt);

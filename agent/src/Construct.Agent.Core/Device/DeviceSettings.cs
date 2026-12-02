@@ -17,6 +17,12 @@ public sealed record DeviceSettingsValue
     /// <summary>The VMs (<c>engine/vm</c>) whose microphone passthrough is on.</summary>
     public IReadOnlyList<string> Mic { get; init; } = [];
 
+    /// <summary>
+    /// The capture device the microphone passthrough records from (<c>construct.micDevice</c>): an id from the device's
+    /// microphone list, or null for the system's default recording device.
+    /// </summary>
+    public string? MicDevice { get; init; }
+
     /// <summary>The notices put away on this device (a failed job's, by the UI's key), so every surface hides them; the newest 200.</summary>
     public IReadOnlyList<string> Dismissed { get; init; } = [];
 }

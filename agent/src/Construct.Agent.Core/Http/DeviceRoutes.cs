@@ -43,6 +43,8 @@ public static class DeviceRoutes
         {
             if (request.Channel is { } channel && AgentUpdater.ManifestUrl(channel, AgentUpdater.DefaultRepository) is null)
                 throw new AgentFailure(400, "invalid-channel", "A channel is stable, nightly or an https manifest URL.");
+            if (request.MicDevice is { } mic && mic.Length > 0 && (mic.Length > 512 || mic.Any(char.IsControl)))
+                throw new AgentFailure(400, "invalid-request", "micDevice is a device id from /api/device/microphones, or empty for the system default.");
             if (request.StartWithOs is { } start)
             {
                 if (device.Platform.StartWithOs is null) throw NotAvailable.Feature("Start with the OS");
@@ -53,6 +55,8 @@ public static class DeviceRoutes
             device.Settings.Update(s => s with
             {
                 Channel = request.Channel ?? s.Channel, AutoUpdate = request.AutoUpdate ?? s.AutoUpdate, Notifications = request.Notifications ?? s.Notifications,
+                // An empty string goes back to the system default; null leaves the choice as it is.
+                MicDevice = request.MicDevice is null ? s.MicDevice : request.MicDevice.Length == 0 ? null : request.MicDevice,
             });
             // This PC's engine follows the device's channel, so one update moves both (F17).
             if (request.Channel is { } changed && changed != before)
@@ -66,7 +70,17 @@ public static class DeviceRoutes
                 if (device.T3Desktop.Supported) _ = Task.Run(() => device.T3Desktop.CheckAndAutoApplyAsync(allowFreshInstallWithoutAutoUpdate: false, CancellationToken.None));
             }
             return TypedResults.Ok(Settings(device));
-        }).WithName("SetDeviceSettings").WithDescription("Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS, desktop notifications from the VMs.");
+        }).WithName("SetDeviceSettings").WithDescription("Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS, desktop notifications from the VMs, " +
+            "the microphone passthrough's capture device (`micDevice`, an id from /api/device/microphones; an empty string is the system default; it applies from the next capture start).");
+
+        api.MapGet("/device/microphones", async (CancellationToken ct) =>
+        {
+            var selected = device.Settings.Read().MicDevice;
+            if (device.Platform.Microphone is not { } microphone) return TypedResults.Ok(new MicrophonesView([], selected));
+            var devices = await microphone.EnumerateDevicesAsync(ct);
+            return TypedResults.Ok(new MicrophonesView([.. devices.Select(d => new MicrophoneView(d.Id, d.Name, d.IsDefault))], selected));
+        }).WithName("ListMicrophones")
+            .WithDescription("The capture devices the microphone passthrough can record from (WASAPI on Windows; empty where this device has no microphone support) and the chosen one (`selected`, null for the system default).");
 
         api.MapPost("/device/log", async (CancellationToken ct) =>
         {
@@ -84,6 +98,22 @@ public static class DeviceRoutes
         }).WithName("SaveDeviceFile")
             .WithDescription("Saves a text file the UI made (an export) on this device: the OS save dialog asks where, starting with `fileName`. " +
                 "`saved` with its `path`, or `cancelled` when the user closed the dialog. 400 for a name with a path or an oversized file; 501 not-available where this device has no save dialog (a browser then downloads it itself).");
+
+        // ---- backups kept on this device: the agent streams them between the engine and the file, never through the UI ----
+
+        api.MapPost("/engines/{engine}/vms/{vm}/backups/{backup}/save-file", async (DeviceAgent agent, string engine, string vm, string backup, CancellationToken ct) =>
+            TypedResults.Ok(await agent.SaveBackupToFileAsync(device.Platform, engine, vm, backup, ct))).WithName("SaveBackupFile")
+            .WithDescription("Saves a stored backup of the VM on this device: the OS save dialog asks where (a `.cbak` file in Downloads to start with), then the agent " +
+                "streams the backup from the engine into it with a header carrying its keys file, checked against its hash. The payload stays encrypted to the account's " +
+                "backup key. `saved` with its `path`, or `cancelled`; 501 not-available where this device has no save dialog; 409 save-failed when the file cannot be written.");
+
+        api.MapPost("/engines/{engine}/vms/{vm}/backups/restore-file", async (DeviceAgent agent, string engine, string vm,
+                [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] RestoreRequest? request, CancellationToken ct) =>
+            TypedResults.Ok(await agent.RestoreBackupFromFileAsync(device.Platform, engine, vm, request?.RequestId, ct))).WithName("RestoreBackupFile")
+            .WithDescription("Restores a backup file saved on this device into the VM: the OS open dialog asks which, the agent checks its header and that this account's " +
+                "backup key opens it, streams it to the engine under its own id (unless the host still has that backup) and starts the restore job. " +
+                "`started` with `jobId` and `backupId` (`imported` false when the host had it), or `cancelled`. 400 not-a-backup-file, 409 backup-key-not-held, " +
+                "backup-id-taken, backup-corrupt; 507 host-disk-space or backup-quota; 501 not-available where this device has no open dialog.");
 
         api.MapGet("/device/ssh-key", async (CancellationToken ct) =>
             TypedResults.Ok(new SshKeyView(await device.Ssh.EnsureDeviceKeyAsync("construct-agent", ct), device.Ssh.DeviceKeyPath))).WithName("GetDeviceSshKey")
@@ -218,7 +248,7 @@ public static class DeviceRoutes
     private static DeviceSettingsView Settings(DeviceServices device)
     {
         var value = device.Settings.Read();
-        return new(value.Channel, value.AutoUpdate, device.Platform.StartWithOs, value.Notifications);
+        return new(value.Channel, value.AutoUpdate, device.Platform.StartWithOs, value.Notifications, value.MicDevice);
     }
 }
 
@@ -227,9 +257,17 @@ public sealed record DeviceFeatures(string Platform, bool Notifications, bool Mi
 
 /// <param name="StartWithOs">Null where the platform cannot start the agent with the session.</param>
 /// <param name="Notifications">Desktop notifications from the VMs are shown (on by default).</param>
-public sealed record DeviceSettingsView(string Channel, bool AutoUpdate, bool? StartWithOs, bool Notifications);
+/// <param name="MicDevice">The microphone passthrough's capture device id, or null for the system default.</param>
+public sealed record DeviceSettingsView(string Channel, bool AutoUpdate, bool? StartWithOs, bool Notifications, string? MicDevice = null);
 
-public sealed record DeviceSettingsRequest(string? Channel = null, bool? AutoUpdate = null, bool? StartWithOs = null, bool? Notifications = null);
+/// <param name="MicDevice">A capture device id from /api/device/microphones; an empty string goes back to the system default.</param>
+public sealed record DeviceSettingsRequest(string? Channel = null, bool? AutoUpdate = null, bool? StartWithOs = null, bool? Notifications = null, string? MicDevice = null);
+
+/// <summary>A capture device: its id (what <c>micDevice</c> takes), its name, and whether it is the system default.</summary>
+public sealed record MicrophoneView(string Id, string Name, bool IsDefault);
+
+/// <param name="Selected">The chosen device id, or null for the system default.</param>
+public sealed record MicrophonesView(IReadOnlyList<MicrophoneView> Devices, string? Selected);
 
 /// <summary>A text file to save on this device: its suggested name (no folder), its text, and optionally the save dialog's filter.</summary>
 public sealed record SaveFileRequest(string FileName, string Content, string? FilterLabel = null, string? Extension = null);

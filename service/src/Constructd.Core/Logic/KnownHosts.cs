@@ -57,6 +57,18 @@ public static class KnownHosts
         return output.ToString();
     }
 
+    /// <summary>
+    /// <paramref name="text"/> with exactly <paramref name="keys"/> (<c>type base64</c>) for <paramref name="host"/>:<paramref name="port"/>:
+    /// every line for that address goes (<see cref="Remove"/>), the keys are added.
+    /// </summary>
+    public static string Replace(string text, string host, int port, IEnumerable<string> keys)
+    {
+        var output = new StringBuilder(Remove(text, host, port));
+        var name = HostName(host, port);
+        foreach (var key in keys) Append(output, name + " " + key);
+        return output.ToString();
+    }
+
     private static void Append(StringBuilder output, string line) => output.Append(line).Append('\n');
 
     private static bool HashedMatches(string hashed, string name)

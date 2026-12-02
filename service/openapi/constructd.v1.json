@@ -1167,6 +1167,270 @@
         }
       }
     },
+    "/api/v1/vms/{name}/boot": {
+      "get": {
+        "tags": [
+          "Constructd.Api"
+        ],
+        "operationId": "GetVmBoot",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmBootResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Constructd.Api"
+        ],
+        "operationId": "SetVmBoot",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrimaryBootEndpointsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmBootResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vms/{name}/disk": {
+      "get": {
+        "tags": [
+          "Constructd.Api"
+        ],
+        "operationId": "GetVmDisk",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmDiskResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Constructd.Api"
+        ],
+        "operationId": "SetVmDisk",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrimaryDiskEndpointsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmDiskResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vms/{name}/vscode-web": {
+      "get": {
+        "tags": [
+          "Constructd.Api"
+        ],
+        "operationId": "GetVmVsCodeWeb",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmVsCodeWebResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Constructd.Api"
+        ],
+        "operationId": "SetVmVsCodeWeb",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VsCodeWebEndpointsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmVsCodeWebResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/vms/{name}/memory-floor": {
       "get": {
         "tags": [
@@ -1934,6 +2198,175 @@
               "application/octet-stream": {
                 "schema": {
                   "$ref": "#/components/schemas/Stream"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vms/{name}/backups/import": {
+      "post": {
+        "tags": [
+          "BackupEndpoints"
+        ],
+        "operationId": "ImportBackup",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BackupImportRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupCreatedResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vms/{name}/backups/{id}/import/keys": {
+      "put": {
+        "tags": [
+          "Constructd.Api"
+        ],
+        "operationId": "PutImportedBackupKeys",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "The keys file (construct-backup-keys/1) saved with the backup."
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vms/{name}/backups/{id}/import/content": {
+      "put": {
+        "tags": [
+          "Constructd.Api"
+        ],
+        "operationId": "UploadImportedBackup",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupUploadedResponse"
                 }
               }
             }
@@ -6124,6 +6557,69 @@
         }
       }
     },
+    "/api/v1/vault/scrubs": {
+      "get": {
+        "tags": [
+          "VaultEndpoints"
+        ],
+        "operationId": "GetVaultPendingScrubs",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultScrubsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vault/scrubs/{vm}": {
+      "delete": {
+        "tags": [
+          "VaultEndpoints"
+        ],
+        "operationId": "ForgetVaultScrubs",
+        "parameters": [
+          {
+            "name": "vm",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/vault/device": {
       "get": {
         "tags": [
@@ -9597,6 +10093,34 @@
           "maxKeep": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "BackupImportRequest": {
+        "required": [
+          "backupId",
+          "estimatedBytes"
+        ],
+        "type": "object",
+        "properties": {
+          "backupId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "estimatedBytes": {
+            "type": [
+              "null",
+              "integer"
+            ],
+            "format": "int64"
+          },
+          "sha256": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -13729,6 +14253,20 @@
           }
         }
       },
+      "PrimaryBootEndpointsRequest": {
+        "required": [
+          "automaticCheckpoints"
+        ],
+        "type": "object",
+        "properties": {
+          "automaticCheckpoints": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          }
+        }
+      },
       "PrimaryCpuEndpointsRequest": {
         "required": [
           "cpus"
@@ -13737,6 +14275,21 @@
         "properties": {
           "cpus": {
             "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "PrimaryDiskEndpointsRequest": {
+        "required": [
+          "diskGb"
+        ],
+        "type": "object",
+        "properties": {
+          "diskGb": {
+            "type": [
+              "null",
+              "integer"
+            ],
             "format": "int32"
           }
         }
@@ -14213,6 +14766,13 @@
               "null",
               "string"
             ]
+          },
+          "historyRetentionDays": {
+            "type": [
+              "null",
+              "integer"
+            ],
+            "format": "int32"
           },
           "t3Code": {
             "type": [
@@ -16635,6 +17195,38 @@
           }
         }
       },
+      "VaultPendingScrubView": {
+        "required": [
+          "vm",
+          "count",
+          "names",
+          "since",
+          "delivered"
+        ],
+        "type": "object",
+        "properties": {
+          "vm": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "since": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "delivered": {
+            "type": "boolean"
+          }
+        }
+      },
       "VaultPromptFact": {
         "required": [
           "label",
@@ -16683,6 +17275,20 @@
           "applied": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "VaultScrubsResponse": {
+        "required": [
+          "vms"
+        ],
+        "type": "object",
+        "properties": {
+          "vms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VaultPendingScrubView"
+            }
           }
         }
       },
@@ -16828,6 +17434,29 @@
             "format": "date-time"
           },
           "jobId": {
+            "type": "string"
+          }
+        }
+      },
+      "VmBootResponse": {
+        "required": [
+          "checkpointsSupported",
+          "automaticCheckpoints",
+          "startsWithHost",
+          "startWithHostFollows"
+        ],
+        "type": "object",
+        "properties": {
+          "checkpointsSupported": {
+            "type": "boolean"
+          },
+          "automaticCheckpoints": {
+            "type": "boolean"
+          },
+          "startsWithHost": {
+            "type": "boolean"
+          },
+          "startWithHostFollows": {
             "type": "string"
           }
         }
@@ -17030,6 +17659,41 @@
           }
         }
       },
+      "VmDiskResponse": {
+        "required": [
+          "current",
+          "desired",
+          "pending",
+          "minimumGb",
+          "maximumGb",
+          "appliesOn"
+        ],
+        "type": "object",
+        "properties": {
+          "current": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "desired": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "pending": {
+            "type": "boolean"
+          },
+          "minimumGb": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "maximumGb": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "appliesOn": {
+            "type": "string"
+          }
+        }
+      },
       "VmIdentityResponse": {
         "required": [
           "vmName",
@@ -17167,6 +17831,12 @@
             "type": [
               "null",
               "boolean"
+            ]
+          },
+          "backupMode": {
+            "type": [
+              "null",
+              "string"
             ]
           }
         }
@@ -17964,6 +18634,50 @@
           }
         }
       },
+      "VmVsCodeWebResponse": {
+        "required": [
+          "wanted",
+          "installed",
+          "active",
+          "applied",
+          "problem",
+          "port"
+        ],
+        "type": "object",
+        "properties": {
+          "wanted": {
+            "type": "boolean"
+          },
+          "installed": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "active": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "applied": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "problem": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "VolumeCapacity": {
         "required": [
           "root",
@@ -17997,6 +18711,20 @@
           "availableBytes": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "VsCodeWebEndpointsRequest": {
+        "required": [
+          "on"
+        ],
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": [
+              "null",
+              "boolean"
+            ]
           }
         }
       },

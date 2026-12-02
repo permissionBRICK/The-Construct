@@ -199,7 +199,29 @@ export function Access() {
         <Table cols={[{ h: 'Secret', cls: 'm' }, { h: 'VM' }, { h: 'Reason', cls: 'x' }, { h: 'Left', cls: 'm' }, { h: '', cls: 'e' }]}
           rows={s.leases.map(l => [l.secret, l.vmName, l.reason || '–', l.left, na(s, 'take-back') ? '' : <Btn sm onClick={() => be.takeBack(l.id)}>Take back</Btn>])} />
       </Sec>}
+      {!na(s, 'vault') && <PendingScrubs />}
     </Page>
+  );
+}
+
+/** Secrets the user's VMs still have to scrub after their lease ended (names only). A VM that is gone or never comes back
+    keeps them waiting; Forget stops waiting, and copies of those secrets may stay on that VM. A scrub the VM already
+    received ("in progress") may still finish there after Forget; it is just never sent again. */
+function PendingScrubs() {
+  const { s, be } = useApp();
+  const scrubs = s.scrubs ?? [];
+  if (!scrubs.length) return null;
+  const hostName = (id: string) => s.hosts.find(h => h.id === id)?.name ?? id;
+  const many = new Set(scrubs.map(x => x.hostId)).size > 1;
+  return (
+    <Sec title="Waiting to be scrubbed">
+      <Table cols={[{ h: 'VM' }, { h: 'Secrets', cls: 'm' }, { h: 'Since', cls: 'x' }, { h: '', cls: 'e' }]}
+        rows={scrubs.map(x => [
+          <>{x.vm}{many && <span class="d"> on {hostName(x.hostId)}</span>}{x.delivered && <> <span title="The VM already has this scrub; it may still finish there even after Forget."><Tag>in progress</Tag></span></>}</>,
+          x.names.join(', '), x.since,
+          <Confirm key={`forget-${x.hostId}-${x.vm}`} label="Forget" verb={x.delivered ? `Forget; work already sent to ${x.vm} may still finish, other copies may stay` : `Forget; copies may stay on ${x.vm}`} onYes={() => be.forgetScrubs(x.hostId, x.vm)} />,
+        ])} />
+    </Sec>
   );
 }
 

@@ -345,4 +345,141 @@ public sealed class UpstreamTests
         Assert.Equal("svc", file["name"]!.GetValue<string>());
         Assert.True(file["valid"]!.GetValue<bool>());
     }
+
+    [Fact]
+    public async Task Push_publishes_the_local_version_of_a_tracked_profile_as_one_commit_and_never_forces()
+    {
+        string repo = "", first = "";
+        await using var rig = await MovedAsync(Shared((r, c) => (repo, first) = (r, c)));
+        // The fixture's repository has main checked out; let a push update it as a server's would.
+        RepoGit(repo, "config", "receive.denyCurrentBranch", "updateInstead");
+        var id = (await rig.Agent.GetAsync("api/upstream"))["links"]![0]!["id"]!.GetValue<string>();
+
+        // The local edit (hostPackages) is not upstream yet.
+        Assert.DoesNotContain("jq", RepoGit(repo, "show", "HEAD:projects/api.json"));
+        var pushed = await rig.Agent.PostAsync($"api/upstream/repos/{id}/push", new { message = "share jq" });
+        Assert.Equal("main", pushed["branch"]!.GetValue<string>());
+        var commit = pushed["commit"]!.GetValue<string>();
+        Assert.Equal("pushed", pushed["results"]![0]!["state"]!.GetValue<string>());
+        Assert.Equal(commit, RepoGit(repo, "rev-parse", "HEAD").Trim());
+        Assert.Equal(first, RepoGit(repo, "rev-parse", "HEAD^").Trim());
+        Assert.Equal("share jq", RepoGit(repo, "log", "-1", "--format=%s").Trim());
+        var published = JsonNode.Parse(RepoGit(repo, "show", "HEAD:projects/api.json"))!;
+        Assert.True(JsonNode.DeepEquals(await ProfileAsync(rig), published));
+        // Only the tracked file changed in that commit.
+        Assert.Equal("projects/api.json", RepoGit(repo, "diff", "--name-only", "HEAD^", "HEAD").Trim());
+
+        // The engine took the pushed version as its base: a refresh finds it up to date and the profile unchanged.
+        var refreshed = await rig.Agent.PostAsync("api/upstream/refresh", null);
+        Assert.Equal("up-to-date", File(refreshed)["state"]!.GetValue<string>());
+        Assert.Equal(commit, refreshed["links"]![0]!["commit"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(await ProfileAsync(rig), published));
+
+        // Nothing changed since: nothing is committed.
+        var again = await rig.Agent.PostAsync($"api/upstream/repos/{id}/push", null);
+        Assert.Null(again["commit"]);
+        Assert.Equal("up-to-date", again["results"]![0]!["state"]!.GetValue<string>());
+        Assert.Equal(commit, RepoGit(repo, "rev-parse", "HEAD").Trim());
+
+        // The default message names the profiles.
+        var engine = rig.Agent.Host.Upgrade.Bridge.Read().LocalEngine!;
+        var current = await rig.Agent.GetAsync($"api/engines/{engine}/api/v1/profiles/api");
+        var edited = current["profile"]!.DeepClone().AsObject();
+        edited["hostPackages"] = new JsonArray("jq", "ripgrep");
+        using (var put = await rig.Agent.Api.PutAsJsonAsync($"api/engines/{engine}/api/v1/profiles/api",
+                   new JsonObject { ["profile"] = edited, ["baseRevision"] = current["revision"]!.GetValue<long>() }))
+            Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        var second = await rig.Agent.PostAsync($"api/upstream/repos/{id}/push", new { profiles = new[] { "api" } });
+        Assert.Equal("config update from The Construct (api)", RepoGit(repo, "log", "-1", "--format=%s").Trim());
+        Assert.Equal(second["commit"]!.GetValue<string>(), RepoGit(repo, "rev-parse", "HEAD").Trim());
+        Assert.Contains("ripgrep", RepoGit(repo, "show", "HEAD:projects/api.json"));
+
+        // Refused: an unknown link, a profile it does not track, a message with control characters.
+        using (var missing = await rig.Agent.Api.PostAsJsonAsync("api/upstream/repos/0000000000000000/push", new { }))
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        using (var untracked = await rig.Agent.Api.PostAsJsonAsync($"api/upstream/repos/{id}/push", new { profiles = new[] { "other" } }))
+            Assert.Equal(HttpStatusCode.BadRequest, untracked.StatusCode);
+        using (var bad = await rig.Agent.Api.PostAsJsonAsync($"api/upstream/repos/{id}/push", new { message = "a\u0007b" }))
+            Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+    }
+
+    [Fact]
+    public async Task Push_leaves_out_a_profile_with_an_open_conflict_and_a_rejected_push_changes_nothing()
+    {
+        string repo = "";
+        await using var rig = await MovedAsync(Shared((r, _) => repo = r));
+        var id = (await rig.Agent.GetAsync("api/upstream"))["links"]![0]!["id"]!.GetValue<string>();
+        var engine = rig.Agent.Host.Upgrade.Bridge.Read().LocalEngine!;
+
+        // A push the server refuses (its checked-out branch, git's default): push-rejected or push-refused, nothing recorded.
+        var before = RepoGit(repo, "rev-parse", "HEAD").Trim();
+        using (var refused = await rig.Agent.Api.PostAsJsonAsync($"api/upstream/repos/{id}/push", new { }))
+        {
+            var text = await refused.Content.ReadAsStringAsync();
+            Assert.True(refused.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.UnprocessableEntity, text);
+            Assert.DoesNotContain(repo, text);
+        }
+        Assert.Equal(before, RepoGit(repo, "rev-parse", "HEAD").Trim());
+
+        // The same field changed on both sides: a conflict, and the profile is left out of a push until it is resolved.
+        RepoGit(repo, "config", "receive.denyCurrentBranch", "updateInstead");
+        var current = await rig.Agent.GetAsync($"api/engines/{engine}/api/v1/profiles/api");
+        var edited = current["profile"]!.DeepClone().AsObject();
+        edited["sdks"]!["node"] = "24";
+        using (var put = await rig.Agent.Api.PutAsJsonAsync($"api/engines/{engine}/api/v1/profiles/api",
+                   new JsonObject { ["profile"] = edited, ["baseRevision"] = current["revision"]!.GetValue<long>() }))
+            Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        var upstream = rig.Fixture.UpstreamCommit(repo, new Dictionary<string, string>
+        {
+            ["projects/api.json"] = """{"name":"api","repos":[{"url":"https://example.test/api.git"}],"sdks":{"node":"18"}}""",
+        });
+        Assert.Equal("conflict", File(await rig.Agent.PostAsync("api/upstream/refresh", null))["state"]!.GetValue<string>());
+        var pushed = await rig.Agent.PostAsync($"api/upstream/repos/{id}/push", null);
+        Assert.Null(pushed["commit"]);
+        Assert.Equal("conflict", pushed["results"]![0]!["state"]!.GetValue<string>());
+        Assert.Equal(upstream, RepoGit(repo, "rev-parse", "HEAD").Trim());
+    }
+
+    [Fact]
+    public async Task Push_never_overwrites_a_file_changed_upstream_since_the_last_sync()
+    {
+        string repo = "";
+        await using var rig = await MovedAsync(Shared((r, _) => repo = r));
+        var id = (await rig.Agent.GetAsync("api/upstream"))["links"]![0]!["id"]!.GetValue<string>();
+
+        // A colleague changes another field upstream after the last refresh; the local edit (hostPackages) is not pushed yet.
+        var upstream = rig.Fixture.UpstreamCommit(repo, new Dictionary<string, string>
+        {
+            ["projects/api.json"] = """{"name":"api","repos":[{"url":"https://example.test/api.git"}],"sdks":{"node":"22"}}""",
+        });
+        RepoGit(repo, "config", "receive.denyCurrentBranch", "updateInstead");
+
+        // Left out: the remote edit is merged here instead of being replaced by the older local copy.
+        var pushed = await rig.Agent.PostAsync($"api/upstream/repos/{id}/push", null);
+        Assert.Null(pushed["commit"]);
+        Assert.Equal("conflict", pushed["results"]![0]!["state"]!.GetValue<string>());
+        Assert.Equal(upstream, RepoGit(repo, "rev-parse", "HEAD").Trim());
+        var profile = await ProfileAsync(rig);
+        Assert.Equal("22", profile["sdks"]!["node"]!.GetValue<string>());
+        Assert.Equal("""["jq"]""", profile["hostPackages"]!.ToJsonString());
+
+        // Pushed again: both edits are published.
+        var again = await rig.Agent.PostAsync($"api/upstream/repos/{id}/push", null);
+        Assert.Equal("pushed", again["results"]![0]!["state"]!.GetValue<string>());
+        var published = RepoGit(repo, "show", "HEAD:projects/api.json");
+        Assert.Contains("22", published);
+        Assert.Contains("jq", published);
+    }
+
+    private static string RepoGit(string repo, params string[] args)
+    {
+        var info = new System.Diagnostics.ProcessStartInfo("git") { RedirectStandardError = true, RedirectStandardOutput = true };
+        foreach (var a in new[] { "-C", repo }.Concat(args)) info.ArgumentList.Add(a);
+        using var p = System.Diagnostics.Process.Start(info)!;
+        var output = p.StandardOutput.ReadToEndAsync();
+        var error = p.StandardError.ReadToEnd();
+        p.WaitForExit();
+        Assert.True(p.ExitCode == 0, "git " + string.Join(' ', args) + ": " + error);
+        return output.Result;
+    }
 }

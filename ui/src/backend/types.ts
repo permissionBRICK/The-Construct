@@ -29,7 +29,8 @@ export interface VmSettings {
     t3Code: boolean; t3Web: boolean; t3Channel: Channel; t3Patched: boolean; t3AutoApprove: boolean;
     vscodeWeb: boolean; vscodeTunnel: boolean; smb: boolean; mic: boolean; claudeLive: boolean; opencodeWatcher: boolean; t3ProxyUrl: string;
   };
-  identity: { gitName: string; gitEmail: string; keepCredentials: boolean; historyDays: '30' | '90' | 'all' };
+  /** `historyDays`: the days of chat history the VM's backups keep, as text (`30`, `90`, another count the VM holds), or `all`. */
+  identity: { gitName: string; gitEmail: string; keepCredentials: boolean; historyDays: string };
   /** The coding agents chosen for the VM. One turned off stays installed but is no longer updated or configured. */
   agents: Record<AgentId, boolean>;
   /** The guest's swap file: `auto` or whole GB 0-128 (`swapSize`). */
@@ -95,6 +96,13 @@ export interface Vm {
   projectsOn: string[];
   forwards: Forward[];
   sharing: { vscodeWeb: boolean; smb: boolean; mic: boolean };
+  /** VS Code web as the VM last answered (a read or a switch): not applied yet (the VM is off, was not reached, or its unit
+      is not where the setting wants it) with why, and the port the guest configured; null before any answer. */
+  vscodeWebLive?: { applied: boolean; problem: string | null; port?: number } | null;
+  /** The disk size the next reinstall builds and its bounds on this host; undefined until read. */
+  diskSize?: { currentGb: number; desiredGb: number; minGb: number; maxGb: number; pending: boolean } | null;
+  /** Automatic checkpoints can be switched on this host (Hyper-V); false on Proxmox or an external endpoint; undefined until read. */
+  checkpointsSupported?: boolean;
   /** This device's link to the VM: its SSH alias and whether the alias is in the SSH config; null when the device has none. */
   link?: { alias: string; sshConfig: string | null; share: string | null } | null;
   backups: Backup[];
@@ -355,7 +363,21 @@ export interface Prefs {
   autoUpdate: boolean;
   startWithOs: boolean;
   notifications: boolean;
+  /** The microphone passthrough's capture device (`construct.micDevice`), or null for the system default. */
+  micDevice?: string | null;
 }
+
+/** A capture device this device's microphone passthrough can record from. */
+export interface Microphone { id: string; name: string; isDefault: boolean }
+
+/** What happens to the VM's data at a reinstall: a new backup restored (`save`), a stored one restored (`existing`), or nothing kept (`wipe`). */
+export type ReinstallBackup = { mode: 'save' } | { mode: 'existing'; backupId: string } | { mode: 'wipe' };
+
+/** Secrets a VM still has to scrub after their lease ended: names only, never values. */
+export interface PendingScrub { hostId: string; vm: string; count: number; names: string[]; since: string; delivered: boolean }
+
+/** What a push to an upstream config repo did, per profile: pushed, up-to-date, conflict (left out) or missing. */
+export interface UpstreamPushResult { branch: string; commit: string | null; results: { profile: string; path: string; state: string; message?: string | null }[] }
 
 /** The one-time upgrade's steps in their order: the engine on this PC, the recovery code, the old programs
     closed, the conversion. Once it is converted the normal screens show at once (R9). */
@@ -474,6 +496,8 @@ export interface State {
   signIn?: SignIn | null;
   /** Upstream config repos shared profiles come from (design 9.7); null when none is linked. */
   upstream?: Upstream | null;
+  /** Secrets the user's VMs still have to scrub, per VM and host; undefined where no host could say. */
+  scrubs?: PendingScrub[];
   /** True while the first read from the agent and its engines has not produced VMs or finished yet. */
   loading?: boolean;
   /** True when the one-time automatic-update discovery tooltip is eligible to show off the Update button. */
@@ -617,7 +641,8 @@ export interface Backend {
   power(vmId: string, on: boolean): void;
   restart(vmId: string): void;
   reprovision(vmId: string): void;
-  reinstall(vmId: string, freshImage: boolean): void;
+  /** `backup` says what is kept: a new backup restored afterwards (the default), a stored one, or nothing. */
+  reinstall(vmId: string, freshImage: boolean, backup?: ReinstallBackup): void;
   /** Updates everything the user owns: this device, hosts they administer, their own VMs. */
   updateEverything(): void;
   /** The secondary choice: update only this VM's payload and reprovision it. */
@@ -663,12 +688,18 @@ export interface Backend {
   importUpstreamFiles(id: string, files: { path: string; as?: string }[]): Promise<UpstreamImportResult>;
   /** Unlinks an upstream config repo; already-imported profiles stay in the account. */
   removeUpstreamRepo(id: string): Promise<void>;
+  /** Publishes the account's version of the repo's tracked profiles (all, or `profiles`) as one commit, never forced. */
+  pushUpstream(id: string, profiles?: string[], message?: string): Promise<UpstreamPushResult>;
   closeForward(vmId: string, forwardId: string): void;
   /** This device's SSH config: write the VM's `Host` alias again, or remove it. */
   setSshAlias(vmId: string, on: boolean): void;
   setSharing(vmId: string, key: keyof Vm['sharing'], on: boolean): void;
   backupNow(vmId: string): void;
   restoreBackup(vmId: string, backupId: string): void;
+  /** Saves a stored backup as a file on this PC (the agent's save dialog; the agent streams it, it never passes the page). */
+  saveBackupFile(vmId: string, backupId: string): void;
+  /** Restores a backup file from this PC into the VM (the agent's open dialog). */
+  restoreBackupFile(vmId: string): void;
   deleteBackup(vmId: string, backupId: string): void;
   pinBackup(vmId: string, backupId: string, pinned: boolean): void;
   setBackupSchedule(vmId: string, schedule: Partial<Vm['backupSchedule']>): void;
@@ -694,6 +725,8 @@ export interface Backend {
   setVaultMode(hostId: string, mode: 'available' | 'locked'): void;
   setAutoApprove(name: string, on: boolean): void;
   takeBack(leaseId: string): void;
+  /** Stops waiting for a VM's pending scrubs: copies of those secrets may stay on it. */
+  forgetScrubs(hostId: string, vm: string): void;
   startPairing(): void;
   /** On the approving device: the code the new device shows. */
   enterPairingCode(code: string): void;
@@ -767,8 +800,10 @@ export interface Backend {
   enableAutoUpdateFromTip(): void;
   /** The recovery code to show in place. A backend with `code-reveal` in `na` issues a new one instead. */
   showRecoveryCode(): string[] | Promise<string[]>;
-  /** Hand the recovery code to the shell: a file picker for saving, or the print dialog. */
-  exportRecoveryCode(how: 'file' | 'print'): void;
+  /** The recovery code shown on screen, kept: as a text file this device's save dialog writes, or on paper. */
+  exportRecoveryCode(how: 'file' | 'print', code: string[], account?: string | null): void;
+  /** The capture devices the microphone passthrough can use; empty where this device has none. */
+  microphones(): Promise<Microphone[]>;
   openLog(): void;
   /** The one-time upgrade: runs the current step again or goes on from it; the backend decides which step that is.
       `deviceName` names this device at the recovery step. */

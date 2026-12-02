@@ -79,6 +79,12 @@ internal static class HyperVScript
     public static string SetNested(string vmName, bool enabled) => Build(
         $"Set-ConstructVmNested -Name {PowerShellLiteral.Quote(ArgumentGuard.VmName(vmName))} -Enabled {PowerShellLiteral.Bool(enabled)}");
 
+    public static string GetAutomaticCheckpoints(string vmName) => Build(
+        $"$result = [bool](Get-ConstructVmAutomaticCheckpoints -Name {PowerShellLiteral.Quote(ArgumentGuard.VmName(vmName))})");
+
+    public static string SetAutomaticCheckpoints(string vmName, bool enabled) => Build(
+        $"Set-ConstructVmAutomaticCheckpoints -Name {PowerShellLiteral.Quote(ArgumentGuard.VmName(vmName))} -Enabled {PowerShellLiteral.Bool(enabled)}");
+
     public static string SetStartWithHost(string vmName, bool enabled) => Build(
         $"Set-ConstructVmStartWithHost -Name {PowerShellLiteral.Quote(ArgumentGuard.VmName(vmName))} -Enabled {PowerShellLiteral.Bool(enabled)}");
 

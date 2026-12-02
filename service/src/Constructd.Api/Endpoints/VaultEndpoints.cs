@@ -51,6 +51,8 @@ public static class VaultEndpoints
         api.MapPost("/vault/approvals/{id}", DecideAsync).RequireAuthorization(Policies.VaultApprover).Audited("vault.approval", "id").WithName("DecideVaultApproval").Produces(StatusCodes.Status204NoContent);
         api.MapGet("/vault/files", GetFilesAsync).RequireAuthorization(Policies.VaultApprover).WithName("GetVaultFiles").Produces<VaultFilesResponse>();
         api.MapPost("/vault/files/{id}", DecideFileAsync).RequireAuthorization(Policies.VaultApprover).Audited("vault.file", "id").WithName("DecideVaultFile").Produces(StatusCodes.Status204NoContent);
+        api.MapGet("/vault/scrubs", GetPendingScrubsAsync).RequireAuthorization(Policies.VaultApprover).WithName("GetVaultPendingScrubs").Produces<VaultScrubsResponse>();
+        api.MapDelete("/vault/scrubs/{vm}", ForgetScrubsAsync).RequireAuthorization(Policies.VaultApprover).Audited("vault.scrubs.forget", "vm").WithName("ForgetVaultScrubs").Produces(StatusCodes.Status204NoContent);
         api.MapGet("/vault/device", WhoAmI).RequireAuthorization(Policies.VaultDevice).WithName("GetVaultDevice");
 
         // ---- the guest (its own primary VM's token) -----------------------------------------
@@ -239,6 +241,16 @@ public static class VaultEndpoints
     {
         http.SetAuditDetail($"action={request?.Action ?? "-"}, by={(http.User.IsVaultDevice() ? "device" : "user")}");
         await vault.DecideFileAsync(Owner(http), id, request?.Action, ct).ConfigureAwait(false);
+        return Results.NoContent();
+    });
+
+    private static async Task<IResult> GetPendingScrubsAsync(HttpContext http, VaultHostService vault, CancellationToken ct) =>
+        Results.Ok(new VaultScrubsResponse(await vault.PendingScrubsAsync(Owner(http), ct).ConfigureAwait(false)));
+
+    private static Task<IResult> ForgetScrubsAsync(string vm, HttpContext http, VaultHostService vault, CancellationToken ct) => Run(http, async () =>
+    {
+        var forgotten = await vault.ForgetScrubsAsync(Owner(http), vm, ct).ConfigureAwait(false);
+        http.SetAuditDetail($"forgotten={forgotten}");
         return Results.NoContent();
     });
 

@@ -91,6 +91,7 @@ public static partial class ProvisionScript
         Add("MIC_PASSTHROUGH", s.MicPassthrough ?? "false");
         Add("OPENCODE_BACKGROUND_WATCHER", s.OpenCodeBackgroundWatcher);
         Add("SWAP_SIZE_GB", s.SwapSizeGb);
+        Add("HISTORY_RETENTION_DAYS", s.HistoryRetentionDays?.ToString(System.Globalization.CultureInfo.InvariantCulture));
         Add("T3CODE", s.T3Code);
         Add("T3CODE_CHANNEL", s.T3CodeChannel);
         Add("T3CODE_BUILD_SOURCE", s.T3CodeBuildSource);
@@ -138,6 +139,12 @@ public static partial class ProvisionScript
         vars.Add(new("GIT_CLONE_SKIP_HOSTS_B64", s.GitCloneSkipHostsB64 ?? string.Empty));
         return vars;
     }
+
+    /// <summary>The longest chat history a backup keeps by days (ten years); 0 keeps all of it.</summary>
+    public const int MaxHistoryRetentionDays = 3650;
+
+    /// <summary>A <c>HISTORY_RETENTION_DAYS</c> the engine sends: 0 (all) to <see cref="MaxHistoryRetentionDays"/>.</summary>
+    public static bool IsHistoryRetention(int? days) => days is >= 0 and <= MaxHistoryRetentionDays;
 
     /// <summary>
     /// A <c>SWAP_SIZE_GB</c> as <c>bin/setup-swap.sh</c> takes it: <c>auto</c>, or a whole number of GiB from 0 to

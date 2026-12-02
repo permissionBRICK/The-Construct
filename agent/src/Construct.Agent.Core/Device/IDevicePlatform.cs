@@ -69,6 +69,21 @@ public interface IDevicePlatform
     Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct) =>
         Task.FromException<SaveFileResult>(NotAvailable.Feature("Saving a file"));
 
+    /// <summary>
+    /// Asks where to save a file the agent then writes itself (a backup streamed from an engine, never through the UI): the
+    /// OS save dialog, starting with <paramref name="suggestedName"/> in the user's Downloads, asking before it replaces a
+    /// file. The chosen full path, or null when the user closed the dialog. Platforms without one answer <see cref="NotAvailable"/>.
+    /// </summary>
+    Task<string?> PickSavePathAsync(string suggestedName, string? filterLabel, string? extension, CancellationToken ct) =>
+        Task.FromException<string?>(NotAvailable.Feature("A save dialog"));
+
+    /// <summary>
+    /// Asks which existing file to open (a backup file to restore): the OS open dialog, filtered to <c>*.extension</c> when
+    /// given. The chosen full path, or null when the user closed the dialog. Platforms without one answer <see cref="NotAvailable"/>.
+    /// </summary>
+    Task<string?> PickOpenPathAsync(string? filterLabel, string? extension, CancellationToken ct) =>
+        Task.FromException<string?>(NotAvailable.Feature("An open dialog"));
+
     /// <summary>Whether the agent starts with the user's session; null when this platform cannot say.</summary>
     bool? StartWithOs { get; }
 

@@ -23,11 +23,7 @@ public sealed partial class DeviceAgent
         var path = $"api/v1/vms/{Uri.EscapeDataString(vm)}/backups/{Uri.EscapeDataString(backupId)}";
         var keysFile = await EngineSendAsync(entry, HttpMethod.Get, path + "/keys", null, ct).ConfigureAwait(false)
             ?? throw new AgentFailure(404, "not-found", "The backup has no keys file.");
-        var keys = await OpenKeysAsync(ct).ConfigureAwait(false);
-        var keysJson = keysFile.ToJsonString();
-        var backupKey = BackupKeyFile.Unwrap(keysJson, backupId, keys.Backup)
-            ?? await LegacyBackupKeyAsync(keysJson, backupId, ct).ConfigureAwait(false)
-            ?? throw new AgentFailure(409, "backup-key-not-held", "Neither this account's backup key nor an old backup key it holds opens that backup.");
+        var backupKey = await UnwrapBackupKeyAsync(keysFile.ToJsonString(), backupId, ct).ConfigureAwait(false);
         var answer = await EngineSendAsync(entry, HttpMethod.Post, $"api/v1/vms/{Uri.EscapeDataString(vm)}/jobs",
             new { kind = "restore", requestId = requestId is { Length: > 0 } ? requestId : Guid.NewGuid().ToString("n"), backupId, secrets = new { backupKey } }, ct)
             .ConfigureAwait(false);

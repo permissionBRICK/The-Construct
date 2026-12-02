@@ -268,6 +268,26 @@ function UpstreamRepos({ u }: { u: Upstream | null }) {
     }
   };
 
+  // Publishing this account's versions upstream: one commit, never forced; what came of it shows under the repository.
+  const [pushing, setPushing] = useState<string | null>(null);
+  const [pushed, setPushed] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const push = async (id: string) => {
+    if (pushing) return;
+    setPushing(id);
+    try {
+      const r = await be.pushUpstream(id);
+      const left = r.results.filter(x => x.state !== 'pushed' && x.state !== 'up-to-date');
+      const done = r.results.filter(x => x.state === 'pushed').map(x => x.profile);
+      const text = (r.commit ? `Pushed ${done.join(', ')} to ${r.branch} (${r.commit.slice(0, 8)})` : 'Nothing to push; upstream has these versions')
+        + (left.length ? `. Left out: ${left.map(x => `${x.profile} (${x.message ?? x.state})`).join(', ')}` : '');
+      setPushed(p => ({ ...p, [id]: { ok: left.length === 0, text } }));
+    } catch (e) {
+      setPushed(p => ({ ...p, [id]: { ok: false, text: e instanceof Error ? e.message : String(e) } }));
+    } finally {
+      setPushing(null);
+    }
+  };
+
   const removeRepo = async (id: string) => {
     if (picker?.id === id) closePicker();
     try {
@@ -393,9 +413,12 @@ function UpstreamRepos({ u }: { u: Upstream | null }) {
             <Row l={<span class="upurl"><code title={r.url}>{r.url}</code>{r.ref && <Tag>{r.ref}</Tag>}</span>}>
               <span class="d">{r.files.length} {r.files.length === 1 ? 'profile' : 'profiles'}{u?.when ? ` · ${u.when}` : ''}</span>
               <Btn sm icon="save" onClick={() => void openImport(r.id)} disabled={loadingId === r.id}>{loadingId === r.id ? 'Fetching…' : 'Import'}</Btn>
+              {r.files.length > 0 && <Confirm label={pushing === r.id ? 'Pushing…' : 'Push'} danger={false} disabled={pushing !== null}
+                verb={`Push ${r.files.length} ${r.files.length === 1 ? 'profile' : 'profiles'} to ${r.ref ?? 'its default branch'}`} onYes={() => void push(r.id)} />}
               <Confirm label="Remove" verb="Remove" onYes={() => void removeRepo(r.id)} />
             </Row>
             {issue && <div class="line"><span class="badc">{issue}</span></div>}
+            {pushed[r.id] && <div class="line" role="status"><span class={pushed[r.id].ok ? 'okc' : 'badc'}>{pushed[r.id].text}</span></div>}
           </div>
         );
       })}
@@ -529,7 +552,8 @@ export function Connections({ vm }: { vm: Vm }) {
         {vm.link?.sshConfig === 'failed' && <div class="line badc">The alias could not be written to the SSH config</div>}
       </Sec>
       <Sec title="Sharing">
-        <Row l={<>VS Code web <span class="d m">:8000</span></>}>{na(s, 'sharing') ? <span class="d">Not available yet</span> : <Switch on={vm.sharing.vscodeWeb} onChange={v => be.setSharing(vm.id, 'vscodeWeb', v)} label="VS Code web" />}</Row>
+        <Row l={<>VS Code web <span class="d m">:{vm.vscodeWebLive?.port ?? 8000}</span></>}>{na(s, 'sharing') ? <span class="d">Not available yet</span> : <Switch on={vm.sharing.vscodeWeb} onChange={v => be.setSharing(vm.id, 'vscodeWeb', v)} label="VS Code web" />}</Row>
+        {vm.vscodeWebLive && !vm.vscodeWebLive.applied && <div class="line d">{vscodeWebPending(vm.vscodeWebLive.problem)}</div>}
         <Row l={<>SMB share {vm.link?.share && <span class="d m">{vm.link.share}</span>}</>}>{can && !can.share ? off : <Switch on={vm.sharing.smb} onChange={v => be.setSharing(vm.id, 'smb', v)} label="SMB share" />}</Row>
         <Row l="Microphone">{can && !can.mic ? off : <Switch on={vm.sharing.mic} onChange={v => be.setSharing(vm.id, 'mic', v)} label="Microphone" />}</Row>
       </Sec>
@@ -543,7 +567,10 @@ export function Backups({ vm }: { vm: Vm }) {
   const { s, be } = useApp();
   return (
     <Page>
-      <Head title="Backups" back={useBack()} acts={<Btn sm icon="plus" onClick={() => be.backupNow(vm.id)}>Back up now</Btn>} />
+      <Head title="Backups" back={useBack()} acts={<>
+        <Confirm label="Restore from file" danger={false} sm disabled={na(s, 'restore')} onYes={() => be.restoreBackupFile(vm.id)} />{' '}
+        <Btn sm icon="plus" onClick={() => be.backupNow(vm.id)}>Back up now</Btn>
+      </>} />
       <Sec title="Schedule">
         <Row l="Every"><Seg label="Every" opts={withValue([6, 12, 24], vm.backupSchedule.everyH)} labels={{ [vm.backupSchedule.everyH]: `${vm.backupSchedule.everyH} h`, 6: '6 h', 12: '12 h', 24: '24 h' }} value={vm.backupSchedule.everyH} onChange={v => be.setBackupSchedule(vm.id, { everyH: v })} /></Row>
         <Row l="Keep"><Seg label="Keep" opts={withValue([5, 10, 20], vm.backupSchedule.keep)} value={vm.backupSchedule.keep} onChange={v => be.setBackupSchedule(vm.id, { keep: v })} /></Row>
@@ -553,6 +580,7 @@ export function Backups({ vm }: { vm: Vm }) {
         <Table cols={[{ h: 'When' }, { h: 'Kind', cls: 'x' }, { h: 'Size', cls: 'x m' }, { h: 'Files', cls: 'x m' }, { h: '', cls: 'e' }]}
           rows={vm.backups.map(b => [<>{b.at}{b.protected && <> <Tag>protected</Tag></>}</>, b.kind, b.size, b.files === null ? '–' : b.files.toLocaleString('en-US'), <>
             <button type="button" class={`lk ${b.pinned ? 'on' : ''}`} aria-pressed={b.pinned} title="Protect" aria-label="Protect" onClick={() => be.pinBackup(vm.id, b.id, !b.pinned)}><Icon n="lock" /></button>{' '}
+            <Btn sm icon="save" title="Save to this PC" onClick={() => be.saveBackupFile(vm.id, b.id)}>Save</Btn>{' '}
             <Confirm key={`restore-${b.id}`} label="Restore" danger={false} disabled={na(s, 'restore')} onYes={() => be.restoreBackup(vm.id, b.id)} />{' '}
             <Confirm key={`delete-${b.id}`} label="Delete" icon="trash" verb={b.protected ? 'Delete protected' : 'Delete'} onYes={() => be.deleteBackup(vm.id, b.id)} />
           </>])} />
@@ -592,8 +620,11 @@ export function Settings({ vm }: { vm: Vm }) {
             </div>
           )}
           {na(s, 'vm-boot') ? null : <>
-          <Row l="Checkpoints"><Switch on={st.hw.checkpoints} onChange={v => save({ hw: { checkpoints: v } })} label="Checkpoints" /></Row>
-          <Row l="Start with host"><Switch on={st.hw.startWithHost} onChange={v => save({ hw: { startWithHost: v } })} label="Start with host" /></Row>
+          <Row l="Checkpoints">{vm.checkpointsSupported === false
+            ? <span class="d">Not on this host</span>
+            : <Switch on={st.hw.checkpoints} onChange={v => save({ hw: { checkpoints: v } })} label="Checkpoints" disabled={vm.checkpointsSupported === undefined} />}</Row>
+          {/* The host starts a VM with itself when the VM's idle policy keeps it running; it is not switched here. */}
+          <Row l="Start with host"><span class="d" title="Follows the idle policy below">{st.hw.startWithHost ? 'Yes' : 'No'}, by the idle policy</span></Row>
           </>}
           {na(s, 'vm-services') ? null : <SwapSize value={st.swap.sizeGb} tag={tag('swap')} onSave={v => save({ swap: { sizeGb: v } })} />}
         </Sec>
@@ -603,8 +634,8 @@ export function Settings({ vm }: { vm: Vm }) {
           </Sec>
         )}
         <Sec title="Disk and system" right={tag('disk')}>
-          {na(s, 'vm-disk') ? <NotYet /> : <><Row l={<>Disk <span class="d">GB</span></>}><Seg label="Disk" opts={[60, 120, 240] as const} value={st.disk.diskGb as 120} onChange={v => save({ disk: { diskGb: v } })} /></Row>
-          <Row l="Ubuntu"><Seg label="Ubuntu" opts={['22.04', '24.04'] as const} value={st.disk.ubuntu as '24.04'} onChange={v => save({ disk: { ubuntu: v } })} /></Row></>}
+          {na(s, 'vm-disk') ? <NotYet /> : <><DiskSize vm={vm} onSave={diskGb => save({ disk: { diskGb } })} />
+          <Row l="Ubuntu"><span class="d">{st.disk.ubuntu || '24.04'} LTS, set by the host</span></Row></>}
         </Sec>
         <Sec title="When idle">
           <Row l={<>After <span class="d">min</span></>}><Seg label="Idle after" opts={withValue([15, 30, 60], st.idle.afterMin)} value={st.idle.afterMin} onChange={v => save({ idle: { afterMin: v } })} /></Row>
@@ -648,7 +679,7 @@ export function Settings({ vm }: { vm: Vm }) {
         </Sec>
         <Sec title="Login">
           <Row l={<>Password <span class="d m">agent</span></>}>{na(s, 'vm-password') ? <span class="d">Not available yet</span> : <PasswordChange vm={vm} />}</Row>
-          <Row l={<>Chat history in backups <span class="d">days</span></>}>{na(s, 'vm-history') ? <span class="d">Not available yet</span> : <Seg label="Chat history" opts={['30', '90', 'all'] as const} labels={{ all: 'All' }} value={st.identity.historyDays} onChange={v => save({ identity: { historyDays: v } })} />}</Row>
+          <Row l={<>Chat history in backups <span class="d">days</span></>}>{na(s, 'vm-history') ? <span class="d">Not available yet</span> : <Seg label="Chat history" opts={HISTORY.includes(st.identity.historyDays) ? HISTORY : [...HISTORY.slice(0, -1), st.identity.historyDays, 'all']} labels={{ all: 'All' }} value={st.identity.historyDays} onChange={v => save({ identity: { historyDays: v } })} />}</Row>
         </Sec>
       </>
     ),
@@ -739,6 +770,44 @@ function BlurField({ label, value, onSave }: { label: string; value: string; onS
 /** The swap file size, saved on blur or Enter. It shows the stored value unless something was typed, so only a
     typed value is ever saved, also one equal to the shown `auto` that is only the default; the field turns red while
     the typed value is not one the guest takes. What it takes is in the field's tooltip (finding 25). */
+const HISTORY = ['30', '90', 'all'];
+
+/** Why a VS Code web switch has not reached the VM yet. */
+function vscodeWebPending(problem: string | null): string {
+  if (problem === 'vm-not-running') return 'Saved; it starts with the VM.';
+  if (problem === 'not-installed') return 'Saved; installed at the next reprovision.';
+  return 'Saved; the VM did not take it now, it applies at its next start.';
+}
+
+/** The disk size the next reinstall builds, within what the host allows; a disk is never resized in place. */
+function DiskSize({ vm, onSave }: { vm: Vm; onSave: (gb: number) => void }) {
+  const d = vm.diskSize;
+  const [typed, setTyped] = useState<string | null>(null);
+  const [bad, setBad] = useState(false);
+  const value = d?.desiredGb ?? vm.settings.disk.diskGb;
+  const commit = () => {
+    if (typed === null) return;
+    const n = Number(typed.trim());
+    const ok = Number.isInteger(n) && n >= (d?.minGb ?? 8) && n <= (d?.maxGb ?? 8192);
+    setBad(!ok);
+    if (!ok) return;
+    setTyped(null);
+    if (n !== value) onSave(n);
+  };
+  return (
+    <>
+      <Row l={<>Disk <span class="d">GB</span></>}>
+        <input class={`in m short ${bad ? 'bad' : ''}`} aria-label="Disk" aria-invalid={bad} inputMode="numeric"
+          title={d ? `${d.minGb} to ${d.maxGb} GB on this host` : undefined} value={typed ?? String(value)}
+          onInput={e => setTyped(e.currentTarget.value)} onBlur={commit} onKeyDown={e => { if (e.key === 'Enter') commit(); }} />
+        {d && <span class="d"> of up to {d.maxGb}</span>}
+      </Row>
+      {bad && d && <div class="line badc">Between {d.minGb} and {d.maxGb} GB on this host</div>}
+      {d?.pending && <div class="line d">Now {d.currentGb} GB; the next reinstall builds {d.desiredGb} GB</div>}
+    </>
+  );
+}
+
 function SwapSize({ value, tag, onSave }: { value: string; tag: preact.JSX.Element; onSave: (v: string) => void }) {
   const [typed, setTyped] = useState<string | null>(null);
   const [bad, setBad] = useState(false);
