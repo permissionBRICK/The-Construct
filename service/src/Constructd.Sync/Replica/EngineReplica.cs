@@ -42,7 +42,7 @@ public abstract record SubmitOutcome
 public abstract record ResolveOutcome
 {
     /// <summary>The profile was written and the conflict closed, in one batch.</summary>
-    public sealed record Resolved(long ProfileRevision) : ResolveOutcome;
+    public sealed record Resolved(long ProfileRevision, string? ProfileId = null) : ResolveOutcome;
 
     /// <summary>Somebody else closed the conflict first; nothing was written.</summary>
     public sealed record AlreadyClosed : ResolveOutcome;
@@ -552,13 +552,18 @@ public sealed partial class EngineReplica : IDisposable
     /// closes the conflict in one batch. No claims: when another resolver closed it first, the batch
     /// fails and this returns <see cref="ResolveOutcome.AlreadyClosed"/>. When the profile changed
     /// meanwhile, the resolution is merged with the change, or the conflict is computed again.
-    /// Online: the store must be reachable.
+    /// Online: the store must be reachable. A null <paramref name="resolved"/> resolves the conflict in favour of the
+    /// deletion: the profile's tombstone and the closing of the conflict go in one batch (only the closing when the
+    /// profile is deleted already).
     /// </summary>
-    public async Task<ResolveOutcome> ResolveAsync(string conflictId, JsonObject resolved, string? origin, CancellationToken ct = default)
+    public async Task<ResolveOutcome> ResolveAsync(string conflictId, JsonObject? resolved, string? origin, CancellationToken ct = default)
     {
-        var problems = ProfileRules.Validate(resolved);
-        if (problems.Count > 0) throw new InvalidProfileException(problems);
-        resolved = ProfileRules.Finish(ProfileRules.Normalize(resolved));
+        if (resolved is not null)
+        {
+            var problems = ProfileRules.Validate(resolved);
+            if (problems.Count > 0) throw new InvalidProfileException(problems);
+            resolved = ProfileRules.Finish(ProfileRules.Normalize(resolved));
+        }
 
         await _lock.WaitAsync(ct);
         try
@@ -568,7 +573,7 @@ public sealed partial class EngineReplica : IDisposable
             if (await _store.GetAsync(conflictId, ct) is not { Deleted: false } conflictRecord) return new ResolveOutcome.AlreadyClosed();
             var conflictPayload = (await OpenAsync(conflictRecord, ct))!;
             var conflict = ToConflictView(conflictId, conflictRecord.Revision, (JsonObject)RecordPayload.ValueOf(conflictPayload)!);
-            if (ProfileRules.Text(resolved["name"]) is var name && ProfileId(name) != conflict.ProfileId)
+            if (resolved is not null && ProfileRules.Text(resolved["name"]) is var name && ProfileId(name) != conflict.ProfileId)
                 throw new InvalidProfileException([new ProfileProblem("name", "The resolution is for another profile.")]);
 
             var origins = RecordPayload.OriginsOf(conflictPayload).Concat(origin is null ? [] : [origin]).ToList();
@@ -583,29 +588,59 @@ public sealed partial class EngineReplica : IDisposable
                 // The profile moved on since the conflict was computed: carry the resolution over.
                 if ((profile?.Revision ?? 0) != (conflict.ProfileRevision ?? 0) && !ProfileMerge.Same(currentValue, seen))
                 {
-                    var carried = currentValue is JsonObject current && seen is JsonObject seenObject
-                        ? ProfileMerge.Merge(seenObject, resolved, current)
-                        : null;
-                    if (carried is not { Clean: true })
-                        return await RecomputeAsync(conflictRecord, conflict, seen, resolved, profile, currentPayload, origins, epoch, key, ct);
-                    resolved = carried.Merged;
+                    // A deletion holds over a profile deleted meanwhile; over a changed one it is a conflict again.
+                    if (resolved is null)
+                    {
+                        if (currentValue is not null)
+                            return await RecomputeAsync(conflictRecord, conflict, seen, null, profile, currentPayload, origins, epoch, key, ct);
+                    }
+                    else
+                    {
+                        var carried = currentValue is JsonObject current && seen is JsonObject seenObject
+                            ? ProfileMerge.Merge(seenObject, resolved, current)
+                            : null;
+                        if (carried is not { Clean: true })
+                            return await RecomputeAsync(conflictRecord, conflict, seen, resolved, profile, currentPayload, origins, epoch, key, ct);
+                        resolved = carried.Merged;
+                    }
                 }
 
-                var profileWrite = Sealed(key, conflict.ProfileId, RecordKinds.Profile, epoch, profile?.Revision ?? 0, false,
-                    RecordPayload.Rewrite(profile is { Deleted: false } ? currentPayload : null, resolved, origins.Concat(RecordPayload.OriginsOf(currentPayload)), _supported));
                 var close = Sealed(key, conflictId, RecordKinds.Conflict, epoch, conflictRecord.Revision, true, RecordPayload.Rewrite(null, null, origins, _supported));
+                var allOrigins = origins.Concat(RecordPayload.OriginsOf(currentPayload));
+
+                // Deleted already (or never there): closing the conflict is all there is to do.
+                if (resolved is null && profile is not { Deleted: false })
+                {
+                    switch (await _store.BatchAsync([close.Write], ct))
+                    {
+                        case BatchOutcome.Accepted closed:
+                            Upsert(null, closed.Records[0], null);
+                            return new ResolveOutcome.Resolved(profile?.Revision ?? 0, conflict.ProfileId);
+                        case BatchOutcome.Stale:
+                            return new ResolveOutcome.AlreadyClosed();
+                        case BatchOutcome.Refused refusedClose:
+                            return new ResolveOutcome.Refused(refusedClose.Code, refusedClose.Message);
+                        default:
+                            throw new InvalidOperationException();
+                    }
+                }
+
+                var profileWrite = resolved is null
+                    ? Sealed(key, conflict.ProfileId, RecordKinds.Profile, epoch, profile!.Revision, true, RecordPayload.Rewrite(currentPayload, null, allOrigins, _supported))
+                    : Sealed(key, conflict.ProfileId, RecordKinds.Profile, epoch, profile?.Revision ?? 0, false,
+                        RecordPayload.Rewrite(profile is { Deleted: false } ? currentPayload : null, resolved, allOrigins, _supported));
 
                 switch (await _store.BatchAsync([profileWrite.Write, close.Write], ct))
                 {
                     case BatchOutcome.Accepted accepted:
                         using (var tx = _db.BeginTransaction())
                         {
-                            Upsert(tx, accepted.Records[0], profileWrite.Payload);
+                            Upsert(tx, accepted.Records[0], resolved is null ? null : profileWrite.Payload);
                             Upsert(tx, accepted.Records[1], null);
                             tx.Commit();
                         }
 
-                        return new ResolveOutcome.Resolved(accepted.Records[0].Revision);
+                        return new ResolveOutcome.Resolved(accepted.Records[0].Revision, conflict.ProfileId);
 
                     case BatchOutcome.Stale stale:
                         if (stale.Conflict.Conflicts.Any(c => c.Id == conflictId)) return new ResolveOutcome.AlreadyClosed();
@@ -625,11 +660,11 @@ public sealed partial class EngineReplica : IDisposable
     }
 
     /// <summary>The resolution does not merge with the profile's new state: close this conflict and open the new one, in one batch.</summary>
-    private async Task<ResolveOutcome> RecomputeAsync(StoredRecord conflictRecord, ConflictView conflict, JsonNode? seen, JsonObject resolved,
+    private async Task<ResolveOutcome> RecomputeAsync(StoredRecord conflictRecord, ConflictView conflict, JsonNode? seen, JsonObject? resolved,
         StoredRecord? profile, JsonObject? profilePayload, List<string> origins, long epoch, byte[] key, CancellationToken ct)
     {
         var theirsValue = profile is { Deleted: false } ? RecordPayload.ValueOf(profilePayload) : null;
-        var merge = theirsValue is JsonObject t && seen is JsonObject s ? ProfileMerge.Merge(s, resolved, t) : null;
+        var merge = theirsValue is JsonObject t && seen is JsonObject s && resolved is not null ? ProfileMerge.Merge(s, resolved, t) : null;
         var fields = merge?.Conflicts ?? ["deleted"];
         var newId = ConflictId(conflict.ProfileId, seen, resolved, theirsValue);
         var value = ConflictValue(conflict.ProfileId, profile?.Revision, seen, resolved, theirsValue, merge?.Merged, fields,

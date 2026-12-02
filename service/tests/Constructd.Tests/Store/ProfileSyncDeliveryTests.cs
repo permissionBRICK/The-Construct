@@ -151,4 +151,129 @@ public sealed class ProfileSyncDeliveryTests
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
         Assert.Contains("not-participating", await response.Content.ReadAsStringAsync());
     }
+
+    [Fact]
+    public async Task Sync_runs_only_the_callers_account_and_answers_503_when_its_store_is_down()
+    {
+        // A second account whose store is elsewhere (down here), granted D on this engine, with a running VM.
+        await using var h = await ProfileSyncHarness.StartAsync(new Dictionary<string, string?>
+        {
+            ["Constructd:Sync:Stores:0:Account"] = "bob",
+            ["Constructd:Sync:Stores:0:Url"] = "http://localhost",
+            ["Constructd:Sync:Stores:0:Token"] = "token-bob",
+        }, background: false);
+        using var device = h.DeviceClient(h.Laptop!);
+        var engine = h.App.Service<Constructd.Sync.Participation.EngineKeyStore>();
+        foreach (var grant in Construct.Keys.EngineGrants.For(h.Laptop!.Keys!, engine.HostKey.PublicKey, h.EngineId, "bob", "locked")) engine.PutGrant("bob", grant);
+        using var bobVm = await h.VmAsync("bobvm");
+        await RenameOwnerAsync(h, "bobvm", "bob");
+        Assert.NotNull(h.Sync.Replica("bob"));
+        h.Sync.ScheduleRead("bobvm");
+
+        // Alice's sync reads and writes nothing in bob's VM.
+        var response = await device.PostAsync("/api/v1/profiles/sync", null);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        lock (h.Guests.Scripts) Assert.DoesNotContain("bobvm", h.Guests.Hosts);
+
+        // The scheduled pass over every account does (the read stayed scheduled).
+        await h.SyncAsync();
+        lock (h.Guests.Scripts) Assert.Contains("bobvm", h.Guests.Hosts);
+
+        // Bob's own sync, with his store down, is not answered 200: the pass did not complete.
+        await Assert.ThrowsAsync<Constructd.Store.Client.StoreUnavailableException>(() => h.Sync.SyncNowAsync("BOB", default));
+    }
+
+    [Fact]
+    public async Task Sync_answers_503_store_unavailable_when_the_callers_store_is_down()
+    {
+        // An engine whose account syncs against a stand-alone store; the device enrolled there and at the engine.
+        using var directory = new TempDirectory();
+        await using var h = await ProfileSyncHarness.StartRemoteAsync("token-a");
+        await using var store = new StandaloneStoreFixture(directory.Path, ("token-a", Constructd.Store.Records.ParticipantKind.Engine, h.EngineId));
+        h.RemoteStores.Server = store.Handler;
+        using var laptop = new TestDevice("laptop", store.Handler, StandaloneStoreFixture.Base);
+        using (var anonymous = laptop.Anonymous())
+            Assert.Equal(HttpStatusCode.OK, (await laptop.EnrollAsync(anonymous, StandaloneStoreFixture.Account, store.SetupCode)).StatusCode);
+        await laptop.CreateKeysAsync();
+        h.Grant(laptop.Keys!);
+        laptop.EngineTokens[h.EngineId] = await h.EnrollAtEngineAsync(laptop);
+        using var device = h.DeviceClient(laptop);
+        Assert.Equal(HttpStatusCode.OK, (await device.PostAsync("/api/v1/profiles/sync", null)).StatusCode);
+
+        h.RemoteStores.Down = true;
+        var response = await device.PostAsync("/api/v1/profiles/sync", null);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Contains("store-unavailable", await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Withdrawing_grants_drops_the_replica_file_whatever_the_case_of_the_name()
+    {
+        using var directory = new TempDirectory();
+        await using var h = await ProfileSyncHarness.StartAsync(new Dictionary<string, string?>
+        {
+            ["Constructd:Persistence"] = "Sqlite",
+            ["Constructd:DatabasePath"] = Path.Combine(directory.Path, "constructd.db"),
+        });
+        Assert.NotNull(h.Sync.Replica("alice"));
+        var path = h.Sync.ReplicaPath("alice");
+        Assert.Equal(path, h.Sync.ReplicaPath("ALICE"));
+        Assert.True(File.Exists(path));
+
+        h.Sync.Drop("ALICE");
+        Assert.False(File.Exists(path));
+        Assert.False(File.Exists(path + "-wal"));
+    }
+
+    [Fact]
+    public async Task A_conflict_is_resolved_in_favour_of_the_deletion()
+    {
+        await using var h = await ProfileSyncHarness.StartAsync();
+        using var device = h.DeviceClient(h.Laptop!);
+        var id = await UpstreamConflictAsync(device);
+
+        // Exactly one of profile and delete.
+        Assert.Equal(HttpStatusCode.BadRequest, (await device.PostAsJsonAsync($"/api/v1/profile-conflicts/{id}/resolve", new ProfileResolveRequest(null))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await device.PostAsJsonAsync($"/api/v1/profile-conflicts/{id}/resolve",
+            new ProfileResolveRequest(JsonNode.Parse(Web)!.AsObject(), true))).StatusCode);
+
+        var response = await device.PostAsJsonAsync($"/api/v1/profile-conflicts/{id}/resolve", new ProfileResolveRequest(null, true));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var resolved = (await response.Content.ReadFromJsonAsync<ProfileWriteResponse>())!;
+        Assert.Equal("written", resolved.Status);
+        Assert.Null(resolved.File);
+        Assert.Equal(HttpStatusCode.NotFound, (await device.GetAsync("/api/v1/profiles/web")).StatusCode);
+        Assert.Empty((await device.GetFromJsonAsync<List<ProfileConflictResponse>>("/api/v1/profile-conflicts"))!);
+
+        // The tombstone is listed only when asked for, at the revision of the deletion.
+        Assert.Empty((await device.GetFromJsonAsync<List<ProfileSummary>>("/api/v1/profiles"))!);
+        var tombstone = Assert.Single((await device.GetFromJsonAsync<List<ProfileSummary>>("/api/v1/profiles?includeDeleted=true"))!);
+        Assert.Equal(new ProfileSummary("web", resolved.Revision!.Value, true), tombstone);
+
+        // A second resolution finds it closed.
+        var again = await device.PostAsJsonAsync($"/api/v1/profile-conflicts/{id}/resolve", new ProfileResolveRequest(null, true));
+        Assert.Equal("closed", (await again.Content.ReadFromJsonAsync<ProfileWriteResponse>())!.Status);
+    }
+
+    [Fact]
+    public async Task An_unchanged_file_sent_on_a_revision_before_a_deletion_is_answered_with_the_deletion_not_a_conflict()
+    {
+        await using var h = await ProfileSyncHarness.StartAsync();
+        using var device = h.DeviceClient(h.Laptop!);
+        var created = await device.PutProfileAsync("/api/v1/profiles/web", Web, null);
+        var deleted = await device.DeleteProfileAsync("/api/v1/profiles/web", created.Revision);
+        Assert.Equal("written", deleted.Status);
+
+        // A fresh device (or a stale client) sends the file it holds, unchanged since its revision.
+        var stale = await device.PutProfileAsync("/api/v1/profiles/web", Web, created.Revision);
+        Assert.Equal("written", stale.Status);
+        Assert.Null(stale.File);
+        Assert.Equal(deleted.Revision, stale.Revision);
+        Assert.Empty((await device.GetFromJsonAsync<List<ProfileConflictResponse>>("/api/v1/profile-conflicts"))!);
+        Assert.Equal(HttpStatusCode.NotFound, (await device.GetAsync("/api/v1/profiles/web")).StatusCode);
+
+        // A real edit on that revision still is a conflict with the deletion.
+        var edited = await device.PutProfileAsync("/api/v1/profiles/web", Web.Replace("\"20\"", "\"22\""), created.Revision);
+        Assert.Equal("conflict", edited.Status);
+    }
 }

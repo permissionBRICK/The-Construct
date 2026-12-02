@@ -5,6 +5,7 @@ using Constructd.Api.Composition;
 using Constructd.Api.Contracts;
 using Constructd.Api.Infrastructure;
 using Constructd.Core.Abstractions;
+using Constructd.Core.Logic;
 using Constructd.Store.Records;
 using Constructd.Sync.Participation;
 using Constructd.Sync.Sealing;
@@ -183,11 +184,18 @@ public static class EngineParticipationEndpoints
     {
         var account = http.User.NameOrEmpty();
         if (stores.TakesPart(account)) return Refused(409, "account-store", "This engine takes part in the account's store; its keys stay.");
-        var granted = keys.GrantingAccounts(EngineGrants.Records).Contains(account, StringComparer.Ordinal)
-            || keys.GrantingAccounts(EngineGrants.Vault).Contains(account, StringComparer.Ordinal);
-        keys.DeleteGrant(account, EngineGrants.Records);
-        keys.DeleteGrant(account, EngineGrants.Vault);
-        sync.Drop(account);
+        // The grants and the replica as the account was spelled when it granted them: names compare without case.
+        var spellings = keys.GrantingAccounts(EngineGrants.Records).Concat(keys.GrantingAccounts(EngineGrants.Vault))
+            .Where(a => Ownership.SameName(a, account)).Distinct(StringComparer.Ordinal).ToList();
+        var granted = spellings.Count > 0;
+        var granting = spellings.Append(account).Distinct(StringComparer.Ordinal).ToList();
+        foreach (var name in granting)
+        {
+            keys.DeleteGrant(name, EngineGrants.Records);
+            keys.DeleteGrant(name, EngineGrants.Vault);
+            sync.Drop(name);
+        }
+
         http.SetAuditDetail($"granted={(granted ? "yes" : "no")}");
         return TypedResults.NoContent();
     }

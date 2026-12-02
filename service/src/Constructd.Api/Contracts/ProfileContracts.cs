@@ -18,8 +18,11 @@ public sealed record ProfileWriteRequest(JsonObject? Profile, long? BaseRevision
 /// </summary>
 public sealed record ProfileWriteResponse(string Status, long? Revision, string? File, string? ConflictId, IReadOnlyList<string>? Fields);
 
-/// <summary>One profile in <c>GET /profiles</c>.</summary>
-public sealed record ProfileSummary(string Name, long Revision);
+/// <summary>
+/// One profile in <c>GET /profiles</c>. <c>deleted</c>: a tombstone at the revision of the deletion (listed only with
+/// <c>includeDeleted=true</c>).
+/// </summary>
+public sealed record ProfileSummary(string Name, long Revision, bool Deleted = false);
 
 /// <summary><c>GET /profiles/{profile}</c>.</summary>
 public sealed record ProfileResponse(string Name, long Revision, JsonObject Profile);
@@ -35,8 +38,11 @@ public sealed record ProfileConflictResponse(string Id, string Profile, long? Pr
 /// <summary>A conflict in the heartbeat reply: enough for the guest to start its agent on it.</summary>
 public sealed record ProfileConflictNotice(string Id, string Profile, IReadOnlyList<string> Fields);
 
-/// <summary><c>POST …/profile-conflicts/{id}/resolve</c>: the resolved profile.</summary>
-public sealed record ProfileResolveRequest(JsonObject? Profile);
+/// <summary>
+/// <c>POST …/profile-conflicts/{id}/resolve</c>: the resolved profile, or <c>delete: true</c> to resolve in favour of the
+/// deletion. Exactly one of the two.
+/// </summary>
+public sealed record ProfileResolveRequest(JsonObject? Profile, bool? Delete = null);
 
 /// <summary>
 /// <c>POST /profiles/{profile}/upstream</c> (design 9.7): a device fetched a new version of the file an upstream config
