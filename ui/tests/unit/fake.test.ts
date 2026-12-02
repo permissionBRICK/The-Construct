@@ -8,6 +8,34 @@ afterEach(() => vi.useRealTimers());
 const run = (ms: number) => vi.advanceTimersByTime(ms);
 
 describe('FakeBackend', () => {
+  it('resolves a profile conflict with an agent in a VM, or by hand', async () => {
+    const be = new FakeBackend({ scene: 'upstream', tick: 10 });
+    const c = be.snapshot().conflicts![0];
+    expect(c).toMatchObject({ profile: 'webshop', fields: ['sdks.node'], dispatch: null });
+    be.dispatchConflict(c.id, 'atlas');
+    expect(be.snapshot().conflicts![0].dispatch).toMatchObject({ state: 'running', vm: 'atlas' });
+    run(40);
+    await Promise.resolve();
+    expect(be.snapshot().conflicts).toEqual([]);
+    expect(be.snapshot().projects.find(p => p.name === 'webshop')!.conflict).toBe(false);
+    expect(be.snapshot().upstream!.repos[0].files[0].state).toBe('merged');
+
+    const other = new FakeBackend({ scene: 'upstream', timers: false });
+    const open = other.snapshot().conflicts![0];
+    expect(await other.resolveConflict(open.id, open.theirs!)).toEqual({ ok: true, text: 'Resolved' });
+    expect(other.snapshot().projects.find(p => p.name === 'webshop')!.sdks.node).toBe('20');
+    expect(await other.resolveConflict(open.id, open.theirs!)).toEqual({ ok: true, text: 'Already resolved elsewhere' });
+  });
+
+  it('resolves a profile conflict in favour of the deletion', async () => {
+    const be = new FakeBackend({ scene: 'upstream', timers: false });
+    const c = be.snapshot().conflicts![0];
+    expect(await be.resolveConflict(c.id, null)).toEqual({ ok: true, text: `Resolved: ${c.profile} is deleted` });
+    expect(be.snapshot().conflicts).toEqual([]);
+    expect(be.snapshot().projects.some(p => p.name === c.profile)).toBe(false);
+    expect(be.snapshot().vms.some(v => v.projectsOn.includes(c.profile))).toBe(false);
+  });
+
   it('builds every scene without throwing', () => {
     for (const scene of SCENES) expect(() => new FakeBackend({ scene, timers: false }).snapshot()).not.toThrow();
   });
@@ -499,4 +527,24 @@ describe('VM storage relocation', () => {
     expect(be.snapshot().vms.find(v => v.id === 'atlas')!.diskPath).toBe('F:\\SingleVm\\atlas.vhdx');
     expect(be.snapshot().hosts.find(h => h.id === 'pc')!.vms.find(v => v.name === 'atlas')!.diskPath).toBe('F:\\SingleVm\\atlas.vhdx');
   });
+
+  it('reinstalls with the chosen backup mode, keeps backup files and scrubs, and pushes upstream', async () => {
+    const be = new FakeBackend({ timers: false });
+    be.reinstall('atlas', false, { mode: 'existing', backupId: 'b3' });
+    expect(be.lastReinstall).toEqual({ vmId: 'atlas', freshImage: false, backup: { mode: 'existing', backupId: 'b3' } });
+    expect(activeJob(be.snapshot(), 'atlas')?.kind).toBe('reinstall');
+
+    be.saveBackupFile('atlas', 'b4');
+    expect(be.snapshot().notice?.text).toBe('Backup saved to Downloads/atlas-backup.cbak');
+
+    expect(be.snapshot().scrubs?.map(x => x.vm)).toEqual(['harbor']);
+    be.forgetScrubs('orchard', 'harbor');
+    expect(be.snapshot().scrubs).toEqual([]);
+
+    expect((await be.microphones()).map(m => m.isDefault)).toEqual([true, false]);
+    be.setPrefs({ micDevice: 'mic-headset' });
+    expect(be.snapshot().prefs.micDevice).toBe('mic-headset');
+    await expect(be.pushUpstream('nope')).rejects.toThrow('No such linked repository.');
+  });
 });
+

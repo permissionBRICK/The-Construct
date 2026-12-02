@@ -63,6 +63,107 @@ internal sealed partial class WindowsPlatform : IDevicePlatform, IAgentLauncher
         return Task.CompletedTask;
     }
 
+    /// <summary>Explorer on the file, selected in its folder; on the folder alone when the file is not there yet.</summary>
+    public Task OpenFolderAsync(string path, CancellationToken ct)
+    {
+        var full = Path.GetFullPath(path);
+        var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")) { UseShellExecute = false };
+        // Explorer parses its own command line: the path is quoted after the switch, as it expects.
+        if (File.Exists(full)) start.Arguments = "/select,\"" + full + "\"";
+        else
+        {
+            var folder = Directory.Exists(full) ? full : Path.GetDirectoryName(full)!;
+            Directory.CreateDirectory(folder);
+            start.ArgumentList.Add(folder);
+        }
+        using var _ = Process.Start(start);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// The Windows save dialog on its own STA thread, owned by an invisible top-most form so it shows in front of the
+    /// agent's window; the file is written as UTF-8 without a BOM. Closing the dialog is a cancel.
+    /// </summary>
+    public async Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct)
+    {
+        if (await PickSavePathAsync(suggestedName, filterLabel, extension, ct).ConfigureAwait(false) is not { } chosen) return SaveFileResult.Cancel;
+        try
+        {
+            await File.WriteAllTextAsync(chosen, content, new UTF8Encoding(false), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new AgentFailure(409, "save-failed", "The file could not be saved there: " + ex.Message);
+        }
+
+        return SaveFileResult.At(chosen);
+    }
+
+    public Task<string?> PickSavePathAsync(string suggestedName, string? filterLabel, string? extension, CancellationToken ct) =>
+        DialogAsync(owner =>
+        {
+            using var dialog = new System.Windows.Forms.SaveFileDialog
+            {
+                FileName = suggestedName,
+                InitialDirectory = DownloadsFolder(),
+                OverwritePrompt = true,
+                AddExtension = extension is not null,
+                DefaultExt = extension ?? "",
+                Filter = Filter(filterLabel, extension),
+            };
+            return dialog.ShowDialog(owner) == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(dialog.FileName) ? dialog.FileName : null;
+        }, "save-dialog", ct);
+
+    public Task<string?> PickOpenPathAsync(string? filterLabel, string? extension, CancellationToken ct) =>
+        DialogAsync(owner =>
+        {
+            using var dialog = new System.Windows.Forms.OpenFileDialog
+            {
+                InitialDirectory = DownloadsFolder(),
+                CheckFileExists = true,
+                Multiselect = false,
+                Filter = Filter(filterLabel, extension),
+            };
+            return dialog.ShowDialog(owner) == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(dialog.FileName) ? dialog.FileName : null;
+        }, "open-dialog", ct);
+
+    private static string Filter(string? filterLabel, string? extension) =>
+        extension is null ? "All files (*.*)|*.*" : $"{filterLabel ?? extension.ToUpperInvariant() + " file"} (*.{extension})|*.{extension}|All files (*.*)|*.*";
+
+    /// <summary>
+    /// Runs a file dialog on its own STA thread over an invisible topmost owner, so it comes up in front of the window
+    /// that asked; the chosen path, or null for the user's cancel.
+    /// </summary>
+    private static Task<string?> DialogAsync(Func<System.Windows.Forms.IWin32Window, string?> show, string name, CancellationToken ct)
+    {
+        var done = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var owner = new System.Windows.Forms.Form
+                {
+                    TopMost = true, ShowInTaskbar = false, FormBorderStyle = System.Windows.Forms.FormBorderStyle.None, Opacity = 0,
+                    StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen, Size = new System.Drawing.Size(1, 1),
+                };
+                owner.Show();
+                owner.Activate();
+                done.TrySetResult(show(owner));
+            }
+            catch (Exception ex)
+            {
+                done.TrySetException(ex);
+            }
+        }) { IsBackground = true, Name = name };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return done.Task.WaitAsync(ct);
+    }
+
+    /// <summary>The user's Downloads folder (its known-folder path under the profile), else Documents.</summary>
+    private string DownloadsFolder() =>
+        Path.Combine(Home, "Downloads") is var downloads && Directory.Exists(downloads) ? downloads : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+
     public Task OpenTerminalAsync(string alias, CancellationToken ct)
     {
         // A console window running ssh with the alias from ~/.ssh/config.

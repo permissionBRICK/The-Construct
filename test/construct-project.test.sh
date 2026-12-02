@@ -230,6 +230,25 @@ run conflicts --fetch >/dev/null 2>&1
 ok "conflicts --fetch: a closed conflict's file goes" test ! -e "${store}/.state/conflicts/aaaa.json"
 
 reset
+mkdir -p "${store}/.state/conflicts/dispatch"
+printf '{}' >"${store}/.state/conflicts/aaaa.resolved.json"
+printf '{}' >"${store}/.state/conflicts/dispatch/aaaa-0123456789ab.json"
+printf '{}' >"${store}/.state/conflicts/dispatch/aaaa-0123456789ab.resolved.json"
+answer 200 "${conflicts}"
+run conflicts --fetch >/dev/null 2>&1
+ok "conflicts --fetch: only <hex>.json files count as conflicts" test -e "${store}/.state/conflicts/aaaa.resolved.json"
+ok "conflicts --fetch: a device's dispatch job is left alone" \
+  sh -c "test -e '${store}/.state/conflicts/dispatch/aaaa-0123456789ab.json' && test -e '${store}/.state/conflicts/dispatch/aaaa-0123456789ab.resolved.json'"
+
+reset
+mkdir -p "${store}/.state/conflicts"
+answer 200 "${conflicts}"
+# The claim is taken (by a device's dispatch) between the check and the start: noclobber refuses the second claim.
+(set -C; : >"${store}/.state/conflicts/0123456789abcdef0123456789abcdef.started")
+run conflicts --start >/dev/null 2>&1
+ok "conflicts --start: a claimed conflict starts no agent" test ! -e "${stub_dir}/t3.argv"
+
+reset
 answer 200 "${conflicts}"
 run conflicts --start >/dev/null 2>&1
 ok "conflicts --start: starts a T3 Code thread in the profile's project" grep -qx 'thread start web -' "${stub_dir}/t3.argv"

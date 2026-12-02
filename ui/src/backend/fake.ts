@@ -1,10 +1,10 @@
-import type { AgentId, Backend, CreateVmRequest, FileAction, FirstRun, FirstRunRequest, Host, HostProbe, HostUser, Job, JobKind, PhonePairingResult, Prefs, Profile, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignInInput, State, T3Thread, Upgrade, VaultFile, Vm } from './types';
+import type { AddHostRequest, AgentId, Backend, Microphone, ReinstallBackup, UpstreamPushResult, CreateVmRequest, FileAction, FirstRun, FirstRunRequest, Host, HostProbe, HostUser, HostVmAdmin, HostVmAdminPatch, Job, JobKind, PhonePairingResult, Prefs, Profile, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignInInput, State, T3Thread, Upgrade, VaultFile, Vm, VmUsage } from './types';
 import { NEXT_RELEASE, NIGHTLY_RELEASE, PAIR_WORDS, RECOVERY_CODE, REINSTALL_STEPS, REPROVISION_STEPS, SIGN_IN_BROWSER_TEXT, SIGN_IN_TEXT, sampleState } from './sample';
 import { activeJob, newer, vmUpdateTarget } from '../model/vm';
 import { AGENTS, agentSwitches, applies, applyPatch } from '../model/settings';
 import { updateParts } from '../model/update';
 import { buildPhonePairingUrl } from '../model/qr';
-import { spanText } from './api/map';
+import { normalizeProxyUrl, PROXY_URL_ERROR, spanText } from './api/map';
 
 /* An in-memory backend with invented data. It simulates jobs with progress, a failure with the repair agent's
    chat, vault requests, an agent asking for a new secret, an update of everything, pairing and revoking.
@@ -126,7 +126,15 @@ export class FakeBackend implements Backend {
           }],
           when: '14:05', running: false, problem: 'webshop: changed here and upstream; an agent resolves it',
         };
-        d.projects.find(p => p.name === 'webshop')!.conflict = true;
+        {
+          const web = d.projects.find(p => p.name === 'webshop')!;
+          web.conflict = true;
+          const doc = { name: web.name, repos: web.repos.map(r => ({ url: r.url })), sdks: { ...web.sdks } };
+          d.conflicts = [{
+            id: 'conflict:5e1f', profile: 'webshop', fields: ['sdks.node'], base: doc,
+            ours: { ...doc, sdks: { ...doc.sdks, node: '24' } }, theirs: { ...doc, sdks: { ...doc.sdks, node: '20' } }, merged: doc, dispatch: null,
+          }];
+        }
         break;
       case 'changed': this.vm(d, 'atlas').changeWaits = 'webshop'; break;
       case 'lease': d.vaultRequests.push({ id: 'r1', kind: 'lease', secret: 'forge-token', vmId: 'atlas', vmName: 'atlas', hostName: 'This PC', reason: 'Push the release', span: '2 h', ttlSeconds: 7200 }); break;
@@ -398,7 +406,33 @@ export class FakeBackend implements Backend {
   async t3Link(vmId: string): Promise<string> { return `https://${this.vmName(vmId)}.example:5177/pair#token=sample`; }
 
   openForward(vmId: string, port: number) { this.set(() => {}, `${this.vmName(vmId)}:${port} opens in the browser`); }
-  openChildConsole(_vmId: string, child: string) { this.set(() => {}, `Console of ${child} opens`); }
+  openConsole(vmId: string, child?: string) { this.set(() => {}, `Console of ${child ?? this.vmName(vmId)} opened in the browser`); }
+
+  deleteChild(vmId: string, child: string) {
+    this.set(d => {
+      const v = this.vm(d, vmId);
+      v.children = v.children.filter(c => c.name !== child);
+      for (const h of d.hosts) if (h.id === v.hostId) h.vms = h.vms.filter(x => x.name !== child);
+    }, `Deleting ${child}`);
+  }
+
+  deleteVm(vmId: string) {
+    const name = this.vmName(vmId);
+    this.set(d => {
+      const v = this.vm(d, vmId);
+      d.vms = d.vms.filter(x => x.id !== vmId);
+      d.jobs = d.jobs.filter(j => j.vmId !== vmId);
+      for (const h of d.hosts) if (h.id === v.hostId) { h.vms = h.vms.filter(x => x.name !== name && x.parent !== name); h.vmCount = Math.max(0, h.vmCount - 1); }
+    }, `Deleting ${name}`);
+  }
+
+  async vmUsage(vmId: string): Promise<VmUsage> {
+    const n = this.s.vms.findIndex(v => v.id === vmId) + 1;
+    const w = (tokens: number) => ({ tokens: tokens.toLocaleString('en-US'), cost: `$${(tokens / 250000).toFixed(2)}` });
+    return { windows: { today: w(41200 * n), month: w(1820400 * n), all: w(9240100 * n) }, raw: { vm: this.vmName(vmId) } };
+  }
+
+  exportVmUsage(vmId: string) { this.set(() => {}, `Usage of ${this.vmName(vmId)} saved`); }
 
   childPower(vmId: string, child: string, on: boolean) {
     this.set(d => {
@@ -453,7 +487,13 @@ export class FakeBackend implements Backend {
 
   reprovision(vmId: string) { this.startJob(vmId, 'reprovision'); }
 
-  reinstall(vmId: string, _freshImage: boolean) { this.startJob(vmId, 'reinstall'); }
+  /** Keeps what was asked for the reinstall's last run, for tests. */
+  lastReinstall: { vmId: string; freshImage: boolean; backup: ReinstallBackup } | null = null;
+
+  reinstall(vmId: string, freshImage: boolean, backup: ReinstallBackup = { mode: 'save' }) {
+    this.lastReinstall = { vmId, freshImage, backup };
+    this.startJob(vmId, 'reinstall');
+  }
 
   updateEverything() {
     const s = this.s;
@@ -552,6 +592,12 @@ export class FakeBackend implements Backend {
   }
 
   saveSettings(vmId: string, patch: SettingsPatch, when?: 'now' | 'later') {
+    if (patch.services?.t3ProxyUrl !== undefined) {
+      const url = normalizeProxyUrl(patch.services.t3ProxyUrl);
+      if (url === null) { this.set(() => {}, PROXY_URL_ERROR); return; }
+      this.set(d => { const v = this.vm(d, vmId); v.settings = applyPatch(v.settings, { services: { t3ProxyUrl: url } }); }, 'Saved; new pairing links use it');
+      return;
+    }
     const a = applies(patch);
     this.set(d => {
       const v = this.vm(d, vmId);
@@ -660,7 +706,54 @@ export class FakeBackend implements Backend {
     this.set(d => { d.projects.push({ name: n, repos: [], sdks: {}, mcp: [], hostPackages: [], provisionCommands: [], forwards: [] }); }, `Added ${n}`);
   }
 
-  syncProjects() { this.set(d => { d.sync.when = 'just now'; }, 'Synced'); }
+  deleteProfile(name: string) {
+    this.set(d => { d.projects = d.projects.filter(p => p.name !== name); for (const v of d.vms) v.projectsOn = v.projectsOn.filter(p => p !== name); }, `Deleted ${name}`);
+  }
+
+  syncProjects() { this.set(d => { d.sync.when = 'just now'; }, 'Synced profiles'); }
+
+  /** The agent in the VM works a few ticks, then resolves the conflict with its merge (or fails once with failNext). */
+  dispatchConflict(id: string, vmId?: string) {
+    const vm = this.s.vms.find(v => v.id === vmId) ?? this.s.vms.find(v => v.power === 'on') ?? this.s.vms[0];
+    const c = this.s.conflicts?.find(x => x.id === id);
+    if (!c || !vm) { this.set(() => {}, 'No running primary VM is reachable to resolve this conflict in'); return; }
+    const fail = this.failNext;
+    this.failNext = false;
+    const host = this.s.hosts.find(h => h.id === vm.hostId)?.name ?? vm.hostId;
+    const status = (state: 'running' | 'resolved' | 'failed', message: string | null) => this.set(d => {
+      const x = d.conflicts?.find(y => y.id === id);
+      if (x) x.dispatch = { state, vm: vm.name, host, message, automatic: false };
+    });
+    status('running', null);
+    this.after(3, () => {
+      if (fail) { status('failed', `The agent in ${vm.name} wrote no resolution (exit 1).`); return; }
+      void this.resolveConflict(id, c.merged ?? c.ours ?? c.theirs ?? { name: c.profile });
+    });
+  }
+
+  async resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave> {
+    const c = this.s.conflicts?.find(x => x.id === id);
+    if (!c) return { ok: true, text: 'Already resolved elsewhere' };
+    this.set(d => {
+      d.conflicts = (d.conflicts ?? []).filter(x => x.id !== id);
+      if (profile === null) {
+        // In favour of the deletion: the profile is gone, and so is its place on the VMs.
+        d.projects = d.projects.filter(x => x.name !== c.profile);
+        for (const v of d.vms) v.projectsOn = v.projectsOn.filter(x => x !== c.profile);
+      }
+      const p = profile === null ? undefined : d.projects.find(x => x.name === c.profile);
+      if (p && profile) {
+        p.conflict = false;
+        p.revision = (p.revision ?? 0) + 1;
+        p.doc = structuredClone(profile);
+        const sdks = profile.sdks && typeof profile.sdks === 'object' ? profile.sdks as Record<string, string> : null;
+        if (sdks) p.sdks = { ...sdks };
+      }
+      for (const r of d.upstream?.repos ?? []) for (const f of r.files) if (f.profile === c.profile && (f.state === 'conflict' || f.state === 'waiting')) { f.state = 'merged'; f.message = null; }
+      if (d.upstream) d.upstream.problem = null;
+    });
+    return { ok: true, text: profile === null ? `Resolved: ${c.profile} is deleted` : 'Resolved' };
+  }
   refreshUpstream() { this.set(d => { if (d.upstream) d.upstream.when = 'just now'; }, 'Checked the upstream repos'); }
 
   async addUpstreamRepo(url: string, ref?: string) {
@@ -718,6 +811,16 @@ export class FakeBackend implements Backend {
     return { id, url: repo.url, commit: 'a'.repeat(40), results };
   }
 
+  async pushUpstream(id: string, profiles?: string[], _message?: string): Promise<UpstreamPushResult> {
+    const repo = this.s.upstream?.repos.find(r => r.id === id);
+    if (!repo) throw new Error('No such linked repository.');
+    const files = repo.files.filter(f => !profiles?.length || profiles.includes(f.profile));
+    const results = files.map(f => ({ profile: f.profile, path: f.path ?? f.profile + '.json', state: f.state === 'conflict' ? 'conflict' : 'pushed', message: null }));
+    const pushed = results.filter(r => r.state === 'pushed').length;
+    this.set(() => {}, pushed ? `Pushed ${pushed} profile${pushed === 1 ? '' : 's'} to main` : 'Nothing to push; upstream has these versions');
+    return { branch: 'main', commit: pushed ? 'c0ffee' + String(this.seq++).padStart(34, '0') : null, results };
+  }
+
   async removeUpstreamRepo(id: string) {
     this.set(d => {
       if (!d.upstream) return;
@@ -752,6 +855,13 @@ export class FakeBackend implements Backend {
     const b = this.s.vms.find(v => v.id === vmId)?.backups.find(x => x.id === backupId);
     if (b) this.startJob(vmId, 'restore');
   }
+
+  saveBackupFile(vmId: string, backupId: string) {
+    const v = this.s.vms.find(x => x.id === vmId);
+    if (v?.backups.some(b => b.id === backupId)) this.set(() => {}, `Backup saved to Downloads/${v.name}-backup.cbak`);
+  }
+
+  restoreBackupFile(vmId: string) { if (this.s.vms.some(v => v.id === vmId)) this.startJob(vmId, 'restore'); }
 
   pinBackup(vmId: string, backupId: string, pinned: boolean) {
     this.set(d => { const b = this.vm(d, vmId).backups.find(x => x.id === backupId); if (b) b.pinned = pinned; });
@@ -863,6 +973,10 @@ export class FakeBackend implements Backend {
 
   setAutoApprove(name: string, on: boolean) { this.set(d => { const x = d.secrets.find(s => s.name === name); if (x) x.auto = on; }); }
 
+  forgetScrubs(hostId: string, vm: string) {
+    this.set(d => { d.scrubs = (d.scrubs ?? []).filter(x => !(x.hostId === hostId && x.vm === vm)); }, 'Forgotten');
+  }
+
   takeBack(leaseId: string) { this.set(d => { d.leases = d.leases.filter(l => l.id !== leaseId); }, 'Taken back and scrubbed'); }
 
   startPairing() {
@@ -936,6 +1050,69 @@ export class FakeBackend implements Backend {
 
   private hostSet(hostId: string, fn: (h: Host, d: Draft) => void, notice?: string) {
     this.set(d => { const h = this.host(d, hostId); if (h.admin) fn(h, d); }, notice);
+  }
+
+  async addHost(req: AddHostRequest): Promise<void> {
+    const url = req.address.trim();
+    if (!url) throw new Error('Enter the host address');
+    if (req.signIn === 'token' && !(req.token ?? '').trim()) throw new Error('Enter your token for this host');
+    const name = url.replace(/^https?:\/\//, '').replace(/[:/].*$/, '') || 'host';
+    this.set(d => {
+      if (d.hosts.some(h => h.address === url)) return;
+      const base = d.hosts[d.hosts.length - 1];
+      d.hosts.push({ ...structuredClone(base), id: 'h' + this.seq++, name, address: url, admin: false, vmCount: 0, vms: [], users: [], jobs: [], audit: [], problem: null });
+    }, `Added ${name}`);
+  }
+
+  removeHost(hostId: string) {
+    const name = this.s.hosts.find(h => h.id === hostId)?.name ?? hostId;
+    this.set(d => { d.hosts = d.hosts.filter(h => h.id !== hostId); d.vms = d.vms.filter(v => v.hostId !== hostId); }, `Removed ${name}`);
+  }
+
+  private admin = new Map<string, HostVmAdmin>();
+
+  async hostVmAdmin(hostId: string, vm: string): Promise<HostVmAdmin> {
+    const key = `${hostId}/${vm}`;
+    const child = this.s.hosts.find(h => h.id === hostId)?.vms.find(v => v.name === vm)?.role === 'child';
+    let a = this.admin.get(key);
+    if (!a) {
+      a = {
+        overrides: child ? null : {
+          allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeHours: null, maxChildLifetimeSeconds: null, allowNeverLifetime: null, allowSharing: null,
+          effective: { allowChildCreation: true, maxRetainedChildren: 3, maxChildLifetimeHours: 72, allowNeverLifetime: false, allowSharing: true },
+        },
+        network: child ? null : { address: '', applied: '192.0.2.40', gateway: '', dns: [], maySetAddress: true, pending: false, appliesOn: 'restart' },
+        memoryFloor: child ? null : { minimumGb: null, effectiveMb: 2048, source: 'host', mayEdit: true },
+        nested: child ? null : { desired: false, current: false, pending: false, selectable: true, appliesOn: 'restart' },
+        idle: { timeoutMinutes: 60, action: 'save', maxTimeoutMinutes: 1440, forced: false },
+        problems: [],
+      };
+      this.admin.set(key, a);
+    }
+    return structuredClone(a);
+  }
+
+  async saveHostVmAdmin(hostId: string, vm: string, patch: HostVmAdminPatch): Promise<HostVmAdmin> {
+    const a = await this.hostVmAdmin(hostId, vm);
+    if (patch.part === 'overrides' && a.overrides) Object.assign(a.overrides, patch.value ?? { allowChildCreation: null, maxRetainedChildren: null, maxChildLifetimeHours: null, maxChildLifetimeSeconds: null, allowNeverLifetime: null, allowSharing: null });
+    if (patch.part === 'network' && a.network) Object.assign(a.network, patch.value, { pending: true });
+    if (patch.part === 'memoryFloor' && a.memoryFloor) a.memoryFloor.minimumGb = patch.value;
+    if (patch.part === 'nested' && a.nested) Object.assign(a.nested, { desired: patch.value, pending: patch.value !== a.nested.current });
+    if (patch.part === 'idle' && a.idle) Object.assign(a.idle, patch.value);
+    this.admin.set(`${hostId}/${vm}`, a);
+    this.set(() => {}, 'Saved');
+    return structuredClone(a);
+  }
+
+  reinventory(hostId: string) { this.hostSet(hostId, x => { x.health = { ...x.health, inventory: 'complete' }; }, 'Inventory read again'); }
+
+  prepareWindows(hostId: string, mediaId: string) {
+    this.hostSet(hostId, x => { const m = x.media.find(y => y.id === mediaId || y.name === mediaId); if (m) { m.preparable = false; m.state = 'preparing'; } }, 'Preparing the Windows image');
+  }
+
+  installPfx(hostId: string, pfxBase64: string, _password: string) {
+    if (!pfxBase64.trim()) { this.set(() => {}, 'That is not a PFX file'); return; }
+    this.hostSet(hostId, x => { x.cert = { subject: 'CN=' + x.name + '.example.net', validUntil: '13 Nov 2027', daysLeft: 365, sha256: '5E:21:…:0B:7C', issuer: 'Example Issuing CA' }; }, 'Certificate installed');
   }
 
   updateHost(hostId: string) {
@@ -1045,9 +1222,13 @@ export class FakeBackend implements Backend {
     }, 'Download started');
   }
 
-  addWinKey(hostId: string, key: { product: string; edition: string; kind: 'Retail' | 'MAK' | 'KMS'; key: string }) {
+  addWinKey(hostId: string, key: { product: string; edition: string; kind: 'Retail' | 'MAK' | 'KMS'; key: string; budget?: number | null; notes?: string | null }) {
     if (key.key.trim().length < 5) return;
-    this.hostSet(hostId, x => { x.winKeys.push({ id: 'k' + this.seq++, product: key.product, edition: key.edition, kind: key.kind, partial: '•••••-•••••-•••••-•••••-' + key.key.trim().slice(-5).toUpperCase(), used: '0', held: false }); }, 'Key added');
+    const budget = key.kind === 'MAK' && key.budget ? key.budget : null;
+    this.hostSet(hostId, x => {
+      x.winKeys.push({ id: 'k' + this.seq++, product: key.product, edition: key.edition, kind: key.kind, partial: '•••••-•••••-•••••-•••••-' + key.key.trim().slice(-5).toUpperCase(),
+        used: budget ? `0 / ${budget}` : '0', held: false, budget, notes: key.notes?.trim() || null });
+    }, 'Key added');
   }
 
   removeWinKey(hostId: string, id: string) { this.hostSet(hostId, x => { x.winKeys = x.winKeys.filter(k => k.id !== id || k.held); }); }
@@ -1138,7 +1319,11 @@ export class FakeBackend implements Backend {
   enableAutoUpdateFromTip() { this.set(d => { d.autoUpdateTip = false; d.prefs = { ...d.prefs, autoUpdate: true }; }, 'Automatic updates enabled'); }
 
   showRecoveryCode() { return RECOVERY_CODE; }
-  exportRecoveryCode(how: 'file' | 'print') { this.set(() => {}, how === 'file' ? 'Saved as a file' : 'Printing'); }
+  exportRecoveryCode(how: 'file' | 'print', code: string[]) { if (code.length) this.set(() => {}, how === 'file' ? 'Saved as a file' : 'Printing'); }
+
+  async microphones(): Promise<Microphone[]> {
+    return [{ id: 'mic-built-in', name: 'Built-in microphone', isDefault: true }, { id: 'mic-headset', name: 'Headset microphone', isDefault: false }];
+  }
   openLog() { this.set(() => {}, 'Log opens'); }
 
   /** The upgrade's steps in their order; the close step waits for VS Code, which the fake closes by itself. */

@@ -42,12 +42,25 @@ public sealed record ProvisionSettings
     /// GiB from 0 (none) to 128. Null keeps the VM's saved choice, <c>auto</c> on a new VM.
     /// </summary>
     public string? SwapSizeGb { get; init; }
+    /// <summary>
+    /// <c>HISTORY_RETENTION_DAYS</c>: the days of Claude and Codex chat transcripts the VM's config backups keep
+    /// (<c>bin/export-config.sh</c>), 0 keeping all of it, at most <see cref="Logic.ProvisionScript.MaxHistoryRetentionDays"/>.
+    /// Null keeps the VM's saved choice, 30 on a new VM.
+    /// </summary>
+    public int? HistoryRetentionDays { get; init; }
     public string? T3Code { get; init; }
     public string? T3CodeChannel { get; init; }
     public string? T3CodeBuildSource { get; init; }
     public string? T3CodePatched { get; init; }
     public string? T3CodeAutoApprove { get; init; }
     public string? T3CodeHttps { get; init; }
+    /// <summary>
+    /// <c>T3CODE_PROXY_URL</c>: the address the user reaches the VM's T3 Code at through their own reverse proxy, an
+    /// http(s) origin (<see cref="Logic.T3ProxyUrl"/>). Null keeps the VM's saved address; empty removes it. Applied to a
+    /// running VM at once (<c>construct config set t3-proxy-url</c>) and again by every provision, so it is not part of the
+    /// desired hash: changing it never leaves a reprovision waiting.
+    /// </summary>
+    public string? T3CodeProxyUrl { get; init; }
     public string? DockerRegistryMirrors { get; init; }
     /// <summary><c>CONSTRUCT_EXTERNAL_HOST</c>; sent (with the port) only when set.</summary>
     public string? ExternalHost { get; init; }
@@ -162,10 +175,11 @@ public sealed record RestoreJobResult(string BackupId, bool Succeeded, string? F
 /// <paramref name="Provision"/> the provisioning part, once it ran. <paramref name="RestoreNeeded"/>: the VM is
 /// reinstalled and provisioned, but the backup could not be restored by the job (its key went with an engine restart);
 /// a device restores it with a <c>restore</c> job of <paramref name="BackupId"/>, made at <paramref name="BackupCreatedAt"/>.
-/// No secret.
+/// <paramref name="BackupMode"/>: <c>save</c>, <c>existing</c> or <c>wipe</c>. No secret.
 /// </summary>
 public sealed record ReinstallJobResult(string? BackupId, bool Succeeded, string? FailedStep, string? Code, string? Message,
-    bool VmDeleted, bool Restored, ProvisionJobResult? Provision, bool RestoreNeeded = false, DateTimeOffset? BackupCreatedAt = null);
+    bool VmDeleted, bool Restored, ProvisionJobResult? Provision, bool RestoreNeeded = false, DateTimeOffset? BackupCreatedAt = null,
+    string? BackupMode = null);
 
 /// <summary>
 /// The durable result of an <see cref="JobKinds.UpdateAgents"/> job: which coding agent tool ids were requested,

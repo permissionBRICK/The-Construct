@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { Host, HostUser, HostVm } from '../../backend/types';
+import type { Host, HostUser, HostVm, HostVmAdmin, HostVmAdminPatch } from '../../backend/types';
+import { consoleRoute } from '../../backend/api/map';
 import { healthy, hostUpdateTarget } from '../../model/vm';
 import { DEFAULT_WINDOWS_DISK_DIR, dirOfWindowsPath, normalizeWindowsDir, sameWindowsDir, windowsDirError } from '../../model/storage';
 import {
@@ -11,16 +12,19 @@ import { Icon } from '../icons';
 import { Btn, Confirm, Copyable, Dot, Field, Head, KV, Meter, Modal, Page, Row, Sec, Seg, Switch, Table, Tabs, Tag, UpTag } from '../kit';
 import { MoveDiskRow } from '../blocks';
 import { na, useApp } from '../ctx';
+import { PinConfirm, usePin } from './app';
 
 /* Hosts: the list, and host administration for hosts the user administers. Every feature of today's host
    administration, as simple pages with tables: overview with capacity and the one Update button, VMs, users
    with limits and tokens, token usage, media, operations, configuration with the certificate. */
 
 export function Hosts() {
-  const { s, go, surf } = useApp();
+  const { s, go } = useApp();
+  const [adding, setAdding] = useState(false);
   return (
     <Page>
-      <Head title="Hosts" back={surf === 'phone' ? undefined : undefined} />
+      <Head title="Hosts" acts={!adding && <Btn sm icon="plus" onClick={() => setAdding(true)}>Add host</Btn>} />
+      {adding && <AddHost onClose={() => setAdding(false)} />}
       <Sec>
         <Table cols={[{ h: 'Host' }, { h: 'Kind', cls: 'x' }, { h: 'Version', cls: 'm' }, { h: 'Channel', cls: 'x' }, { h: 'Role', cls: 'x' }, { h: 'VMs', cls: 'e' }]}
           rows={s.hosts.map(h => { const to = hostUpdateTarget(s, h); return [<>{h.name}{h.problem && <> <span class="badc">{h.problem}</span></>}</>, h.kind, <>{h.version}{to && <> <UpTag v={to} /></>}</>, h.channel, h.admin ? 'admin' : 'user', h.vmCount]; })}
@@ -28,6 +32,46 @@ export function Hosts() {
       </Sec>
     </Page>
   );
+}
+
+/** Adding a host after the first run: its address, the sign-in there, and its certificate's fingerprint confirmed
+    before anything is sent to it. */
+function AddHost({ onClose }: { onClose: () => void }) {
+  const { s, be } = useApp();
+  const pin = usePin();
+  const [address, setAddress] = useState('');
+  const [signIn, setSignIn] = useState<'windows' | 'token'>(na(s, 'windows-sign-in') ? 'token' : 'windows');
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const valid = !!address.trim() && (signIn === 'windows' || !!token.trim());
+  const add = (confirmed: string) => {
+    setBusy(true); setErr('');
+    void be.addHost({ address, pin: confirmed, signIn, token: signIn === 'token' ? token : undefined })
+      .then(() => { setBusy(false); onClose(); }, (e: unknown) => { setBusy(false); setErr(e instanceof Error ? e.message : 'The host could not be added'); });
+  };
+  const check = () => { if (valid && !busy && !pin.busy) pin.check(address.trim(), p => pin.setProbe(p)); };
+  return (
+    <Sec title="Add host" right={<Btn sm icon="x" title="Close" onClick={onClose} />}>
+      <div class="fr pad">
+        <Field value={address} onInput={v => { setAddress(v); pin.reset(); }} label="Host address" placeholder="https://host.example.net:8443" mono wide onEnter={check} />
+        {!na(s, 'windows-sign-in') && <Seg label="Sign-in" opts={['windows', 'token'] as const} labels={{ windows: 'Windows sign-in', token: 'Token' }} value={signIn} onChange={setSignIn} />}
+        {signIn === 'token' && <Field type="password" value={token} onInput={setToken} label="Token" placeholder="Token" mono onEnter={check} />}
+      </div>
+      {(err || pin.err) && <div class="line badc">{pin.err || err}</div>}
+      {pin.probe
+        ? <PinConfirm probe={pin.probe} onNo={pin.reset} onYes={() => { const p = pin.probe!; pin.reset(); add(p.pin); }} />
+        : <div class="bf pad"><span /><Btn sm onClick={onClose}>Cancel</Btn><Btn sm kind="pri" disabled={!valid || busy || pin.busy} onClick={check}>{busy ? 'Adding' : 'Continue'}</Btn></div>}
+    </Sec>
+  );
+}
+
+/** Removing a host from this device: its VMs stay on it and come back when the host is added again. */
+function RemoveHost({ h }: { h: Host }) {
+  const { s, be, go } = useApp();
+  const mine = s.vms.filter(v => v.hostId === h.id).map(v => v.name);
+  return <Confirm label="Remove" icon="trash" verb={mine.length ? `Remove; ${mine.join(', ')} stay${mine.length === 1 ? 's' : ''} on it` : `Remove ${h.name}`}
+    onYes={() => { be.removeHost(h.id); go({ page: 'hosts' }); }} />;
 }
 
 type HTab = 'overview' | 'vms' | 'users' | 'usage' | 'media' | 'ops' | 'config';
@@ -42,7 +86,7 @@ export function HostPage({ id }: { id?: string }) {
   if (!h.admin) {
     return (
       <Page>
-        <Head title={h.name} back={back} />
+        <Head title={h.name} back={back} acts={<RemoveHost h={h} />} />
         {problem}
         <Sec>
           <KV k="Kind">{h.kind}</KV>
@@ -58,7 +102,7 @@ export function HostPage({ id }: { id?: string }) {
   const View = { overview: HOverview, vms: HVms, users: HUsers, usage: HUsage, media: HMedia, ops: HOps, config: HConfig }[tab];
   return (
     <Page>
-      <Head title={h.name} back={back} acts={<UpdateHost h={h} />} />
+      <Head title={h.name} back={back} acts={<><UpdateHost h={h} /><RemoveHost h={h} /></>} />
       {problem}
       <Tabs items={HTABS} value={tab} onChange={t => go({ page: 'host', arg: h.id, tab: t })} />
       <View h={h} />
@@ -89,7 +133,7 @@ function HOverview({ h }: { h: Host }) {
           <KV k="Channel">{h.channel}</KV>
           <KV k="Address"><span class="m">{h.address}</span></KV>
         </Sec>
-        <Sec title="Health">
+        <Sec title="Health" right={<Btn sm icon="repro" onClick={() => be.reinventory(h.id)}>Re-inventory</Btn>}>
           <KV k="Hypervisor">{ok(h.health.hypervisor)}</KV>
           <KV k="Database">{ok(h.health.database)}</KV>
           <KV k="Media">{ok(h.health.media)}</KV>
@@ -126,7 +170,11 @@ function HVms({ h }: { h: Host }) {
       <span class="m">{v.cpus} · {v.memGb}/{v.memMaxGb} GB · {v.diskGb} GB</span>,
       <span class="m">{v.lease}</span>,
       <span class="acts">
-        <Btn sm onClick={() => act(v.name, 'console')} disabled={na(s, 'console')}>Console</Btn>
+        {(() => {
+          const via = consoleRoute(s, h.id, v.name);
+          return <Btn sm onClick={() => act(v.name, 'console')} disabled={na(s, 'console') || !via || !on}
+            title={!via ? 'The console opens through a running VM of yours on this host' : !on ? `Start ${v.name} first` : undefined}>Console</Btn>;
+        })()}
         {on ? <Confirm label="Shut down" onYes={() => act(v.name, 'shutdown')} /> : <Btn sm onClick={() => act(v.name, 'start')}>Start</Btn>}
         <Btn sm icon="set" title="Settings" onClick={() => setOpen(open === v.name ? null : v.name)} />
       </span>,
@@ -174,11 +222,123 @@ function HostVmSettings({ h, v, kids, onClose }: { h: Host; v: HostVm; kids: Hos
       {h.storageMoveSupported && <MoveDiskRow hostId={h.id} vmName={v.name} diskPath={v.diskPath} hostDefaultPath={h.vmStorageRoot} />}
       {v.role === 'child' && <Row l={<>Lifetime <span class="d m">{v.lease}</span></>}><Btn sm onClick={() => act('renew-lease')}>Restart countdown</Btn></Row>}
       {v.role === 'child' && <Row l="Shared"><Switch on={v.shared} onChange={() => act('toggle-shared')} label="Shared" /></Row>}
-      {v.role === 'primary' && <Row l="VM token"><Confirm label="Rotate" disabled={na(s, 'vm-token')} onYes={() => act('rotate-token')} /></Row>}
+      {v.role === 'primary' && <Row l={<>VM token <span class="d">the VM is reprovisioned with the new one</span></>}><Confirm label="Rotate" verb="Rotate and reprovision" disabled={na(s, 'vm-token')} onYes={() => act('rotate-token')} /></Row>}
       {v.power === 'on' && <Row l="Restart"><Confirm label="Restart" danger={false} onYes={() => act('restart')} /></Row>}
       <Row l="Delete"><DeleteVm v={v} kids={kids} onYes={() => { act('delete'); onClose(); }} /></Row>
       <div class="bf pad"><span /><Btn sm onClick={onClose}>Cancel</Btn><Btn sm kind="pri" onClick={() => { be.saveHostVm(h.id, v.name, { cpus: +cpus || v.cpus, memMaxGb: +mem || v.memMaxGb, network: net }); onClose(); }}>Apply</Btn></div>
+      <HostVmAdminParts h={h} v={v} />
     </Sec>
+  );
+}
+
+const tri = (v: boolean | null) => (v === null ? 'inherit' : v ? 'on' : 'off');
+const untri = (v: 'inherit' | 'on' | 'off') => (v === 'inherit' ? null : v === 'on');
+const numOrNull = (v: string) => (v.trim() === '' || isNaN(+v) ? null : +v);
+
+/** The admin's per-VM controls, read when the VM's settings open; each part saves on its own. */
+function HostVmAdminParts({ h, v }: { h: Host; v: HostVm }) {
+  const { be } = useApp();
+  const [a, setA] = useState<HostVmAdmin | null>(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    let live = true;
+    void be.hostVmAdmin(h.id, v.name).then(r => { if (live) setA(r); }, (e: unknown) => { if (live) setErr(e instanceof Error ? e.message : String(e)); });
+    return () => { live = false; };
+  }, [h.id, v.name]);
+  const save = (patch: HostVmAdminPatch) => {
+    setErr('');
+    void be.saveHostVmAdmin(h.id, v.name, patch).then(setA, (e: unknown) => setErr(e instanceof Error ? e.message : String(e)));
+  };
+  if (!a) return err ? <div class="line badc">{err}</div> : null;
+  return (
+    <>
+      {err && <div class="line badc">{err}</div>}
+      {a.problems.map(p => <div class="line badc">{p}</div>)}
+      {a.idle && <IdlePart idle={a.idle} onSave={value => save({ part: 'idle', value })} />}
+      {a.memoryFloor && <MemoryFloorPart floor={a.memoryFloor} onSave={value => save({ part: 'memoryFloor', value })} />}
+      {a.nested && (
+        <Row l={<>Nested virtualization {a.nested.pending && <Tag warn>applies at the next {a.nested.appliesOn || 'restart'}</Tag>}</>}>
+          <Switch on={a.nested.desired} disabled={!a.nested.selectable} title={a.nested.selectable ? undefined : 'Not available on this host'} onChange={on => save({ part: 'nested', value: on })} label="Nested virtualization" />
+        </Row>
+      )}
+      {a.network?.maySetAddress && <NetworkPart net={a.network} onSave={value => save({ part: 'network', value })} />}
+      {a.overrides && <OverridesPart o={a.overrides} onSave={value => save({ part: 'overrides', value })} />}
+    </>
+  );
+}
+
+function IdlePart({ idle, onSave }: { idle: NonNullable<HostVmAdmin['idle']>; onSave: (v: { timeoutMinutes: number; action: 'save' | 'shutdown' | 'off' }) => void }) {
+  const [min, setMin] = useState(String(idle.timeoutMinutes));
+  const [action, setAction] = useState(idle.action);
+  const n = +min;
+  const bad = !Number.isInteger(n) || n < 1 || n > idle.maxTimeoutMinutes;
+  const dirty = n !== idle.timeoutMinutes || action !== idle.action;
+  return (
+    <>
+      <div class="cap"><span>Idle policy</span>{idle.forced && <Tag>forced on by the host</Tag>}</div>
+      <Row l={<>After <span class="d">min, at most {idle.maxTimeoutMinutes}</span></>}><Field value={min} onInput={setMin} label="Idle after" mono /></Row>
+      <Row l="Then"><Seg label="Idle action" opts={['save', 'shutdown', 'off'] as const} labels={{ save: 'Save', shutdown: 'Shut down', off: 'Never' }} value={action} onChange={setAction} /></Row>
+      {dirty && <div class="bf pad"><span /><Btn sm onClick={() => { setMin(String(idle.timeoutMinutes)); setAction(idle.action); }}>Reset</Btn><Btn sm kind="pri" disabled={bad} onClick={() => onSave({ timeoutMinutes: n, action })}>Save idle policy</Btn></div>}
+    </>
+  );
+}
+
+function MemoryFloorPart({ floor, onSave }: { floor: NonNullable<HostVmAdmin['memoryFloor']>; onSave: (v: number | null) => void }) {
+  const [gb, setGb] = useState(floor.minimumGb === null ? '' : String(floor.minimumGb));
+  const want = numOrNull(gb);
+  const bad = gb.trim() !== '' && (want === null || !Number.isInteger(want) || want < 1);
+  return (
+    <Row l={<>Memory floor <span class="d">GB · now {floor.effectiveMb === null ? '–' : `${Math.round(floor.effectiveMb / 102.4) / 10} GB`} ({floor.source})</span></>}>
+      <span class="confirm">
+        <Field value={gb} onInput={setGb} label="Memory floor" placeholder="host default" mono />
+        {want !== floor.minimumGb && <Btn sm kind="pri" disabled={bad || !floor.mayEdit} onClick={() => onSave(want)}>Save</Btn>}
+      </span>
+    </Row>
+  );
+}
+
+function NetworkPart({ net, onSave }: { net: NonNullable<HostVmAdmin['network']>; onSave: (v: { address: string; gateway: string; dns: string[] }) => void }) {
+  const [address, setAddress] = useState(net.address);
+  const [gateway, setGateway] = useState(net.gateway);
+  const [dns, setDns] = useState(net.dns.join(', '));
+  const list = dns.split(/[\s,]+/).filter(Boolean);
+  const dirty = address !== net.address || gateway !== net.gateway || list.join(',') !== net.dns.join(',');
+  return (
+    <>
+      <div class="cap"><span>Static address</span>{net.pending && <Tag warn>applies at the next {net.appliesOn || 'restart'}</Tag>}</div>
+      {net.applied && net.applied !== address.split('/')[0] && <Row l={<>Address now <span class="d">read only</span></>}><span class="m">{net.applied}</span></Row>}
+      <Row l={<>IPv4 <span class="d">with prefix; empty is DHCP</span></>}><Field value={address} onInput={setAddress} label="Static IPv4 address" placeholder="192.0.2.20/24" mono /></Row>
+      <Row l="Gateway"><Field value={gateway} onInput={setGateway} label="Gateway" placeholder="192.0.2.1" mono /></Row>
+      <Row l="DNS servers"><Field value={dns} onInput={setDns} label="DNS servers" placeholder="192.0.2.53, 198.51.100.53" mono /></Row>
+      {dirty && <div class="bf pad"><span /><Btn sm onClick={() => { setAddress(net.address); setGateway(net.gateway); setDns(net.dns.join(', ')); }}>Reset</Btn><Btn sm kind="pri" disabled={!!address.trim() && !gateway.trim()} onClick={() => onSave({ address, gateway, dns: list })}>Save address</Btn></div>}
+    </>
+  );
+}
+
+function OverridesPart({ o, onSave }: { o: NonNullable<HostVmAdmin['overrides']>; onSave: (v: Omit<NonNullable<HostVmAdmin['overrides']>, 'effective'> | null) => void }) {
+  const init = { allowChildCreation: o.allowChildCreation, maxRetainedChildren: o.maxRetainedChildren, maxChildLifetimeHours: o.maxChildLifetimeHours, maxChildLifetimeSeconds: o.maxChildLifetimeSeconds, allowNeverLifetime: o.allowNeverLifetime, allowSharing: o.allowSharing };
+  const [d, setD] = useState(init);
+  const [kept, setKept] = useState(o.maxRetainedChildren === null ? '' : String(o.maxRetainedChildren));
+  const [life, setLife] = useState(o.maxChildLifetimeHours === null ? '' : String(o.maxChildLifetimeHours));
+  const next = { ...d, maxRetainedChildren: numOrNull(kept), maxChildLifetimeHours: numOrNull(life) };
+  const dirty = JSON.stringify(next) !== JSON.stringify(init);
+  const any = Object.values(init).some(x => x !== null);
+  const e = o.effective;
+  const seg = (k: 'allowChildCreation' | 'allowNeverLifetime' | 'allowSharing', label: string, now: boolean) => (
+    <Row l={<>{label} <span class="d">owner's: {now ? 'on' : 'off'}</span></>}>
+      <Seg label={label} opts={['inherit', 'on', 'off'] as const} labels={{ inherit: 'Owner\'s' }} value={tri(d[k])} onChange={x => setD({ ...d, [k]: untri(x) })} />
+    </Row>
+  );
+  return (
+    <>
+      <div class="cap"><span>Overrides for this VM</span>{any && <Confirm label="Clear" onYes={() => onSave(null)} />}</div>
+      {seg('allowChildCreation', 'Child VMs', e.allowChildCreation)}
+      <Row l={<>Kept children <span class="d">owner's: {e.maxRetainedChildren}</span></>}><Field value={kept} onInput={setKept} label="Kept children" placeholder="owner's" mono /></Row>
+      <Row l={<>Longest child lifetime <span class="d">hours · owner's: {e.maxChildLifetimeHours ?? '–'}</span></>}><Field value={life} onInput={setLife} label="Longest child lifetime" placeholder="owner's" mono /></Row>
+      {seg('allowNeverLifetime', 'Lifetime never', e.allowNeverLifetime)}
+      {seg('allowSharing', 'Sharing', e.allowSharing)}
+      {dirty && <div class="bf pad"><span /><Btn sm onClick={() => { setD(init); setKept(init.maxRetainedChildren === null ? '' : String(init.maxRetainedChildren)); setLife(init.maxChildLifetimeHours === null ? '' : String(init.maxChildLifetimeHours)); }}>Reset</Btn><Btn sm kind="pri" onClick={() => onSave(next)}>Save overrides</Btn></div>}
+    </>
   );
 }
 
@@ -278,6 +438,9 @@ function HMedia({ h }: { h: Host }) {
   const [lang, setLang] = useState('en-us');
   const [key, setKey] = useState('');
   const [kind, setKind] = useState<'Retail' | 'MAK' | 'KMS'>('Retail');
+  const [budget, setBudget] = useState('');
+  const [notes, setNotes] = useState('');
+  const budgetBad = kind === 'MAK' && budget.trim() !== '' && !(Number.isInteger(+budget) && +budget > 0);
   const editions = prod === 'Windows 11' ? ['Pro', 'Enterprise', 'Education'] : ['Standard', 'Datacenter'];
   return (
     <>
@@ -286,7 +449,10 @@ function HMedia({ h }: { h: Host }) {
       </Sec>
       <Sec title="Media" right={<Btn sm icon="repro" onClick={() => be.cleanupMedia(h.id)}>Clean up</Btn>}>
         <Table cols={[{ h: 'Name', cls: 'm' }, { h: 'Owner', cls: 'x' }, { h: 'State' }, { h: 'Size', cls: 'x m' }, { h: 'Used by', cls: 'x' }, { h: '', cls: 'e' }]}
-          rows={h.media.map(m => [m.name, m.owner, m.state, m.size, m.refs, m.refs ? '' : <Confirm label="Delete" onYes={() => be.deleteMedia(h.id, m.name)} />])} />
+          rows={h.media.map(m => [m.name, m.owner, m.state, m.size, m.refs, <span class="acts one">
+            {m.preparable && m.id && <Btn sm title="Prepares the image for unattended installs" onClick={() => be.prepareWindows(h.id, m.id!)}>Prepare Windows</Btn>}
+            {!m.refs && <Confirm label="Delete" onYes={() => be.deleteMedia(h.id, m.name)} />}
+          </span>])} />
       </Sec>
       <Sec title="Windows media">
         <div class="fr pad">
@@ -297,12 +463,17 @@ function HMedia({ h }: { h: Host }) {
         </div>
       </Sec>
       <Sec title="License keys">
-        <Table cols={[{ h: 'Product' }, { h: 'Edition', cls: 'x' }, { h: 'Kind', cls: 'x' }, { h: 'Key', cls: 'm' }, { h: 'Used', cls: 'x m' }, { h: '', cls: 'e' }]}
-          rows={h.winKeys.map(k => [k.product, k.edition, k.kind, k.partial, k.used, k.held ? <Tag>in use</Tag> : <Confirm label="Remove" onYes={() => be.removeWinKey(h.id, k.id)} />])} />
+        <Table cols={[{ h: 'Product' }, { h: 'Edition', cls: 'x' }, { h: 'Kind', cls: 'x' }, { h: 'Key', cls: 'm' }, { h: 'Used', cls: 'x m' }, { h: 'Notes', cls: 'x' }, { h: '', cls: 'e' }]}
+          rows={h.winKeys.map(k => [k.product, k.edition, k.kind, k.partial, k.used, k.notes ?? '', k.held ? <Tag>in use</Tag> : <Confirm label="Remove" onYes={() => be.removeWinKey(h.id, k.id)} />])} />
         <div class="fr pad">
           <Seg label="Key kind" opts={['Retail', 'MAK', 'KMS'] as const} value={kind} onChange={setKind} />
           <Field type="password" value={key} onInput={setKey} label="Product key" placeholder="Product key" mono />
-          <Btn sm icon="plus" disabled={key.trim().length < 5} onClick={() => { be.addWinKey(h.id, { product: prod, edition: ed, kind, key }); setKey(''); }}>Add key</Btn>
+          {kind === 'MAK' && <label class="lab">Activations <Field value={budget} onInput={setBudget} label="MAK activation budget" placeholder="no budget" mono /></label>}
+          <Field value={notes} onInput={setNotes} label="Notes" placeholder="Notes" />
+          <Btn sm icon="plus" disabled={key.trim().length < 5 || budgetBad} onClick={() => {
+            be.addWinKey(h.id, { product: prod, edition: ed, kind, key, budget: kind === 'MAK' && budget.trim() ? +budget : null, notes: notes.trim() || null });
+            setKey(''); setBudget(''); setNotes('');
+          }}>Add key</Btn>
         </div>
       </Sec>
       <Sec title="Windows guests">
@@ -645,9 +816,21 @@ function HostStoragePath({ h }: { h: Host }) {
 function Certificate({ h }: { h: Host }) {
   const { be } = useApp();
   const [pem, setPem] = useState<string | null>(null);
+  const [pfx, setPfx] = useState<{ name: string; data: string } | null>(null);
+  const [password, setPassword] = useState('');
   const c = h.cert;
+  const pick = (f: File | undefined) => {
+    if (!f) return;
+    const r = new FileReader();
+    r.onload = () => { const url = String(r.result ?? ''); setPfx({ name: f.name, data: url.slice(url.indexOf(',') + 1) }); setPem(null); };
+    r.readAsDataURL(f);
+  };
+  const closePfx = () => { setPfx(null); setPassword(''); };
   return (
-    <Sec title="HTTPS certificate" right={pem === null && <Btn sm onClick={() => setPem('')}>{c ? 'Replace' : 'Set'}</Btn>}>
+    <Sec title="HTTPS certificate" right={pem === null && !pfx && <span class="acts one">
+      <label class="b sm" title="A PKCS #12 file (.pfx, .p12) with its key">PFX file<input type="file" accept=".pfx,.p12,application/x-pkcs12" hidden onChange={e => pick(e.currentTarget.files?.[0])} /></label>
+      <Btn sm onClick={() => setPem('')}>{c ? 'Replace' : 'Set'}</Btn>
+    </span>}>
       {c ? (
         <>
           <KV k="Subject"><span class="m">{c.subject}</span></KV>
@@ -661,6 +844,12 @@ function Certificate({ h }: { h: Host }) {
         <>
           <textarea class="code edit" spellcheck={false} aria-label="PEM chain and key" placeholder="-----BEGIN CERTIFICATE-----" value={pem} onInput={e => setPem(e.currentTarget.value)} rows={6} />
           <div class="bf pad"><span /><Btn sm onClick={() => setPem(null)}>Cancel</Btn><Btn sm kind="pri" disabled={!pem.trim()} onClick={() => { be.installCertificate(h.id, pem); setPem(null); }}>Install</Btn></div>
+        </>
+      )}
+      {pfx && (
+        <>
+          <Row l={<>PFX <span class="d m">{pfx.name}</span></>}><Field type="password" value={password} onInput={setPassword} label="PFX password" placeholder="Password" /></Row>
+          <div class="bf pad"><span /><Btn sm onClick={closePfx}>Cancel</Btn><Btn sm kind="pri" onClick={() => { be.installPfx(h.id, pfx.data, password); closePfx(); }}>Install</Btn></div>
         </>
       )}
     </Sec>

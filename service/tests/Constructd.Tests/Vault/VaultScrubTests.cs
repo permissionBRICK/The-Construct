@@ -25,6 +25,115 @@ public sealed class VaultScrubTests
         (await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/activity"))!["events"]!.AsArray().Select(e => e!["text"]!.GetValue<string>()).ToArray();
 
     [Fact]
+    public async Task Pending_scrubs_are_listed_without_values_and_can_be_forgotten()
+    {
+        using var h = await VaultHarness.CreateAsync();
+        await h.PutEntriesAsync(h.Entry("github-token", "ghp_secret_value_1", "bot"));
+        await h.ApprovedAsync(h.Request("request", ["github-token"], new { ttl = 600 }));
+        Assert.Empty((await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray());
+
+        h.App.Clock.Advance(TimeSpan.FromMinutes(11));
+        await h.Vault.TickAsync(default);
+        using (var raw = await h.Bob.GetAsync("/api/v1/vault/scrubs"))
+            Assert.DoesNotContain("ghp_secret_value_1", await raw.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        var pending = (await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray().Single()!;
+        Assert.Equal("dev", pending["vm"]!.GetValue<string>());
+        Assert.Equal(["github-token"], pending["names"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.True(pending["count"]!.GetValue<int>() >= 1);
+
+        using (var forget = await h.Bob.DeleteAsync("/api/v1/vault/scrubs/dev"))
+            Assert.Equal(HttpStatusCode.NoContent, forget.StatusCode);
+        Assert.Empty((await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray());
+        Assert.Empty(await JobsAsync(h));
+        Assert.Contains(await ActivityAsync(h), t => t.StartsWith("Forgot ", StringComparison.Ordinal) && t.Contains("may stay on that VM", StringComparison.Ordinal));
+        using (var again = await h.Bob.DeleteAsync("/api/v1/vault/scrubs/dev"))
+            Assert.Equal(HttpStatusCode.NotFound, again.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_forgotten_scrub_the_VM_already_has_still_takes_its_late_result_and_never_runs_again()
+    {
+        using var h = await VaultHarness.CreateAsync();
+        await h.PutEntriesAsync(h.Entry("github-token", "ghp_secret_value_1", "bot"));
+        await h.ApprovedAsync(h.Request("request", ["github-token"], new { ttl = 600 }));
+        h.App.Clock.Advance(TimeSpan.FromMinutes(11));
+        await h.Vault.TickAsync(default);
+        var scan = (await JobsAsync(h)).Single()!;
+        var id = scan["id"]!.GetValue<string>();
+        var pending = (await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray().Single()!;
+        Assert.True(pending["delivered"]!.GetValue<bool>());
+
+        using (var forget = await h.Bob.DeleteAsync("/api/v1/vault/scrubs/dev"))
+            Assert.Equal(HttpStatusCode.NoContent, forget.StatusCode);
+        Assert.Empty((await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray());
+        using (var again = await h.Bob.DeleteAsync("/api/v1/vault/scrubs/dev"))
+            Assert.Equal(HttpStatusCode.NotFound, again.StatusCode);
+        // Past the redelivery timeout it is still not handed out again.
+        h.App.Clock.Advance(TimeSpan.FromHours(1));
+        Assert.Empty(await JobsAsync(h));
+        Assert.False((await h.HeartbeatAsync()).ContainsKey("vaultScrub"));
+
+        // The guest finishes the scan it had: the result is taken, but nothing is asked of the user or redacted.
+        await PostAsync(h, id, new
+        {
+            step = "scan", complete = true,
+            hits = new object[]
+            {
+                new { path = B64("/root/.claude/projects/-root-repo/abc.jsonl"), indexes = new[] { 0 }, size = 2048, type = "text" },
+                new { path = B64("/root/repo/.env"), indexes = new[] { 0 }, size = 30, type = "text" },
+            },
+        });
+        Assert.Empty((await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/files"))!["files"]!.AsArray());
+        Assert.Empty(await JobsAsync(h));
+        Assert.Empty((await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray());
+        // Its record is gone once the result is in: a second report is unknown.
+        using (var twice = await h.Guest.PostAsJsonAsync($"/api/v1/vms/dev/vault/scrubs/{id}", new { step = "scan", complete = true }))
+            Assert.Equal(HttpStatusCode.NotFound, twice.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_forgotten_apply_step_that_fails_late_is_not_retried()
+    {
+        using var h = await VaultHarness.CreateAsync();
+        await h.PutEntriesAsync(h.Entry("github-token", "ghp_secret_value_1", "bot"));
+        await h.ApprovedAsync(h.Request("request", ["github-token"], new { ttl = 600 }));
+        h.App.Clock.Advance(TimeSpan.FromMinutes(11));
+        await h.Vault.TickAsync(default);
+        var scan = (await JobsAsync(h)).Single()!;
+        await PostAsync(h, scan["id"]!.GetValue<string>(), new
+        {
+            step = "scan", complete = true,
+            hits = new object[] { new { path = B64("/root/.claude/projects/-root-repo/abc.jsonl"), indexes = new[] { 0 }, size = 2048, type = "text" } },
+        });
+        var apply = (await JobsAsync(h)).Single()!;
+        using (var forget = await h.Bob.DeleteAsync("/api/v1/vault/scrubs/dev"))
+            Assert.Equal(HttpStatusCode.NoContent, forget.StatusCode);
+
+        await PostAsync(h, apply["id"]!.GetValue<string>(), new { step = "apply", complete = false, results = Array.Empty<object>() });
+        h.App.Clock.Advance(TimeSpan.FromHours(1));
+        Assert.Empty(await JobsAsync(h));
+        Assert.Empty((await h.Bob.GetFromJsonAsync<JsonObject>("/api/v1/vault/scrubs"))!["vms"]!.AsArray());
+        Assert.DoesNotContain(await ActivityAsync(h), t => t.StartsWith("Could not scrub", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_forgotten_scrub_the_VM_never_answers_is_dropped_after_a_day()
+    {
+        using var h = await VaultHarness.CreateAsync();
+        await h.PutEntriesAsync(h.Entry("github-token", "ghp_secret_value_1", "bot"));
+        await h.ApprovedAsync(h.Request("request", ["github-token"], new { ttl = 600 }));
+        h.App.Clock.Advance(TimeSpan.FromMinutes(11));
+        await h.Vault.TickAsync(default);
+        var id = (await JobsAsync(h)).Single()!["id"]!.GetValue<string>();
+        using (var forget = await h.Bob.DeleteAsync("/api/v1/vault/scrubs/dev"))
+            Assert.Equal(HttpStatusCode.NoContent, forget.StatusCode);
+        h.App.Clock.Advance(TimeSpan.FromDays(1) + TimeSpan.FromMinutes(1));
+        Assert.Empty(await JobsAsync(h));
+        using var late = await h.Guest.PostAsJsonAsync($"/api/v1/vms/dev/vault/scrubs/{id}", new { step = "scan", complete = true });
+        Assert.Equal(HttpStatusCode.NotFound, late.StatusCode);
+    }
+
+    [Fact]
     public async Task A_finished_lease_is_scanned_agent_logs_are_redacted_and_other_files_wait_for_the_user()
     {
         using var h = await VaultHarness.CreateAsync();

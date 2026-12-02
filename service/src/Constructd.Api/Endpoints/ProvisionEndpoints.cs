@@ -54,16 +54,20 @@ public static partial class ProvisionEndpoints
         if (vm.Kind != VmKind.Primary) return LifecycleEndpoints.Problem("not-a-primary");
         if (request.Kind is not (JobKinds.Provision or JobKinds.Reinstall or JobKinds.Restore))
             return CodedProblems.Validation("kind", "Expected 'provision', 'reinstall' or 'restore'.");
-        if (request.Kind == JobKinds.Restore && !BackupScript.IsBackupId(request.BackupId)) return CodedProblems.Validation("backupId", "Expected 32 lowercase hex digits.");
-        if (request.Kind == JobKinds.Restore && !BackupJobKey.IsIdentity(request.Secrets?.BackupKey))
+        if (request.BackupMode is not null && (request.Kind != JobKinds.Reinstall || !ReinstallBackupModes.Valid(request.BackupMode)))
+            return CodedProblems.Validation("backupMode", "Expected 'save', 'existing' or 'wipe', on a reinstall only.");
+        // A restore, and a reinstall onto an existing backup, name the backup and bring its key.
+        var withBackup = request.Kind == JobKinds.Restore || request.BackupMode == ReinstallBackupModes.Existing;
+        if (withBackup && !BackupScript.IsBackupId(request.BackupId)) return CodedProblems.Validation("backupId", "Expected 32 lowercase hex digits.");
+        if (withBackup && !BackupJobKey.IsIdentity(request.Secrets?.BackupKey))
             return CodedProblems.Validation("secrets.backupKey", "A restore needs the backup's key (AGE-SECRET-KEY-1...).");
         if (request.RequestId is null || !RequestIdPattern().IsMatch(request.RequestId)) return CodedProblems.Validation("requestId", "Expected 1-128 letters, digits, '.', '_', ':' or '-'.");
         if (request.Commit is not null && !SourceZipRules.ValidCommit(request.Commit)) return CodedProblems.Validation("commit", "Expected 40 lowercase hex digits.");
         if (Validate(request.Desired) is { } field) return CodedProblems.Validation(field, "Invalid value.");
-        if (SecretBag(request.Secrets, request.Kind == JobKinds.Restore, out var bag) is { } invalid) return invalid;
-        return await StartAsync(vm, http, provisioning, new ProvisionSubmission(request.RequestId, request.Commit, request.Desired,
-            request.DeferProjectCommands == true, bag, request.Kind, request.Kind == JobKinds.Restore ? request.BackupId : null, request.FreshImage == true,
-            StartStopped: true), ct);
+        if (SecretBag(request.Secrets, withBackup, out var bag) is { } invalid) return invalid;
+        return await StartAsync(vm, http, provisioning, new ProvisionSubmission(request.RequestId, request.Commit, Normalized(request.Desired),
+            request.DeferProjectCommands == true, bag, request.Kind, withBackup ? request.BackupId : null, request.FreshImage == true,
+            StartStopped: true, BackupMode: request.Kind == JobKinds.Reinstall ? request.BackupMode ?? ReinstallBackupModes.Save : null), ct);
     }
 
     /// <summary>The validated secrets of a request in a new RAM bag; a problem when one is malformed.</summary>
@@ -94,16 +98,26 @@ public static partial class ProvisionEndpoints
         }
         catch (ProvisionRequestException ex)
         {
-            if (ex.Code == "maintenance") return await MaintenanceFilter.RefusedAsync(http);
-            return CodedProblems.Create(ex.Status, ex.Code, ex.Message, extra: ex.JobId is null ? null : new() { ["jobId"] = ex.JobId });
+            return await RefusedAsync(http, ex);
         }
     }
+
+    /// <summary>What a provision request that was refused before a job existed answers.</summary>
+    internal static async Task<IResult> RefusedAsync(HttpContext http, ProvisionRequestException ex)
+    {
+        if (ex.Code == "maintenance") return await MaintenanceFilter.RefusedAsync(http);
+        return CodedProblems.Create(ex.Status, ex.Code, ex.Message, extra: ex.JobId is null ? null : new() { ["jobId"] = ex.JobId });
+    }
+
+    /// <summary>A job request id as <c>POST /vms/{name}/jobs</c> takes it.</summary>
+    internal static bool ValidRequestId(string? id) => id is not null && RequestIdPattern().IsMatch(id);
 
     /// <summary>
     /// <c>POST /jobs/{id}/retry</c> (design 7.1): the same kind of job again for the same VM with its stored settings,
     /// for a failed <c>provision</c>, <c>reinstall</c> or <c>restore</c>. The job's own steps keep the reinstall and
     /// restore rules (the original backup, no restore run twice over the VM). Only the VM's latest such job can be
-    /// retried, and once: a repeat answers the retry it started (<c>replayed</c>). A restore is sent its backup's key again.
+    /// retried, and once: a repeat answers the retry it started (<c>replayed</c>). A restore is sent its backup's key again; a reinstall
+    /// keeps the backup mode and backup recorded with the failed job, and one from a stored backup is sent that backup's key again.
     /// </summary>
     private static async Task<IResult> RetryAsync(string id, JobRetryRequest? request, HttpContext http, IJobQueryStore history,
         IVmRepository vms, ProvisionJobs provisioning, CancellationToken ct)
@@ -123,18 +137,35 @@ public static partial class ProvisionEndpoints
         var requestId = JobRetryRules.RequestId(failed);
         if (JobRetryRules.Refusal(failed, vm, all) is { } refused) return CodedProblems.Create(refused.Status, refused.Code, refused.Message);
         string? backupId = null;
+        string? backupMode = null;
+        var stored = failed.Result is null ? (JsonElement?)null : JsonSerializer.SerializeToElement(failed.Result, ApiJson.Options) is { ValueKind: JsonValueKind.Object } r ? r : null;
+        string? Field(string field) => stored is { } result && result.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        if (failed.Kind == JobKinds.Reinstall)
+        {
+            // The same reinstall again: the mode and the backup recorded with the job from its start, never a fresh default.
+            backupMode = Field("backupMode") ?? ReinstallBackupModes.Save;
+            if (!ReinstallBackupModes.Valid(backupMode)) backupMode = ReinstallBackupModes.Save;
+            if (backupMode == ReinstallBackupModes.Existing)
+            {
+                backupId = Field("backupId") ?? request?.BackupId;
+                if (!BackupScript.IsBackupId(backupId)) return CodedProblems.Validation("backupId", "The failed reinstall does not name its backup; send it in 'backupId'.");
+                if (!BackupJobKey.IsIdentity(request?.Secrets?.BackupKey))
+                    return CodedProblems.Validation("secrets.backupKey", "A reinstall from a stored backup needs that backup's key (AGE-SECRET-KEY-1...).");
+            }
+        }
         if (failed.Kind == JobKinds.Restore)
         {
-            backupId = failed.Result is null ? null : JsonSerializer.SerializeToElement(failed.Result, ApiJson.Options) is { ValueKind: JsonValueKind.Object } result
-                && result.TryGetProperty("backupId", out var value) ? value.GetString() : null;
+            backupId = Field("backupId");
             // A restore cut off before it ran (an engine restart) has no result; the caller names the backup again.
             backupId ??= request?.BackupId;
             if (!BackupScript.IsBackupId(backupId)) return CodedProblems.Validation("backupId", "The failed restore does not name its backup; send it in 'backupId'.");
             if (!BackupJobKey.IsIdentity(request?.Secrets?.BackupKey))
                 return CodedProblems.Validation("secrets.backupKey", "A restore needs the backup's key (AGE-SECRET-KEY-1...).");
         }
-        if (SecretBag(request?.Secrets, failed.Kind == JobKinds.Restore, out var bag) is { } invalid) return invalid;
-        return await StartAsync(vm, http, provisioning, new ProvisionSubmission(requestId, null, null, false, bag, failed.Kind, backupId, StartStopped: true), ct);
+        var withKey = failed.Kind == JobKinds.Restore || backupMode == ReinstallBackupModes.Existing;
+        if (SecretBag(request?.Secrets, withKey, out var bag) is { } invalid) return invalid;
+        return await StartAsync(vm, http, provisioning, new ProvisionSubmission(requestId, null, null, false, bag, failed.Kind, backupId, StartStopped: true,
+            BackupMode: backupMode), ct);
     }
 
     private static async Task<(Vm? Vm, IResult? Denied)> PrimaryAsync(string name, HttpContext http, IVmRepository vms, CancellationToken ct)
@@ -156,20 +187,37 @@ public static partial class ProvisionEndpoints
 
     /// <summary>
     /// <c>PUT /vms/{name}/desired</c>: stores the settings for the next provision and changes nothing in the VM;
-    /// <c>provision-status</c> then reports that a change waits (design 7.5).
+    /// <c>provision-status</c> then reports that a change waits (design 7.5). A changed T3 Code proxy address is written into the running VM at once (<see cref="T3ProxyUrlLive"/>). With
+    /// <paramref name="applyT3CodeProxyUrl"/> the client says the user submitted the address now (set, the same one
+    /// again, or cleared): it is written into the VM even when the stored one is the same, so clearing an address the
+    /// guest holds on its own and retrying a write that failed both reach the VM. An omitted address is then a clear.
     /// </summary>
     private static async Task<IResult> SetDesiredAsync(string name, VmDesiredState body, HttpContext http, IVmRepository vms,
-        IVmDesiredStateSource desired, IClock clock, CancellationToken ct)
+        IVmDesiredStateSource desired, IClock clock, T3ProxyUrlLive t3Proxy,
+        bool? applyT3CodeProxyUrl, CancellationToken ct)
     {
         var (vm, denied) = await PrimaryAsync(name, http, vms, ct);
         if (vm is null) return denied!;
         if (vm.Deleting) return LifecycleEndpoints.Problem("vm-deleting");
         if (Validate(body) is { } field) return CodedProblems.Validation(field["desired.".Length..], "Invalid value.");
+        var explicitProxy = applyT3CodeProxyUrl == true;
+        if (explicitProxy && body.Settings.T3CodeProxyUrl is null) body = body with { Settings = body.Settings with { T3CodeProxyUrl = "" } };
+        body = Normalized(body)!;
+        var before = (await desired.GetDesiredForAsync(vm, ct))?.Desired.Settings.T3CodeProxyUrl;
         var state = new StoredDesiredState(body, ProvisionScript.DesiredHash(body), clock.UtcNow, http.User.Actor(), vm.Created);
         await desired.SetDesiredAsync(vm.Name, state, ct);
-        http.SetAuditDetail("hash=" + state.Hash[..12]);
-        return Results.Ok(VmDesiredStateResponse.From(state));
+        http.SetAuditDetail("hash=" + state.Hash[..12] + (explicitProxy ? " t3-proxy=apply" : ""));
+        bool? applied = body.Settings.T3CodeProxyUrl is { } proxy && (explicitProxy || proxy != (before ?? ""))
+            ? await t3Proxy.ApplyAsync(vm, proxy, ct)
+            : null;
+        return Results.Ok(VmDesiredStateResponse.From(state) with { T3CodeProxyUrlApplied = applied });
     }
+
+    /// <summary>The desired state with its T3 Code proxy address in normal form; call after <see cref="Validate"/>.</summary>
+    internal static VmDesiredState? Normalized(VmDesiredState? desired) =>
+        desired?.Settings.T3CodeProxyUrl is { } proxy
+            ? desired with { Settings = desired.Settings with { T3CodeProxyUrl = T3ProxyUrl.Normalize(proxy) } }
+            : desired;
 
     /// <summary>Only what reaches a shell needs a pattern; every other value is single-quoted there.</summary>
     internal static string? Validate(VmDesiredState? desired)
@@ -182,6 +230,8 @@ public static partial class ProvisionEndpoints
         if (desired.Settings.GitCloneSkipHostsB64 is { } skip && !Base64Pattern().IsMatch(skip)) return "desired.settings.gitCloneSkipHostsB64";
         if (desired.CodingAgents is { } agents && !CodingAgents.Valid(agents)) return "desired.codingAgents";
         if (desired.Settings.SwapSizeGb is { } swap && !ProvisionScript.IsSwapSize(swap)) return "desired.settings.swapSizeGb";
+        if (desired.Settings.HistoryRetentionDays is { } days && !ProvisionScript.IsHistoryRetention(days)) return "desired.settings.historyRetentionDays";
+        if (desired.Settings.T3CodeProxyUrl is { } proxy && T3ProxyUrl.Normalize(proxy) is null) return "desired.settings.t3CodeProxyUrl";
         return null;
     }
 

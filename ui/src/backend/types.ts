@@ -23,8 +23,14 @@ export interface VmSettings {
   hw: { memGb: number; cpus: number; checkpoints: boolean; startWithHost: boolean };
   disk: { diskGb: number; ubuntu: string };
   idle: { afterMin: number; then: 'save' | 'shutdown' | 'never' };
-  services: { t3Web: boolean; vscodeWeb: boolean; vscodeTunnel: boolean; smb: boolean; mic: boolean; claudeLive: boolean; opencodeWatcher: boolean; t3ProxyUrl: string };
-  identity: { gitName: string; gitEmail: string; keepCredentials: boolean; historyDays: '30' | '90' | 'all' };
+  /** `t3Code`: T3 Code itself; `t3Web` its HTTPS web server (`t3CodeHttps`), which runs only while T3 Code is on;
+      `t3ProxyUrl`: the address the user reaches T3 Code at through their own proxy, applied to a running VM at once. */
+  services: {
+    t3Code: boolean; t3Web: boolean; t3Channel: Channel; t3Patched: boolean; t3AutoApprove: boolean;
+    vscodeWeb: boolean; vscodeTunnel: boolean; smb: boolean; mic: boolean; claudeLive: boolean; opencodeWatcher: boolean; t3ProxyUrl: string;
+  };
+  /** `historyDays`: the days of chat history the VM's backups keep, as text (`30`, `90`, another count the VM holds), or `all`. */
+  identity: { gitName: string; gitEmail: string; keepCredentials: boolean; historyDays: string };
   /** The coding agents chosen for the VM. One turned off stays installed but is no longer updated or configured. */
   agents: Record<AgentId, boolean>;
   /** The guest's swap file: `auto` or whole GB 0-128 (`swapSize`). */
@@ -90,6 +96,13 @@ export interface Vm {
   projectsOn: string[];
   forwards: Forward[];
   sharing: { vscodeWeb: boolean; smb: boolean; mic: boolean };
+  /** VS Code web as the VM last answered (a read or a switch): not applied yet (the VM is off, was not reached, or its unit
+      is not where the setting wants it) with why, and the port the guest configured; null before any answer. */
+  vscodeWebLive?: { applied: boolean; problem: string | null; port?: number } | null;
+  /** The disk size the next reinstall builds and its bounds on this host; undefined until read. */
+  diskSize?: { currentGb: number; desiredGb: number; minGb: number; maxGb: number; pending: boolean } | null;
+  /** Automatic checkpoints can be switched on this host (Hyper-V); false on Proxmox or an external endpoint; undefined until read. */
+  checkpointsSupported?: boolean;
   /** This device's link to the VM: its SSH alias and whether the alias is in the SSH config; null when the device has none. */
   link?: { alias: string; sshConfig: string | null; share: string | null } | null;
   backups: Backup[];
@@ -114,6 +127,34 @@ export interface Profile {
   hostPackages: string[];
   provisionCommands: string[];
   forwards: { port: number; label: string }[];
+}
+
+/** What an agent this device started in a VM did with a profile conflict: running, resolved, failed (why) or skipped. */
+export interface ConflictDispatch {
+  state: 'running' | 'resolved' | 'failed' | 'skipped';
+  /** The VM the agent runs in, and its host's name. */
+  vm: string;
+  host: string;
+  message: string | null;
+  /** Started by the device on its own for a new conflict, not from the button. */
+  automatic: boolean;
+}
+
+/** An open profile conflict (design 9.6): the fields in conflict and both sides, for an agent or the user to resolve. */
+export interface ProfileConflict {
+  id: string;
+  profile: string;
+  fields: string[];
+  /** What both sides started from; null without one. */
+  base: Record<string, unknown> | null;
+  /** Local: the edit the conflict holds; null when it deleted the profile. */
+  ours: Record<string, unknown> | null;
+  /** Remote: the profile as the store holds it now; null when it was deleted. */
+  theirs: Record<string, unknown> | null;
+  /** Every field not in conflict, already merged. */
+  merged: Record<string, unknown> | null;
+  /** The agent this device last started on it; null when none. */
+  dispatch: ConflictDispatch | null;
 }
 
 export type JobKind = 'reprovision' | 'reinstall' | 'update' | 'restore' | 'create' | 'move';
@@ -275,13 +316,15 @@ export interface HostVm {
   /** Current host path of this VM's virtual hard disk, when reported (Hyper-V). */
   diskPath?: string | null;
 }
-export interface HostMedia { name: string; owner: string; role: string; state: string; size: string; refs: number; created: string }
+/** `id`: the engine's media id; `preparable`: a Windows install image, ready and not yet prepared for unattended installs. */
+export interface HostMedia { id?: string; name: string; owner: string; role: string; state: string; size: string; refs: number; created: string; preparable?: boolean }
 /** `retry`: the engine retries this failed job (a provision or reinstall). */
 export interface HostJob { id: string; kind: string; vm: string; owner: string; state: 'running' | 'failed' | 'done'; phase: string; created: string; retry?: boolean }
 export interface AuditEntry { at: string; actor: string; action: string; target: string }
 export interface ConfigSection { name: string; json: string; updated: string }
 export interface Certificate { subject: string; validUntil: string; daysLeft: number; sha256: string; issuer: string }
-export interface WinKey { id: string; product: string; edition: string; kind: 'Retail' | 'MAK' | 'KMS'; partial: string; used: string; held: boolean }
+/** `budget`: how many activations a MAK may use (null: no budget kept); `notes`: the admin's own words. */
+export interface WinKey { id: string; product: string; edition: string; kind: 'Retail' | 'MAK' | 'KMS'; partial: string; used: string; held: boolean; budget?: number | null; notes?: string | null }
 export interface WinGuest { name: string; stage: string; activation: 'activated' | 'grace' | 'not activated'; keyId: string | null }
 export interface HostUpdate { at: string; from: string; to: string; state: 'done' | 'rolled back' | 'running' | 'failed'; by: string }
 
@@ -348,7 +391,21 @@ export interface Prefs {
   autoUpdate: boolean;
   startWithOs: boolean;
   notifications: boolean;
+  /** The microphone passthrough's capture device (`construct.micDevice`), or null for the system default. */
+  micDevice?: string | null;
 }
+
+/** A capture device this device's microphone passthrough can record from. */
+export interface Microphone { id: string; name: string; isDefault: boolean }
+
+/** What happens to the VM's data at a reinstall: a new backup restored (`save`), a stored one restored (`existing`), or nothing kept (`wipe`). */
+export type ReinstallBackup = { mode: 'save' } | { mode: 'existing'; backupId: string } | { mode: 'wipe' };
+
+/** Secrets a VM still has to scrub after their lease ended: names only, never values. */
+export interface PendingScrub { hostId: string; vm: string; count: number; names: string[]; since: string; delivered: boolean }
+
+/** What a push to an upstream config repo did, per profile: pushed, up-to-date, conflict (left out) or missing. */
+export interface UpstreamPushResult { branch: string; commit: string | null; results: { profile: string; path: string; state: string; message?: string | null }[] }
 
 /** The one-time upgrade's steps in their order: the engine on this PC, the recovery code, the old programs
     closed, the conversion. Once it is converted the normal screens show at once (R9). */
@@ -431,6 +488,10 @@ export interface State {
   vms: Vm[];
   hosts: Host[];
   projects: Profile[];
+  /** The open profile conflicts with both sides, and what an agent started on each did; undefined before the first read. */
+  conflicts?: ProfileConflict[];
+  /** True while a profile sync pass (the Sync button) runs. */
+  syncing?: boolean;
   sync: { when: string; remote: string; rev: string };
   jobs: Job[];
   vaultRequests: VaultRequest[];
@@ -445,7 +506,7 @@ export interface State {
   /** The vault mode of each host; empty where the backend has none. */
   vaultModes: VaultMode[];
   /** Parts of the vault and projects whose route failed, with the error; each shows on its own page. */
-  problems: Partial<Record<'secrets' | 'requests' | 'history' | 'projects', string>>;
+  problems: Partial<Record<'secrets' | 'requests' | 'history' | 'projects' | 'conflicts', string>>;
   pairing: Pairing | null;
   revocation: Revocation | null;
   handout: NewUserHandout | null;
@@ -467,6 +528,8 @@ export interface State {
   signIn?: SignIn | null;
   /** Upstream config repos shared profiles come from (design 9.7); null when none is linked. */
   upstream?: Upstream | null;
+  /** Secrets the user's VMs still have to scrub, per VM and host; undefined where no host could say. */
+  scrubs?: PendingScrub[];
   /** True while the first read from the agent and its engines has not produced VMs or finished yet. */
   loading?: boolean;
   /** True when the one-time automatic-update discovery tooltip is eligible to show off the Update button. */
@@ -543,6 +606,41 @@ export interface HostProbe {
   known: boolean;
 }
 
+/** A VM's token usage per window, as its engine counts it. `raw`: the engine's answers, for the export. */
+export interface VmUsage {
+  windows: Record<'today' | 'month' | 'all', { tokens: string; cost: string } | null>;
+  raw: Record<string, unknown>;
+}
+
+/** A host to add: its address and the fingerprint the user confirmed, and the sign-in there. */
+export interface AddHostRequest { address: string; pin: string; signIn: 'windows' | 'token'; token?: string }
+
+/** An admin's controls of one VM. A part is null when the engine does not offer it for this VM (or the read failed). */
+export interface HostVmAdmin {
+  /** Per-VM delegation overrides; null fields follow the owner's allowance (`effective`). The lifetime shows in hours
+      (`maxChildLifetimeHours`, rounded to 0.1); `maxChildLifetimeSeconds` is the stored value, kept as it is unless the
+      hours are changed. */
+  overrides: {
+    allowChildCreation: boolean | null; maxRetainedChildren: number | null; maxChildLifetimeHours: number | null; maxChildLifetimeSeconds: number | null;
+    allowNeverLifetime: boolean | null; allowSharing: boolean | null;
+    effective: { allowChildCreation: boolean; maxRetainedChildren: number; maxChildLifetimeHours: number | null; allowNeverLifetime: boolean; allowSharing: boolean };
+  } | null;
+  /** The VM's own address (Proxmox): the static IPv4 with prefix the admin set (`address`, empty is DHCP), its gateway and
+      DNS servers; `applied` is the address the VM has now (DHCP's or the static one), shown only. */
+  network: { address: string; applied: string; gateway: string; dns: string[]; maySetAddress: boolean; pending: boolean; appliesOn: string } | null;
+  /** The VM's memory floor in GB; null follows the host's. */
+  memoryFloor: { minimumGb: number | null; effectiveMb: number | null; source: string; mayEdit: boolean } | null;
+  nested: { desired: boolean; current: boolean; pending: boolean; selectable: boolean; appliesOn: string } | null;
+  idle: { timeoutMinutes: number; action: 'save' | 'shutdown' | 'off'; maxTimeoutMinutes: number; forced: boolean } | null;
+  problems: string[];
+}
+export type HostVmAdminPatch =
+  | { part: 'overrides'; value: Omit<NonNullable<HostVmAdmin['overrides']>, 'effective'> | null }
+  | { part: 'network'; value: { address: string; gateway: string; dns: string[] } }
+  | { part: 'memoryFloor'; value: number | null }
+  | { part: 'nested'; value: boolean }
+  | { part: 'idle'; value: { timeoutMinutes: number; action: 'save' | 'shutdown' | 'off' } };
+
 /** How a profile save ended. */
 export type ProfileSave = { ok: true; text: string } | { ok: false; changed: boolean; text: string };
 
@@ -559,14 +657,24 @@ export interface Backend {
   t3Link(vmId: string): Promise<string>;
   /** Open a forwarded port in the browser. */
   openForward(vmId: string, port: number): void;
-  openChildConsole(vmId: string, child: string): void;
+  /** Opens the browser console of the VM itself (`child` omitted) or of one of its child VMs. */
+  openConsole(vmId: string, child?: string): void;
+  /** Deletes one of this primary VM's child VMs. */
+  deleteChild(vmId: string, child: string): void;
+  /** Deletes the user's own VM with everything on it; its child VMs go with it. */
+  deleteVm(vmId: string): void;
+  /** The VM's token usage: today, this month and all time, read when asked. */
+  vmUsage(vmId: string): Promise<VmUsage>;
+  /** Saves the VM's usage of every window as a JSON file. */
+  exportVmUsage(vmId: string): void;
   /** Starts or shuts down a child VM owned by this primary VM. */
   childPower(vmId: string, child: string, on: boolean): void;
   setVmPassword(vmId: string, password: string): void;
   power(vmId: string, on: boolean): void;
   restart(vmId: string): void;
   reprovision(vmId: string): void;
-  reinstall(vmId: string, freshImage: boolean): void;
+  /** `backup` says what is kept: a new backup restored afterwards (the default), a stored one, or nothing. */
+  reinstall(vmId: string, freshImage: boolean, backup?: ReinstallBackup): void;
   /** Updates everything the user owns: this device, hosts they administer, their own VMs. */
   updateEverything(): void;
   /** The secondary choice: update only this VM's payload and reprovision it. */
@@ -599,7 +707,16 @@ export interface Backend {
   /** Saves a profile document; `revision` is the one the editor read. Changed: the profile was reloaded. */
   saveProfile(name: string, doc: Record<string, unknown>, revision: number | undefined): Promise<ProfileSave>;
   addProject(name: string): void;
+  /** Deletes a project profile from the account; VMs that use it keep what it installed. */
+  deleteProfile(name: string): void;
+  /** Syncs profiles now: every host in the account's store reads its VMs' folders, this device syncs VMs on other hosts
+      and refreshes the upstream config repos; the notice says how it went. */
   syncProjects(): void;
+  /** Starts the agent of a running primary VM on an open conflict: the one given, else the device picks one. */
+  dispatchConflict(id: string, vmId?: string): void;
+  /** Resolves an open conflict with this profile (keep local, take remote, or an edited one), or with null in favour of
+      the deletion (keep a local deletion, take a remote one). */
+  resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave>;
   /** Fetches the upstream config repos now; their changes are merged into the shared profiles. */
   refreshUpstream(): void;
   /** Links an upstream config repo by URL (optional branch/ref) and returns the profile files found in it. */
@@ -610,12 +727,18 @@ export interface Backend {
   importUpstreamFiles(id: string, files: { path: string; as?: string }[]): Promise<UpstreamImportResult>;
   /** Unlinks an upstream config repo; already-imported profiles stay in the account. */
   removeUpstreamRepo(id: string): Promise<void>;
+  /** Publishes the account's version of the repo's tracked profiles (all, or `profiles`) as one commit, never forced. */
+  pushUpstream(id: string, profiles?: string[], message?: string): Promise<UpstreamPushResult>;
   closeForward(vmId: string, forwardId: string): void;
   /** This device's SSH config: write the VM's `Host` alias again, or remove it. */
   setSshAlias(vmId: string, on: boolean): void;
   setSharing(vmId: string, key: keyof Vm['sharing'], on: boolean): void;
   backupNow(vmId: string): void;
   restoreBackup(vmId: string, backupId: string): void;
+  /** Saves a stored backup as a file on this PC (the agent's save dialog; the agent streams it, it never passes the page). */
+  saveBackupFile(vmId: string, backupId: string): void;
+  /** Restores a backup file from this PC into the VM (the agent's open dialog). */
+  restoreBackupFile(vmId: string): void;
   deleteBackup(vmId: string, backupId: string): void;
   pinBackup(vmId: string, backupId: string, pinned: boolean): void;
   setBackupSchedule(vmId: string, schedule: Partial<Vm['backupSchedule']>): void;
@@ -641,6 +764,8 @@ export interface Backend {
   setVaultMode(hostId: string, mode: 'available' | 'locked'): void;
   setAutoApprove(name: string, on: boolean): void;
   takeBack(leaseId: string): void;
+  /** Stops waiting for a VM's pending scrubs: copies of those secrets may stay on it. */
+  forgetScrubs(hostId: string, vm: string): void;
   startPairing(): void;
   /** On the approving device: the code the new device shows. */
   enterPairingCode(code: string): void;
@@ -657,6 +782,10 @@ export interface Backend {
   closeRevocation(): void;
 
   /* Hosts */
+  /** Adds a host with the fingerprint the user confirmed (`probeHost`). */
+  addHost(req: AddHostRequest): Promise<void>;
+  /** Removes a host from this device: its VMs stay where they are. */
+  removeHost(hostId: string): void;
   updateHost(hostId: string): void;
   updateHostVms(hostId: string): void;
   /** A solo host: let devices on the LAN reach it (before a second device pairs). */
@@ -677,6 +806,14 @@ export interface Backend {
   closeHandout(): void;
   hostVmAction(hostId: string, vm: string, action: 'start' | 'restart' | 'shutdown' | 'delete' | 'console' | 'rotate-token' | 'toggle-shared' | 'renew-lease'): void;
   saveHostVm(hostId: string, vm: string, patch: Partial<Pick<HostVm, 'cpus' | 'memMaxGb' | 'network'>>): void;
+  /** An admin's controls of one VM on a host (overrides, static address, memory floor, nested, idle policy), read when opened. */
+  hostVmAdmin(hostId: string, vm: string): Promise<HostVmAdmin>;
+  /** Saves one part of `hostVmAdmin`; resolves with the part as the engine now holds it. */
+  saveHostVmAdmin(hostId: string, vm: string, patch: HostVmAdminPatch): Promise<HostVmAdmin>;
+  /** Reads the host's inventory of VMs and disks again (`GET /host/capacity?refresh=true`). */
+  reinventory(hostId: string): void;
+  /** Prepares a Windows install image for unattended installs. */
+  prepareWindows(hostId: string, mediaId: string): void;
   deleteMedia(hostId: string, name: string): void;
   cleanupMedia(hostId: string): void;
   acquireWindows(hostId: string, product: string, edition: string, language: string): void;
@@ -690,6 +827,8 @@ export interface Backend {
   /** Returns an error message for invalid JSON, else null. */
   saveConfig(hostId: string, section: string, json: string): string | null;
   installCertificate(hostId: string, pem: string): void;
+  /** Installs a PKCS #12 certificate (`.pfx`, base64) with its password. */
+  installPfx(hostId: string, pfxBase64: string, password: string): void;
   removeCertificate(hostId: string): void;
 
   /* This device and Construct */
@@ -700,8 +839,10 @@ export interface Backend {
   enableAutoUpdateFromTip(): void;
   /** The recovery code to show in place. A backend with `code-reveal` in `na` issues a new one instead. */
   showRecoveryCode(): string[] | Promise<string[]>;
-  /** Hand the recovery code to the shell: a file picker for saving, or the print dialog. */
-  exportRecoveryCode(how: 'file' | 'print'): void;
+  /** The recovery code shown on screen, kept: as a text file this device's save dialog writes, or on paper. */
+  exportRecoveryCode(how: 'file' | 'print', code: string[], account?: string | null): void;
+  /** The capture devices the microphone passthrough can use; empty where this device has none. */
+  microphones(): Promise<Microphone[]>;
   openLog(): void;
   /** The one-time upgrade: runs the current step again or goes on from it; the backend decides which step that is.
       `deviceName` names this device at the recovery step. */

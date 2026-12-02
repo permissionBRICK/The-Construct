@@ -229,7 +229,9 @@ public sealed class VmLinks : IAsyncDisposable
 
         if (_platform.Notifications is { } toasts)
         {
-            link.Notifier = new Notifier(target.Vm, transport, _processes, toasts, _clock);
+            // The device's Notifications switch is read per toast, so turning it off silences running watches at once; the
+            // VM's lines are still read (and so consumed) while it is off.
+            link.Notifier = new Notifier(target.Vm, transport, _processes, new SwitchedToasts(toasts, () => _settings.Read().Notifications), _clock);
             link.Notifier.Start();
         }
 
@@ -416,7 +418,7 @@ public sealed class VmLinks : IAsyncDisposable
             await current.DisposeAsync().ConfigureAwait(false);
         }
 
-        _capture ??= new SharedAudioCapture(microphone);
+        _capture ??= new SharedAudioCapture(microphone, selectDevice: () => _settings.Read().MicDevice);
         var audio = new AudioSession(link.Transport, _processes, _audioServers, _capture, _ => Changed());
         link.MicError = null;
         if (await audio.EnableAsync(ct).ConfigureAwait(false)) link.Audio = audio;
@@ -542,4 +544,13 @@ public sealed class EngineForwardTransport(IDeviceEngines engines, string engine
     public IRunningProcess SpawnTunnel(TunnelSpec spec, CancellationToken cancellationToken) => ssh.SpawnTunnel(spec, cancellationToken);
 
     public Task<bool> ProbePortAsync(int port, string bindHost, CancellationToken cancellationToken) => ssh.ProbePortAsync(port, bindHost, cancellationToken);
+}
+
+/// <summary>Desktop notifications that show only while <paramref name="on"/> says so; the others are dropped.</summary>
+internal sealed class SwitchedToasts(IToastRaiser inner, Func<bool> on) : IToastRaiser
+{
+    public Task<ToastAvailability> GetAvailabilityAsync(CancellationToken cancellationToken = default) => inner.GetAvailabilityAsync(cancellationToken);
+
+    public Task RaiseAsync(ToastDocument toast, CancellationToken cancellationToken = default) =>
+        on() ? inner.RaiseAsync(toast, cancellationToken) : Task.CompletedTask;
 }

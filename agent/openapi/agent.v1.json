@@ -891,7 +891,7 @@
         "tags": [
           "agent"
         ],
-        "description": "The engine's POST /vms/{name}/jobs. Credentials go with a provision or a reinstall. The agent adds secrets.gitCloneCredentialsB64 from this device's git credential helper, for the user's own VM only and unless the body carries one; everything else goes to the engine as sent. The answer is the engine's (status and body), with hostsWithoutCredential: the HTTP(S) hosts of the VM's repos that had no working credential here.",
+        "description": "The engine's POST /vms/{name}/jobs. Credentials go with a provision or a reinstall. A reinstall with backupMode existing gets the named backup's key in secrets.backupKey, unwrapped here with the account's backup key (409 backup-key-not-held when none opens it). The agent adds secrets.gitCloneCredentialsB64 from this device's git credential helper, for the user's own VM only and unless the body carries one; everything else goes to the engine as sent. The answer is the engine's (status and body), with hostsWithoutCredential: the HTTP(S) hosts of the VM's repos that had no working credential here.",
         "operationId": "StartVmJobWithCredentials",
         "parameters": [
           {
@@ -2022,7 +2022,7 @@
         "tags": [
           "device"
         ],
-        "description": "Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS.",
+        "description": "Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS, desktop notifications from the VMs, the microphone passthrough's capture device (`micDevice`, an id from /api/device/microphones; an empty string is the system default; it applies from the next capture start).",
         "operationId": "SetDeviceSettings",
         "requestBody": {
           "content": {
@@ -2041,6 +2041,224 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DeviceSettingsView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/device/microphones": {
+      "get": {
+        "tags": [
+          "device"
+        ],
+        "description": "The capture devices the microphone passthrough can record from (WASAPI on Windows; empty where this device has no microphone support) and the chosen one (`selected`, null for the system default).",
+        "operationId": "ListMicrophones",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MicrophonesView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/device/log": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "description": "Shows the agent's log file in the file manager of this device (selected in its folder where the platform can); 501 not-available where it has none.",
+        "operationId": "OpenDeviceLog",
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/device/save-file": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "description": "Saves a text file the UI made (an export) on this device: the OS save dialog asks where, starting with `fileName`. `saved` with its `path`, or `cancelled` when the user closed the dialog. 400 for a name with a path or an oversized file; 501 not-available where this device has no save dialog (a browser then downloads it itself).",
+        "operationId": "SaveDeviceFile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveFileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveFileView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/engines/{engine}/vms/{vm}/backups/{backup}/save-file": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "description": "Saves a stored backup of the VM on this device: the OS save dialog asks where (a `.cbak` file in Downloads to start with), then the agent streams the backup from the engine into it with a header carrying its keys file, checked against its hash. The payload stays encrypted to the account's backup key. `saved` with its `path`, or `cancelled`; 501 not-available where this device has no save dialog; 409 save-failed when the file cannot be written.",
+        "operationId": "SaveBackupFile",
+        "parameters": [
+          {
+            "name": "engine",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "backup",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupFileSaved"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/engines/{engine}/vms/{vm}/backups/restore-file": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "description": "Restores a backup file saved on this device into the VM: the OS open dialog asks which, the agent checks its header and that this account's backup key opens it, streams it to the engine under its own id (unless the host still has that backup) and starts the restore job. `started` with `jobId` and `backupId` (`imported` false when the host had it), or `cancelled`. 400 not-a-backup-file, 409 backup-key-not-held, backup-id-taken, backup-corrupt; 507 host-disk-space or backup-quota; 501 not-available where this device has no open dialog.",
+        "operationId": "RestoreBackupFile",
+        "parameters": [
+          {
+            "name": "engine",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RestoreRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupFileRestore"
                 }
               }
             }
@@ -2885,6 +3103,58 @@
         }
       }
     },
+    "/api/connections/{engine}/{vm}/console": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "description": "Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. 204 once it opened: the link carries a reusable ticket, so it never leaves this device's browser. A failure closes the console forwards this call created. 409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links.",
+        "operationId": "OpenVmConsole",
+        "parameters": [
+          {
+            "name": "engine",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConsoleOpenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/connections/{engine}/{vm}/t3-pairing": {
       "post": {
         "tags": [
@@ -3446,6 +3716,63 @@
         }
       }
     },
+    "/api/upstream/repos/{id}/push": {
+      "post": {
+        "tags": [
+          "upstream"
+        ],
+        "description": "Publishes this account's version of tracked profiles (all, or `profiles`) to the linked repository: one commit on the fetched branch with this PC's git identity, pushed with this PC's git credentials and never forced. Per profile pushed, up-to-date, conflict (left out until resolved) or missing; 409 push-rejected when the branch moved on (refresh and push again), push-refused (protected branch or hook), not-a-branch; 422 fetch-failed or push-failed.",
+        "operationId": "PushUpstream",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PushUpstreamRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamPushResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/upstream/repos/{id}": {
       "delete": {
         "tags": [
@@ -3466,6 +3793,128 @@
         "responses": {
           "204": {
             "description": "No Content"
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiles/sync": {
+      "post": {
+        "tags": [
+          "profiles"
+        ],
+        "description": "Syncs project profiles now: every engine that takes part in the account's store reads its running primary VMs' folders and runs a pass, the linked upstream config repos are refreshed, and the folders of running primary VMs on engines outside the store (E12) are synced with the store by this device over SSH. New open conflicts are then handed to an agent in a running primary VM. 409 no-store without the store's engine.",
+        "operationId": "SyncProfiles",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileSyncSummary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiles/conflicts/status": {
+      "get": {
+        "tags": [
+          "profiles"
+        ],
+        "description": "The agents this device started on profile conflicts since it started: per conflict the VM, running, resolved, failed (with why) or skipped.",
+        "operationId": "GetProfileConflictDispatches",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ConflictDispatchStatus"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiles/conflicts/{id}/dispatch": {
+      "post": {
+        "tags": [
+          "profiles"
+        ],
+        "description": "Starts the agent installed in a running primary VM (the one named, else one holding the profile, else any) on an open profile conflict: it writes a merged profile, which this device checks and resolves the conflict with at the store's engine. Answers at once; progress as profiles events and in /api/profiles/conflicts/status. 404 no-conflict, 409 no-running-vm.",
+        "operationId": "DispatchProfileConflict",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DispatchConflictRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictDispatchStatus"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error.",
@@ -3730,6 +4179,73 @@
           }
         }
       },
+      "BackupFileRestore": {
+        "required": [
+          "started",
+          "cancelled",
+          "backupId",
+          "jobId",
+          "imported",
+          "replayed"
+        ],
+        "type": "object",
+        "properties": {
+          "started": {
+            "type": "boolean"
+          },
+          "cancelled": {
+            "type": "boolean"
+          },
+          "backupId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "jobId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "imported": {
+            "type": "boolean"
+          },
+          "replayed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "BackupFileSaved": {
+        "required": [
+          "saved",
+          "cancelled",
+          "path",
+          "sizeBytes"
+        ],
+        "type": "object",
+        "properties": {
+          "saved": {
+            "type": "boolean"
+          },
+          "cancelled": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "sizeBytes": {
+            "type": [
+              "null",
+              "integer"
+            ],
+            "format": "int64"
+          }
+        }
+      },
       "ConfigWrite": {
         "required": [
           "item",
@@ -3764,6 +4280,57 @@
           "issue": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "ConflictDispatchStatus": {
+        "required": [
+          "id",
+          "profile",
+          "engine",
+          "vm",
+          "state",
+          "message",
+          "startedAt",
+          "finishedAt",
+          "automatic"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "vm": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finishedAt": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "date-time"
+          },
+          "automatic": {
+            "type": "boolean"
           }
         }
       },
@@ -3833,6 +4400,17 @@
             ]
           },
           "publicHost": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "ConsoleOpenRequest": {
+        "type": "object",
+        "properties": {
+          "child": {
             "type": [
               "null",
               "string"
@@ -3941,6 +4519,18 @@
               "null",
               "boolean"
             ]
+          },
+          "notifications": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "micDevice": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -3948,7 +4538,8 @@
         "required": [
           "channel",
           "autoUpdate",
-          "startWithOs"
+          "startWithOs",
+          "notifications"
         ],
         "type": "object",
         "properties": {
@@ -3962,6 +4553,15 @@
             "type": [
               "null",
               "boolean"
+            ]
+          },
+          "notifications": {
+            "type": "boolean"
+          },
+          "micDevice": {
+            "type": [
+              "null",
+              "string"
             ]
           }
         }
@@ -4022,6 +4622,23 @@
         "properties": {
           "key": {
             "type": "string"
+          }
+        }
+      },
+      "DispatchConflictRequest": {
+        "type": "object",
+        "properties": {
+          "engineId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "vmName": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -4345,6 +4962,46 @@
       "JsonObject": {
         "type": "object"
       },
+      "MicrophonesView": {
+        "required": [
+          "devices",
+          "selected"
+        ],
+        "type": "object",
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MicrophoneView"
+            }
+          },
+          "selected": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "MicrophoneView": {
+        "required": [
+          "id",
+          "name",
+          "isDefault"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "isDefault": {
+            "type": "boolean"
+          }
+        }
+      },
       "OldWritersView": {
         "required": [
           "open"
@@ -4491,6 +5148,55 @@
           }
         }
       },
+      "ProfileSyncSummary": {
+        "required": [
+          "syncedVms",
+          "updated",
+          "conflicts",
+          "errors"
+        ],
+        "type": "object",
+        "properties": {
+          "syncedVms": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "updated": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "conflicts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PushUpstreamRequest": {
+        "type": "object",
+        "properties": {
+          "profiles": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "message": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
       "RecoverRequest": {
         "required": [
           "engine",
@@ -4592,6 +5298,55 @@
             "items": {
               "$ref": "#/components/schemas/RevocationEngine"
             }
+          }
+        }
+      },
+      "SaveFileRequest": {
+        "required": [
+          "fileName",
+          "content"
+        ],
+        "type": "object",
+        "properties": {
+          "fileName": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "filterLabel": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "extension": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "SaveFileView": {
+        "required": [
+          "saved",
+          "cancelled",
+          "path"
+        ],
+        "type": "object",
+        "properties": {
+          "saved": {
+            "type": "boolean"
+          },
+          "cancelled": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -5548,6 +6303,43 @@
           }
         }
       },
+      "UpstreamPushResult": {
+        "required": [
+          "id",
+          "url",
+          "branch",
+          "commit",
+          "results",
+          "view"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "commit": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamFileStatus"
+            }
+          },
+          "view": {
+            "$ref": "#/components/schemas/UpstreamView"
+          }
+        }
+      },
       "UpstreamRepoFiles": {
         "required": [
           "id",
@@ -5934,6 +6726,9 @@
     },
     {
       "name": "upstream"
+    },
+    {
+      "name": "profiles"
     }
   ]
 }

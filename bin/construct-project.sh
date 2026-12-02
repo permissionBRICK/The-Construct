@@ -198,10 +198,12 @@ cmd_conflicts() {
   if [[ "${count}" == 0 ]]; then printf 'No open profile conflicts.\n'; fi
   if [[ "${fetch}" == true ]]; then
     mkdir -p "${dir}"
-    # Conflicts closed meanwhile leave no file behind.
+    # Conflicts closed meanwhile leave no file behind. Only this command's own <hex>.json files: a device's
+    # dispatch jobs keep theirs under dispatch/, and nothing else here is a conflict.
     for path in "${dir}"/*.json; do
       [[ -f "${path}" ]] || continue
       id="$(basename "${path}" .json)"
+      [[ "${id}" =~ ^[0-9a-f]+$ ]] || continue
       jq -e --arg id "conflict:${id}" 'any(.[]; .id == $id)' "${answer}" >/dev/null || rm -f -- "${path}" "${dir}/${id}.started"
     done
   fi
@@ -217,7 +219,9 @@ cmd_conflicts() {
     printf '  base, ours, theirs and the merge of every other field: %s\n' "${path}"
     if [[ "${start}" == true && ! -e "${dir}/${id#conflict:}.started" ]]; then
       prompt="$(conflict_prompt "${id}" "${profile}" "${fields}" "${path}")" || { printf 'construct project: the conflict prompt is missing\n' >&2; continue; }
-      : >"${dir}/${id#conflict:}.started"
+      # The claim is atomic (noclobber): a device dispatching the same conflict claims it the same way, and only
+      # whoever creates the marker starts an agent.
+      ( set -C; : >"${dir}/${id#conflict:}.started" ) 2>/dev/null || continue
       start_agent "${profile}" "${prompt}" || true
     fi
   done

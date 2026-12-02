@@ -2,6 +2,7 @@ using System.Net;
 using Constructd.Api.Contracts;
 using Constructd.Core.Abstractions;
 using Constructd.Core.Domain;
+using Constructd.Core.Logic;
 using Constructd.Tests.Support;
 
 namespace Constructd.Tests.Provisioning;
@@ -59,6 +60,11 @@ public sealed class DesiredStateRouteTests
         response = await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { swapSizeGb = "256" } });
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("\"settings.swapSizeGb\"", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        response = await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { historyRetentionDays = 4000 } });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("\"settings.historyRetentionDays\"", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        response = await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { historyRetentionDays = -1 } });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Null((await (await h.Client.GetAsync(Url)).ReadAsync<VmDesiredStateResponse>()).Desired);
     }
 
@@ -139,5 +145,79 @@ public sealed class DesiredStateRouteTests
         Assert.Null((await (await h.Client.GetAsync(Url)).ReadAsync<VmDesiredStateResponse>()).Desired);
         await store.SetDesiredAsync(vm.Name, new StoredDesiredState(settings, new string('a', 64), vm.Created.AddMinutes(1), "alice"), default);
         Assert.Equal(["p"], (await (await h.Client.GetAsync(Url)).ReadAsync<VmDesiredStateResponse>()).Desired!.Projects);
+    }
+
+    [Fact]
+    public async Task The_t3_proxy_address_is_normalized_written_into_the_running_vm_at_once_and_reaches_the_provision()
+    {
+        await using var h = await ProvisionHarness.StartAsync();
+        var put = await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { t3CodeProxyUrl = " https://t3.example.test:8443/ " } });
+        Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        var stored = await put.ReadAsync<VmDesiredStateResponse>();
+        Assert.Equal("https://t3.example.test:8443", stored.Desired!.Settings.T3CodeProxyUrl);
+        Assert.True(stored.T3CodeProxyUrlApplied);
+        var live = h.Ssh.Calls.Single(c => c.StandardInput?.Contains("t3-proxy-url", StringComparison.Ordinal) == true);
+        Assert.Contains("url='https://t3.example.test:8443'", live.StandardInput, StringComparison.Ordinal);
+
+        // The address applies at once: it never leaves a reprovision waiting, and an unchanged one is not written again.
+        Assert.Equal(ProvisionScript.DesiredHash(new VmDesiredState([], new ProvisionSettings())), stored.Hash);
+        var again = await (await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { t3CodeProxyUrl = "https://t3.example.test:8443" } }))
+            .ReadAsync<VmDesiredStateResponse>();
+        Assert.Null(again.T3CodeProxyUrlApplied);
+        Assert.Single(h.Ssh.Calls, c => c.StandardInput?.Contains("t3-proxy-url", StringComparison.Ordinal) == true);
+
+        var job = await h.Client.WaitForJobAsync((await (await h.Client.PostJsonAsync($"/api/v1/vms/{ProvisionHarness.Vm}/jobs",
+            new { kind = "provision", requestId = "proxy", commit = ProvisionHarness.Commit })).ReadAsync<VmJobAcceptedResponse>()).JobId);
+        Assert.Equal(JobState.Succeeded, job.State);
+        Assert.Equal("https://t3.example.test:8443", FakeSshRunner.Variable(h.Ssh.Commands.Single(c => c.Contains("bin/provision.sh", StringComparison.Ordinal)), "T3CODE_PROXY_URL"));
+
+        // Empty removes it.
+        var removed = await (await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { t3CodeProxyUrl = "" } })).ReadAsync<VmDesiredStateResponse>();
+        Assert.True(removed.T3CodeProxyUrlApplied);
+        Assert.Contains(h.Ssh.Calls, c => c.StandardInput?.Contains("url=''", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task An_explicitly_submitted_t3_proxy_address_reaches_the_running_vm_even_when_it_is_the_stored_one()
+    {
+        await using var h = await ProvisionHarness.StartAsync();
+        static bool Live(SshCall c) => c.StandardInput?.Contains("t3-proxy-url", StringComparison.Ordinal) == true;
+        var empty = new { projects = Array.Empty<string>(), settings = new { t3CodeProxyUrl = "" } };
+
+        // Nothing stored, but the guest holds an address on its own: an explicit clear still reaches it.
+        var cleared = await (await h.Client.PutJsonAsync(Url + "?applyT3CodeProxyUrl=true", empty)).ReadAsync<VmDesiredStateResponse>();
+        Assert.True(cleared.T3CodeProxyUrlApplied);
+        Assert.Contains("url=''", Assert.Single(h.Ssh.Calls, Live).StandardInput, StringComparison.Ordinal);
+
+        // An omitted address with the flag is a clear too.
+        var omitted = await (await h.Client.PutJsonAsync(Url + "?applyT3CodeProxyUrl=true", new { projects = Array.Empty<string>(), settings = new { } }))
+            .ReadAsync<VmDesiredStateResponse>();
+        Assert.Equal("", omitted.Desired!.Settings.T3CodeProxyUrl);
+        Assert.Equal(2, h.Ssh.Calls.Count(Live));
+
+        // A retry of the same address (after a write that failed) is written again; without the flag it is not.
+        var set = new { projects = Array.Empty<string>(), settings = new { t3CodeProxyUrl = "https://t3.example.test" } };
+        Assert.True((await (await h.Client.PutJsonAsync(Url, set)).ReadAsync<VmDesiredStateResponse>()).T3CodeProxyUrlApplied);
+        Assert.Null((await (await h.Client.PutJsonAsync(Url, set)).ReadAsync<VmDesiredStateResponse>()).T3CodeProxyUrlApplied);
+        Assert.Equal(3, h.Ssh.Calls.Count(Live));
+        Assert.True((await (await h.Client.PutJsonAsync(Url + "?applyT3CodeProxyUrl=true", set)).ReadAsync<VmDesiredStateResponse>()).T3CodeProxyUrlApplied);
+        Assert.Equal(4, h.Ssh.Calls.Count(Live));
+
+        // An unrelated save without the flag and without the address never touches the VM.
+        await h.Client.PutJsonAsync(Url, new { projects = new[] { "web" }, settings = new { } });
+        Assert.Equal(4, h.Ssh.Calls.Count(Live));
+    }
+
+    [Fact]
+    public async Task An_invalid_t3_proxy_address_is_refused()
+    {
+        await using var h = await ProvisionHarness.StartAsync();
+        foreach (var bad in new[] { "ftp://t3.example.test", "https://t3.example.test/path", "https://user@t3.example.test", "https://t3.example.test:70000", "https://t3.example.test\nx" })
+        {
+            var response = await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { t3CodeProxyUrl = bad } });
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("\"settings.t3CodeProxyUrl\"", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+        Assert.DoesNotContain(h.Ssh.Calls, c => c.StandardInput?.Contains("t3-proxy-url", StringComparison.Ordinal) == true);
     }
 }

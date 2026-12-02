@@ -209,6 +209,234 @@ public sealed class DeviceLinkTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task With_notifications_off_the_vms_lines_are_read_and_no_desktop_notification_shows()
+    {
+        await _device.Links.RefreshAsync(CancellationToken.None);
+        var watch = _device.Processes.Sessions.Single(s => _device.Transports["e1/work"].Watches.Any(w => w.Process == s.Child));
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        // Switched off while the watch runs: read live, so no restart is needed.
+        _device.Settings.Update(s => s with { Notifications = false });
+        await watch.EmitAsync($$"""{"ts":{{now}},"level":"info","title":"Quiet","body":"not shown"}""" + "\n");
+        Assert.Empty(_toasts.Toasts);
+
+        _device.Settings.Update(s => s with { Notifications = true });
+        await watch.EmitAsync($$"""{"ts":{{now}},"level":"info","title":"Loud","body":"shown"}""" + "\n");
+        Assert.Contains("<text>Loud</text>", Assert.Single(_toasts.Toasts).Xml, StringComparison.Ordinal);
+    }
+
+    private VmActions ConsoleActions(Func<int, bool> answers) => new(_device.Links, _device.Platform)
+    {
+        ProbeLoopback = (port, _) => Task.FromResult(answers(port)),
+        Delay = (_, _) => Task.CompletedTask,
+    };
+
+    private static bool IsMint(string script) => script.Contains("--web", StringComparison.Ordinal) && script.Contains("CONSOLE_FORWARD_BEFORE", StringComparison.Ordinal);
+
+    private static bool IsClose(string script) => script.Contains("construct expose --close", StringComparison.Ordinal);
+
+    [Fact]
+    public async Task The_console_checks_the_gateway_mints_a_link_waits_for_its_forward_and_opens_it()
+    {
+        await _device.Links.RefreshAsync(CancellationToken.None);
+        var ssh = _device.Transports["e1/work"];
+        var scripts = new List<string>();
+        ssh.ScriptHandler = (text, _) =>
+        {
+            scripts.Add(text);
+            return Task.FromResult(text.Contains("CONSOLE_GATEWAY=ready", StringComparison.Ordinal) && !IsMint(text)
+                ? new ProcessResult(0, "CONSOLE_GATEWAY=installed\n")
+                : new ProcessResult(0, "http://127.0.0.1:6080/#ticket=one\n", "CONSOLE_FORWARD=f1 http://127.0.0.1:6080\nConsole link expires in 1440 minutes."));
+        };
+        var probes = 0;
+        var actions = ConsoleActions(port => port == 6080 && ++probes >= 3);
+
+        await actions.OpenConsoleAsync("e1", "work", null, CancellationToken.None);
+
+        Assert.Equal(["http://127.0.0.1:6080/#ticket=one"], _device.Platform.Opened);
+        Assert.True(IsMint(scripts[1]));
+        Assert.Contains("construct vm console self --web\n", scripts[1], StringComparison.Ordinal);
+        Assert.DoesNotContain(scripts, IsClose);
+
+        // A child's console is minted on its primary by the child's name; a name unfit for a shell is refused.
+        await actions.OpenConsoleAsync("e1", "work", "kid-1", CancellationToken.None);
+        Assert.Contains("construct vm console kid-1 --web\n", scripts[^1], StringComparison.Ordinal);
+        Assert.Equal(400, (await Assert.ThrowsAsync<AgentFailure>(() => actions.OpenConsoleAsync("e1", "work", "kid;rm", CancellationToken.None))).Status);
+        Assert.Equal(404, (await Assert.ThrowsAsync<AgentFailure>(() => actions.OpenConsoleAsync("e1", "theirs", null, CancellationToken.None))).Status);
+    }
+
+    [Fact]
+    public async Task The_console_route_answers_no_content_so_the_ticket_link_stays_on_this_device()
+    {
+        await _device.Links.RefreshAsync(CancellationToken.None);
+        _device.Transports["e1/work"].ScriptHandler = (text, _) => Task.FromResult(IsMint(text)
+            ? new ProcessResult(0, "https://lab-vm.example.test:8443/#ticket=secret\n")
+            : new ProcessResult(0, "CONSOLE_GATEWAY=ready\n"));
+
+        // Not loopback: opened at once; nothing is returned.
+        await ConsoleActions(_ => true).OpenConsoleAsync("e1", "work", null, CancellationToken.None);
+        Assert.Equal(["https://lab-vm.example.test:8443/#ticket=secret"], _device.Platform.Opened);
+        Assert.DoesNotContain(typeof(VmActions).Assembly.GetTypes(), t => t.Name == "ConsoleOpenResult");
+    }
+
+    [Fact]
+    public async Task A_console_forward_that_does_not_open_is_closed_and_minted_once_more_then_its_new_forward_is_closed()
+    {
+        await _device.Links.RefreshAsync(CancellationToken.None);
+        var ssh = _device.Transports["e1/work"];
+        var scripts = new List<string>();
+        var mints = 0;
+        ssh.ScriptHandler = (text, _) =>
+        {
+            scripts.Add(text);
+            if (IsMint(text))
+            {
+                // First a reused (pre-existing) forward that is dead, then a new one this call created.
+                mints++;
+                return Task.FromResult(mints == 1
+                    ? new ProcessResult(0, "http://localhost:6081/#t\n", "CONSOLE_FORWARD_BEFORE=old1\nCONSOLE_FORWARD_BEFORE=other\nCONSOLE_FORWARD=old1 http://127.0.0.1:6081\nCONSOLE_FORWARD=other http://127.0.0.1:7000\n")
+                    : new ProcessResult(0, "http://localhost:6082/#t\n", "CONSOLE_FORWARD_BEFORE=other\nCONSOLE_FORWARD=other http://127.0.0.1:7000\nCONSOLE_FORWARD=new2 http://127.0.0.1:6082\n"));
+            }
+
+            return Task.FromResult(text.Contains("CONSOLE_GATEWAY", StringComparison.Ordinal) && !IsClose(text) ? new ProcessResult(0, "CONSOLE_GATEWAY=ready\n") : new ProcessResult(0));
+        };
+
+        var failure = await Assert.ThrowsAsync<AgentFailure>(() => ConsoleActions(_ => false).OpenConsoleAsync("e1", "work", null, CancellationToken.None));
+
+        Assert.Equal((409, "console-forward"), (failure.Status, failure.Code));
+        Assert.Equal(2, mints);
+        var closes = scripts.Where(IsClose).ToArray();
+        Assert.Equal(2, closes.Length);
+        // The dead forward of the first link is closed for the retry; after the second timeout only the one this call created.
+        Assert.Contains("for id in old1;", closes[0], StringComparison.Ordinal);
+        Assert.Contains("for id in new2;", closes[1], StringComparison.Ordinal);
+        Assert.DoesNotContain(closes, c => c.Contains("other", StringComparison.Ordinal));
+        Assert.Empty(_device.Platform.Opened);
+    }
+
+    [Fact]
+    public async Task A_cancelled_console_closes_the_forward_it_created_and_keeps_a_reused_one()
+    {
+        await _device.Links.RefreshAsync(CancellationToken.None);
+        var ssh = _device.Transports["e1/work"];
+        var scripts = new List<string>();
+        ssh.ScriptHandler = (text, _) =>
+        {
+            scripts.Add(text);
+            return Task.FromResult(IsMint(text)
+                ? new ProcessResult(0, "http://127.0.0.1:6090/#t\n", "CONSOLE_FORWARD_BEFORE=kept\nCONSOLE_FORWARD=kept http://127.0.0.1:7000\nCONSOLE_FORWARD=mine \n")
+                : IsClose(text) ? new ProcessResult(0) : new ProcessResult(0, "CONSOLE_GATEWAY=ready\n"));
+        };
+        using var cancel = new CancellationTokenSource();
+        var actions = new VmActions(_device.Links, _device.Platform)
+        {
+            ProbeLoopback = (_, _) => Task.FromResult(false),
+            Delay = (_, token) => { cancel.Cancel(); return Task.FromCanceled(token); },
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => actions.OpenConsoleAsync("e1", "work", null, cancel.Token));
+
+        var close = Assert.Single(scripts, IsClose);
+        Assert.Contains("for id in mine;", close, StringComparison.Ordinal);
+        Assert.DoesNotContain("kept", close, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_browser_that_fails_to_open_closes_the_new_forward_but_a_reused_one_stays()
+    {
+        await _device.Links.RefreshAsync(CancellationToken.None);
+        var ssh = _device.Transports["e1/work"];
+        var scripts = new List<string>();
+        var reused = false;
+        ssh.ScriptHandler = (text, _) =>
+        {
+            scripts.Add(text);
+            return Task.FromResult(IsMint(text)
+                ? new ProcessResult(0, "http://127.0.0.1:6080/#t\n", reused
+                    ? "CONSOLE_FORWARD_BEFORE=f1\nCONSOLE_FORWARD=f1 http://127.0.0.1:6080\n"
+                    : "CONSOLE_FORWARD=f1 http://127.0.0.1:6080\n")
+                : IsClose(text) ? new ProcessResult(0) : new ProcessResult(0, "CONSOLE_GATEWAY=ready\n"));
+        };
+        var actions = new VmActions(_device.Links, new ThrowingOpen(_device.Platform)) { ProbeLoopback = (_, _) => Task.FromResult(true), Delay = (_, _) => Task.CompletedTask };
+
+        await Assert.ThrowsAsync<AgentFailure>(() => actions.OpenConsoleAsync("e1", "work", null, CancellationToken.None));
+        Assert.Contains("for id in f1;", Assert.Single(scripts, IsClose), StringComparison.Ordinal);
+
+        scripts.Clear();
+        reused = true;
+        await Assert.ThrowsAsync<AgentFailure>(() => actions.OpenConsoleAsync("e1", "work", null, CancellationToken.None));
+        Assert.DoesNotContain(scripts, IsClose);
+    }
+
+    /// <summary>The fake device whose browser cannot open.</summary>
+    private sealed class ThrowingOpen(FakePlatform inner) : IDevicePlatform
+    {
+        public string Name => inner.Name;
+        public string Home => inner.Home;
+        public string? VsCodeUserDirectory => inner.VsCodeUserDirectory;
+        public string SshExecutable => inner.SshExecutable;
+        public IToastRaiser? Notifications => null;
+        public IAudioCapture? Microphone => null;
+        public IShareMapper? Shares => null;
+        public bool? StartWithOs => null;
+        public Task OpenAsync(string uri, CancellationToken ct) => Task.FromException(NotAvailable.Feature("Opening links"));
+        public Task OpenTerminalAsync(string alias, CancellationToken ct) => Task.CompletedTask;
+        public void SetStartWithOs(bool on, string executable) { }
+    }
+
+    [Fact]
+    public void Console_forwards_tell_created_from_reused_and_skip_unsafe_ids()
+    {
+        var list = VmActions.ConsoleForwards("CONSOLE_FORWARD_BEFORE=a\r\nCONSOLE_FORWARD=a http://127.0.0.1:6080\nCONSOLE_FORWARD=b -\nCONSOLE_FORWARD=x;rm http://127.0.0.1:1\nnoise\n");
+        Assert.Equal([new VmActions.ConsoleForward("a", 6080), new VmActions.ConsoleForward("b", 0)], list.After);
+        Assert.Equal(["b"], list.Created);
+        Assert.Empty(VmActions.ConsoleForwards(null).After);
+    }
+
+    [Theory]
+    [InlineData("CONSOLE_GATEWAY=no-docker", 4, "Docker is not installed")]
+    [InlineData("CONSOLE_GATEWAY=missing-source", 3, "checkout is missing")]
+    [InlineData("CONSOLE_GATEWAY=install-failed", 5, "Installing the console gateway failed")]
+    [InlineData("", 0, "Installing the console gateway failed")]
+    public async Task A_gateway_that_cannot_run_says_why_and_nothing_is_minted(string stdout, int code, string text)
+    {
+        await _device.Links.RefreshAsync(CancellationToken.None);
+        var ssh = _device.Transports["e1/work"];
+        var scripts = new List<string>();
+        ssh.ScriptHandler = (script, _) => { scripts.Add(script); return Task.FromResult(new ProcessResult(code, stdout, "secret ticket output")); };
+
+        var failure = await Assert.ThrowsAsync<AgentFailure>(() => ConsoleActions(_ => true).OpenConsoleAsync("e1", "work", null, CancellationToken.None));
+
+        Assert.Equal("console-gateway", failure.Code);
+        Assert.Contains(text, failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret", failure.Message, StringComparison.Ordinal);
+        Assert.Single(scripts);
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1:6080/#ticket", true)]
+    [InlineData("https://lab-vm.example.test:8443/#ticket", true)]
+    [InlineData("http://127.0.0.1:6080/", false)]
+    [InlineData("http://user:pw@127.0.0.1:6080/#t", false)]
+    [InlineData("ftp://127.0.0.1:6080/#t", false)]
+    [InlineData("http://127.0.0.1:6080/#a\nhttp://127.0.0.1:6081/#b", false)]
+    [InlineData("", false)]
+    public void A_console_link_is_one_http_line_with_its_ticket_in_the_fragment(string stdout, bool valid)
+    {
+        if (valid) Assert.Equal(stdout, VmActions.ParseConsoleLink(stdout + "\n").AbsoluteUri);
+        else Assert.Equal("console-link", Assert.Throws<AgentFailure>(() => VmActions.ParseConsoleLink(stdout)).Code);
+    }
+
+    [Fact]
+    public void Mint_failures_pass_on_only_fixed_texts()
+    {
+        Assert.Equal("vm-unreachable", VmActions.ConsoleFailure("mint", new ProcessResult(255, "", "ssh: connect refused")).Code);
+        Assert.Contains("too old", VmActions.ConsoleFailure("mint", new ProcessResult(9)).Message, StringComparison.Ordinal);
+        Assert.Equal("Too many viewer links", VmActions.ConsoleFailure("mint", new ProcessResult(1, "", "x Too many viewer links ticket=abc")).Message);
+        Assert.DoesNotContain("abc", VmActions.ConsoleFailure("mint", new ProcessResult(1, "", "boom ticket=abc")).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Open_actions_write_the_alias_and_open_vscode_or_a_terminal()
     {
         await _device.Links.RefreshAsync(CancellationToken.None);

@@ -53,6 +53,37 @@ public interface IDevicePlatform
     /// </summary>
     Task TrustT3CaAsync(string vmName, string pem, CancellationToken ct) => Task.CompletedTask;
 
+    /// <summary>
+    /// Shows <paramref name="path"/> in the OS file manager: the file selected in its folder where the platform can, else its
+    /// folder. Platforms without a file manager answer <see cref="NotAvailable"/>.
+    /// </summary>
+    Task OpenFolderAsync(string path, CancellationToken ct) => Task.FromException(NotAvailable.Feature("Opening the log"));
+
+    /// <summary>
+    /// Saves <paramref name="content"/> (UTF-8) where the user picks in the OS save dialog, which starts with
+    /// <paramref name="suggestedName"/> and, when given, a filter <paramref name="filterLabel"/> for <c>*.extension</c>.
+    /// Answers <see cref="SaveFileResult.Cancel"/> when the user closes the dialog. Platforms without a save dialog
+    /// answer <see cref="NotAvailable"/>, and the UI downloads the file through its browser instead. Exports (token usage,
+    /// later the recovery code and backups) all go through here.
+    /// </summary>
+    Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct) =>
+        Task.FromException<SaveFileResult>(NotAvailable.Feature("Saving a file"));
+
+    /// <summary>
+    /// Asks where to save a file the agent then writes itself (a backup streamed from an engine, never through the UI): the
+    /// OS save dialog, starting with <paramref name="suggestedName"/> in the user's Downloads, asking before it replaces a
+    /// file. The chosen full path, or null when the user closed the dialog. Platforms without one answer <see cref="NotAvailable"/>.
+    /// </summary>
+    Task<string?> PickSavePathAsync(string suggestedName, string? filterLabel, string? extension, CancellationToken ct) =>
+        Task.FromException<string?>(NotAvailable.Feature("A save dialog"));
+
+    /// <summary>
+    /// Asks which existing file to open (a backup file to restore): the OS open dialog, filtered to <c>*.extension</c> when
+    /// given. The chosen full path, or null when the user closed the dialog. Platforms without one answer <see cref="NotAvailable"/>.
+    /// </summary>
+    Task<string?> PickOpenPathAsync(string? filterLabel, string? extension, CancellationToken ct) =>
+        Task.FromException<string?>(NotAvailable.Feature("An open dialog"));
+
     /// <summary>Whether the agent starts with the user's session; null when this platform cannot say.</summary>
     bool? StartWithOs { get; }
 
@@ -92,6 +123,14 @@ public interface IShareMapper
     Task<string> MapAsync(string unc, string user, string password, CancellationToken ct);
 
     Task UnmapAsync(string unc, CancellationToken ct);
+}
+
+/// <summary>The outcome of a save dialog: saved at <paramref name="Path"/>, or cancelled by the user.</summary>
+public sealed record SaveFileResult(bool Saved, bool Cancelled, string? Path)
+{
+    public static SaveFileResult Cancel { get; } = new(false, true, null);
+
+    public static SaveFileResult At(string path) => new(true, false, path);
 }
 
 /// <summary>A feature this platform does not have; the route answers 501 <c>not-available</c>.</summary>

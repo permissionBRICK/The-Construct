@@ -46,6 +46,47 @@ public sealed class BackupCoordinator(IBackupStore store, IBackupFiles files, IH
 
     public bool IsUploading(string id) => _uploads.ContainsKey(id);
 
+    private readonly ConcurrentDictionary<string, int> _reserved = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Holds a complete backup a running job relies on (a reinstall that restores it): until the handle is disposed,
+    /// rotation, slot replacement, cleanup and a user's delete leave it alone. Reservations count, so two holders keep it
+    /// until both let go.
+    /// </summary>
+    public IDisposable Reserve(string id)
+    {
+        _reserved.AddOrUpdate(id, 1, (_, n) => n + 1);
+        return new Held(this, id);
+    }
+
+    /// <summary>Reads and reserves a complete backup of <paramref name="vm"/> under the pair lock so deletion cannot race it.</summary>
+    public async Task<(ConfigBackup? Backup, IDisposable? Reservation)> TryReserveCompleteAsync(Vm vm, string id, CancellationToken ct)
+    {
+        await using var _ = await LockAsync(vm.Owner, vm.Name, ct).ConfigureAwait(false);
+        var backup = await store.GetAsync(id, ct).ConfigureAwait(false);
+        if (backup is null || !Belongs(backup, vm) || !backup.IsComplete) return (null, null);
+        return (backup, Reserve(backup.Id));
+    }
+
+    public bool IsReserved(string id) => _reserved.TryGetValue(id, out var n) && n > 0;
+
+    private void Unreserve(string id)
+    {
+        while (_reserved.TryGetValue(id, out var n))
+        {
+            if (n <= 1 ? _reserved.TryRemove(new KeyValuePair<string, int>(id, n)) : _reserved.TryUpdate(id, n - 1, n)) return;
+        }
+    }
+
+    private sealed class Held(BackupCoordinator owner, string id) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0) owner.Unreserve(id);
+        }
+    }
+
     /// <summary>
     /// An open session nothing is writing that is past <see cref="BackupSchedule.StaleSession"/>, or for a
     /// slot session past <see cref="BackupSchedule.SlotSessionIdle"/>.
@@ -125,6 +166,12 @@ public sealed class BackupCoordinator(IBackupStore store, IBackupFiles files, IH
     /// </summary>
     public async Task DeleteLockedAsync(ConfigBackup backup, CancellationToken ct)
     {
+        if (backup.IsComplete && IsReserved(backup.Id))
+        {
+            logger.LogInformation("Backup {Id} is kept: a running job restores it.", backup.Id);
+            return;
+        }
+
         if (_uploads.TryGetValue(backup.Id, out var upload))
         {
             try { await upload.CancelAsync().ConfigureAwait(false); } catch (ObjectDisposedException) { }
@@ -147,7 +194,8 @@ public sealed class BackupCoordinator(IBackupStore store, IBackupFiles files, IH
     public async Task<int> RotateLockedAsync(string owner, string vm, BackupsConfig host, BackupVmState? state, CancellationToken ct)
     {
         var backups = await store.ListAsync(owner, vm, ct).ConfigureAwait(false);
-        var expired = BackupRotation.Expired(backups, BackupSchedule.EffectiveKeep(host, state), clock.UtcNow, MinHorizonDays);
+        var expired = BackupRotation.Expired(backups, BackupSchedule.EffectiveKeep(host, state), clock.UtcNow, MinHorizonDays)
+            .Where(id => !IsReserved(id)).ToList();
         foreach (var id in expired)
         {
             await DeleteLockedAsync(backups.First(b => b.Id == id), ct).ConfigureAwait(false);

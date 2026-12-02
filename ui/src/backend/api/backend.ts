@@ -2,21 +2,22 @@ import createClient, { type Client } from 'openapi-fetch';
 import type { paths as AgentPaths } from '../generated/agent';
 import type { paths as EnginePaths } from '../generated/engine';
 import type {
-  AgentId, Backend, CreateVmRequest, Feature, FileAction, FirstRunRequest, Host, HostProbe, HostUser, HostVm, Job, JobKind, Open, PhoneApprover, PhonePairingResult, Prefs, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignIn, SignInInput, State, Upgrade,
-  T3Thread, UpstreamImportResult, UpstreamRepoFiles, VaultMode, VaultRequest, Vm, WinKey,
+  AddHostRequest, AgentId, Backend, CreateVmRequest, Feature, FileAction, FirstRunRequest, Host, HostProbe, HostUser, HostVm, HostVmAdmin, HostVmAdminPatch, Job, JobKind, Open, PhoneApprover, PhonePairingResult, Prefs, ProfileConflict, ProfileSave, RevealedSecret, SecretUpdate, SettingsPatch, SignIn, SignInInput, State, Upgrade,
+  T3Thread, UpstreamImportResult, UpstreamRepoFiles, VaultMode, Microphone, ReinstallBackup, PendingScrub, UpstreamPushResult, VaultRequest, Vm, VmUsage, WinKey,
 } from '../types';
 import { followEvents, type AgentEventData } from './events';
-import { openExternal } from '../../ui/shell';
+import { browserCanDownload, downloadFile, openExternal } from '../../ui/shell';
 import { agentList, agentSwitches, DEFAULT_AGENTS } from '../../model/settings';
 import { buildPhonePairingUrl } from '../../model/qr';
 import {
   updateRunning, allowanceOf, codeGroups, hostVersion, jobKey, problemText, splitJobKey, toCert, toConfig, toDevice, toHostJob, toHostUser, toHostVm, toJob,
-  toMedia, toPhoneApprover, toStatus, toUpdates, toUsage, toVm, toWindows, vmKey, toSecret, toLeases, toVaultEvent, toApproval, toEntryRequest, toVaultFile, toProfile, splitRequestKey, requestKey, VM_JOB_KINDS,
+  toMedia, toPhoneApprover, toStatus, toUpdates, toUsage, toVm, toWindows, vmKey, toSecret, toLeases, toVaultEvent, toApproval, toEntryRequest, toVaultFile, toProfile, toConflict, toDispatch, splitRequestKey, requestKey, VM_JOB_KINDS,
   settingsFields, withDesired, codingAgents, toLink, toEverything, hostKind, toIsos, toRepair, repairable, upgradeStep, toUpgradeItem, toUpstream,
+  toVmUsage, toHostVmAdmin, lifetimeSeconds, normalizeProxyUrl, PROXY_URL_ERROR, consoleRoute, type DesiredResponse,
   type RepairSession, type UpstreamView, type RepairLine, type UpgradeView, type AgentSignIn,
-  type DeviceItem, type ProfileResponse, type AuditEntry, type EngineView, type Health, type HostUpdateStatus, type HttpsStatus, type JobResponse, type MediaItem, type TokenSummary,
+  type DeviceItem, type ProfileResponse, type ProfileConflictResponse, type ConflictDispatchStatus, type AuditEntry, type EngineView, type Health, type HostUpdateStatus, type HttpsStatus, type JobResponse, type MediaItem, type TokenSummary,
   type UsageSummary, type UserDetail, type VmParts, type VmResponse, type WhoAmI, type HostStatus, type HostConfig, type HostWindows, type HostCapabilities, type IsoCatalog,
-  type ConnectionView, type ProvisionSettings,
+  type ConnectionView, type ProvisionSettings, when,
 } from './map';
 
 /* The real backend: the device agent's local API and, through its proxy, every engine the user works with.
@@ -28,10 +29,11 @@ type EngineClient = Client<EnginePaths>;
 type Loose = Record<string, unknown>;
 
 /** What this backend cannot serve yet; the screens show these parts as not available. */
-export const API_GAPS: Feature[] = [
-  'sharing', 'console', 'vm-password', 'vm-disk', 'vm-boot', 'windows-sign-in', 'export-code', 'code-reveal', 'vm-token',
-  'notifications', 'log', 'vm-history', 't3-proxy',
-];
+/* `vm-password`: never a GUI action: the old installer took the agent user's password only at install (its terminal prompt
+   or -AgentPassword; runs started from the panel always used the default), and a VM is reached by key. `code-reveal`: the
+   recovery code is never kept, so it cannot be shown again (Settings issues a new one instead). `windows-sign-in`: wired;
+   WINDOWS_GAPS drops it on Windows, the only platform that has it. */
+export const API_GAPS: Feature[] = ['vm-password', 'windows-sign-in', 'code-reveal'];
 /** On Windows the agent signs in with the Windows user where an engine offers it. */
 const WINDOWS_GAPS = API_GAPS.filter(f => f !== 'windows-sign-in');
 
@@ -185,6 +187,9 @@ export class ApiBackend implements Backend {
   private fetchImpl: typeof fetch;
   /** The engine that holds the store: profiles are read and written there. */
   private storeEngine: string | null = null;
+  /** The open profile conflicts as the store's engine last listed them, and the agents this device started on them. */
+  private openConflicts: ProfileConflictResponse[] = [];
+  private dispatches: ConflictDispatchStatus[] = [];
   private deviceItems: DeviceItem[] = [];
   private registered = false;
   /** Vault requests answered here; a read that was under way does not bring them back. */
@@ -193,7 +198,7 @@ export class ApiBackend implements Backend {
   private links = new Map<string, { c: ConnectionView; share: { letter: string | null } | null }>();
   private linkProblem: string | null = null;
   private deviceAutoUpdate = false;
-  private desiredSaves = new Map<string, Promise<void>>();
+  private desiredSaves = new Map<string, Promise<unknown>>();
   private repairReads = new Map<string, Promise<void>>();
   /** This device runs Windows: Windows sign-in is offered and sent. */
   private windows = false;
@@ -405,7 +410,7 @@ export class ApiBackend implements Backend {
         else this.slices.set(e.id, newSlice(e));
       }
       this.compose();
-      await Promise.all([this.loadDevices(), this.loadDismissed(), ...st.engines.map(e => this.refreshEngine(e.id)), this.loadVault(), this.loadProfiles(), this.loadUpstream(),
+      await Promise.all([this.loadDevices(), this.loadDismissed(), ...st.engines.map(e => this.refreshEngine(e.id)), this.loadVault(), this.loadProfiles(), this.loadUpstream(), this.loadDispatches(),
         // The share is read only where this device can map one: its features first.
         this.loadDevice().then(() => this.loadConnections())]);
       // After the VMs, so a request names the VM the screens know.
@@ -437,7 +442,7 @@ export class ApiBackend implements Backend {
   private async refreshAll() {
     if (!this.loaded) { await this.load(); return; }
     // Vault requests arrive as events; the slow read catches an engine that was not reachable when one was filed.
-    await Promise.all([this.loadDevices(), ...[...this.slices.keys()].map(id => this.refreshEngine(id)), this.loadVault(), this.loadProfiles(), this.loadUpstream(), this.loadRequests(), this.loadConnections()]);
+    await Promise.all([this.loadDevices(), ...[...this.slices.keys()].map(id => this.refreshEngine(id)), this.loadVault(), this.loadProfiles(), this.loadUpstream(), this.loadDispatches(), this.loadRequests(), this.loadConnections()]);
   }
 
   /** This device: its version on offer, channel, automatic updates, start with the OS, its SSH key, what it can do. */
@@ -453,6 +458,8 @@ export class ApiBackend implements Backend {
     if (set.status === 'fulfilled') {
       prefs.channel = set.value.channel as Prefs['channel'];
       prefs.startWithOs = !!set.value.startWithOs;
+      prefs.notifications = set.value.notifications;
+      prefs.micDevice = set.value.micDevice ?? null;
       this.deviceAutoUpdate = set.value.autoUpdate;
       this.deviceLoaded = true;
     }
@@ -529,7 +536,26 @@ export class ApiBackend implements Backend {
       }
     }));
     this.emit({ vaultModes: modes });
-    await this.loadPhoneApprovers();
+    await Promise.all([this.loadPhoneApprovers(), this.loadScrubs()]);
+  }
+
+  /** Secrets the user's VMs still have to scrub, from every host that answers (names only); a host that does not keeps its last list. */
+  private async loadScrubs() {
+    const lists = await Promise.all([...this.slices.values()].map(async sl => {
+      try {
+        const r = await ok(this.engine(sl.view.id).GET('/api/v1/vault/scrubs'));
+        return r.vms.map(v => ({ hostId: sl.view.id, vm: v.vm, count: v.count, names: [...v.names], since: when(new Date(v.since).toISOString()), delivered: v.delivered }) satisfies PendingScrub);
+      } catch {
+        return (this.s.scrubs ?? []).filter(x => x.hostId === sl.view.id);
+      }
+    }));
+    this.emit({ scrubs: lists.flat() });
+  }
+
+  forgetScrubs(hostId: string, vm: string) {
+    if (!(this.s.scrubs ?? []).some(x => x.hostId === hostId && x.vm === vm)) return;
+    void this.run(() => ok(this.engine(hostId).DELETE('/api/v1/vault/scrubs/{vm}', { params: { path: { vm } } })), 'Forgotten', hostId)
+      .then(() => this.loadScrubs());
   }
 
   /** Paired phone approvers on every reachable host (`GET /api/v1/vault/devices`); an unreachable host keeps its last list. */
@@ -617,17 +643,40 @@ export class ApiBackend implements Backend {
     if (!engine || !this.registered) return;
     const c = this.engine(engine);
     try {
-      const [list, conflicts] = await Promise.all([ok(c.GET('/api/v1/profiles')), ok(c.GET('/api/v1/profile-conflicts')).catch(() => [])]);
-      const open = new Set(conflicts.map(x => x.profile));
+      // A failed read of the conflicts keeps the last list (the page never looks healthy because of it) and says so.
+      let conflictsFailed: string | null = null;
+      const [list, conflicts] = await Promise.all([ok(c.GET('/api/v1/profiles')),
+        ok(c.GET('/api/v1/profile-conflicts')).catch((e: unknown) => { conflictsFailed = errText(e); return null; })]);
+      if (conflicts) this.openConflicts = conflicts;
+      const open = new Set(this.openConflicts.map(x => x.profile));
+      this.problem('conflicts', conflictsFailed ? `Open conflicts could not be read: ${conflictsFailed}` : null);
       const docs = await Promise.all(list.map(async p => {
         try { return await ok(c.GET('/api/v1/profiles/{profile}', { params: { path: { profile: p.name } } })); } catch { return null; }
       }));
       const projects = docs.filter((d): d is ProfileResponse => d !== null).map(d => toProfile(d, open.has(d.name))).sort((a, b) => a.name.localeCompare(b.name));
-      this.emit({ projects, sync: { when: new Date().toISOString().slice(11, 16), remote: this.slices.get(engine)?.view.name ?? '', rev: '' } });
+      this.emit({ projects, conflicts: this.conflictView(), sync: { when: new Date().toISOString().slice(11, 16), remote: this.slices.get(engine)?.view.name ?? '', rev: '' } });
       this.problem('projects', null);
     } catch (e) {
       this.problem('projects', errText(e));
     }
+  }
+
+  /** The open conflicts with the latest agent this device started on each. */
+  private conflictView(): ProfileConflict[] {
+    const host = (engine: string) => this.slices.get(engine)?.view.name ?? engine;
+    return this.openConflicts.map(c => {
+      const d = this.dispatches.filter(x => x.id === c.id).at(-1);
+      return toConflict(c, d ? toDispatch(d, host) : null);
+    });
+  }
+
+  /** The agents this device started on profile conflicts; an agent without the route has none. */
+  private async loadDispatches() {
+    if (!this.registered) return;
+    try {
+      this.dispatches = await ok(this.agent.GET('/api/profiles/conflicts/status'));
+      this.emit({ conflicts: this.conflictView() });
+    } catch { /* none to show */ }
   }
 
   /** The upstream config repos as the agent's last refresh found them; an agent without them shows none. */
@@ -686,10 +735,16 @@ export class ApiBackend implements Backend {
     await Promise.all([
       ...sl.mine.map(async v => {
         const path = { params: { path: { name: v.name } } };
-        const [status, update, backups, settings, desired, agents] = await Promise.allSettled([
+        const known = sl.parts.get(v.name) ?? {};
+        // The disk and boot settings are read once (the boot answer asks the hypervisor) and again after a save. VS Code
+        // web's live state (the guest's unit and configured port, over SSH) is read once per running VM and again after a switch.
+        const [status, update, backups, settings, desired, agents, disk, boot, vscodeWeb] = await Promise.allSettled([
           ok(c.GET('/api/v1/vms/{name}/provision-status', path)), ok(c.GET('/api/v1/vms/{name}/update', path)),
           ok(c.GET('/api/v1/vms/{name}/backups', path)), ok(c.GET('/api/v1/vms/{name}/backups/settings', path)),
           ok(c.GET('/api/v1/vms/{name}/desired', path)), ok(c.GET('/api/v1/vms/{name}/agents', path)),
+          known.disk === undefined ? ok(c.GET('/api/v1/vms/{name}/disk', path)) : Promise.resolve(known.disk),
+          known.boot === undefined ? ok(c.GET('/api/v1/vms/{name}/boot', path)) : Promise.resolve(known.boot),
+          known.vscodeWeb == null && v.state === 'running' ? ok(c.GET('/api/v1/vms/{name}/vscode-web', path)) : Promise.resolve(known.vscodeWeb ?? null),
         ]);
         const old = sl.parts.get(v.name) ?? {};
         const problems: Vm['problems'] = {};
@@ -704,6 +759,10 @@ export class ApiBackend implements Backend {
           backupSettings: settings.status === 'fulfilled' ? settings.value : old.backupSettings,
           desired: desired.status === 'fulfilled' ? desired.value : old.desired,
           agents: agents.status === 'fulfilled' ? agents.value : old.agents,
+          // A host without the routes (an older engine) answers null: shown as before, never asked again until a save.
+          disk: disk.status === 'fulfilled' ? disk.value : old.disk ?? null,
+          boot: boot.status === 'fulfilled' ? boot.value : old.boot ?? null,
+          vscodeWeb: vscodeWeb.status === 'fulfilled' ? vscodeWeb.value : old.vscodeWeb ?? null,
           problems,
         });
       }),
@@ -949,6 +1008,11 @@ export class ApiBackend implements Backend {
         return;
       }
       case 'upstream': void this.loadUpstream(); return;
+      case 'profiles':
+        // A sync pass ended or an agent started on a conflict changed state: both are read again.
+        void this.loadDispatches();
+        void this.loadProfiles();
+        return;
       case 'agent-notice.changed': case 'vm.agents.changed': {
         // A report changed the VM's agents, or a lost sign-in appeared, cleared or was put away (on any device): the
         // VM's agents again.
@@ -1614,7 +1678,85 @@ export class ApiBackend implements Backend {
     const url = /^https?:\/\//.test(f.url) ? f.url : `http://${f.url}`;
     openExternal(window, url);
   }
-  openChildConsole(..._: unknown[]) { this.note(NA); }
+  /** The VM's (or one of its child VMs') browser console, through the agent: it checks the console gateway on the
+      primary VM (installed on first use, which can take a minute), mints a fresh viewer link there and opens it. */
+  openConsole(vmId: string, child?: string) {
+    const ref = this.vmRef(vmId);
+    if (!ref) return;
+    const who = child ?? ref.name;
+    this.note(`Opening the console of ${who}; the first time can take a minute`);
+    // 204: the link carries a reusable ticket, so the agent opens it and never hands it back.
+    void this.run(() => ok(this.agent.POST('/api/connections/{engine}/{vm}/console', { params: { path: { engine: ref.engine, vm: ref.name } }, body: { child: child ?? null } })),
+      `Console of ${who} opened in the browser`);
+  }
+
+  /** A child VM of one of the user's primaries; the engine refuses one the user does not own. */
+  deleteChild(vmId: string, child: string) {
+    const ref = this.vmRef(vmId);
+    if (!ref) return;
+    void this.run(() => this.deleteNamed(this.engine(ref.engine), child, new Set()), `Deleting ${child}`, ref.engine);
+  }
+
+  /** The user's own VM; its child VMs go with it, as the engine lists them (the page named them before asking). */
+  deleteVm(vmId: string) {
+    const ref = this.vmRef(vmId);
+    if (!ref) return;
+    const kids = new Set(ref.vm.children.map(c => c.name));
+    void this.run(() => this.deleteNamed(this.engine(ref.engine), ref.name, kids), `Deleting ${ref.name}`, ref.engine);
+  }
+
+  /** `DELETE /vms/{name}`. A primary with children answers with its own list and a token: the delete goes ahead
+      only when that list is the one the user confirmed (`kids`). */
+  private async deleteNamed(c: EngineClient, name: string, kids: Set<string>) {
+    const path = { params: { path: { name } } };
+    try { await ok(c.DELETE('/api/v1/vms/{name}', path)); } catch (e) {
+      if (!(e instanceof ApiError) || e.code !== 'cascade-confirmation-required' || typeof e.body?.cascadeToken !== 'string') throw e;
+      const listed = (Array.isArray(e.body.children) ? e.body.children : []) as unknown[];
+      const names = listed.map(x => (typeof x === 'string' ? x : String((x as Loose)?.name ?? (x as Loose)?.vmName ?? '')));
+      if (names.length !== kids.size || names.some(n => !kids.has(n))) throw new Error(`The child VMs of ${name} changed; look again`);
+      await ok(c.DELETE('/api/v1/vms/{name}', { ...path, body: { cascade: { token: e.body.cascadeToken } } } as never));
+    }
+  }
+
+  /** The VM's token usage in each window (`GET /vms/{name}/usage`); a window that cannot be read is left out. */
+  async vmUsage(vmId: string): Promise<VmUsage> {
+    const ref = this.vmRef(vmId);
+    if (!ref) throw new Error('No such VM');
+    const c = this.engine(ref.engine);
+    let problem: unknown = null;
+    const read = (window: 'today' | 'month' | 'all') =>
+      ok(c.GET('/api/v1/vms/{name}/usage', { params: { path: { name: ref.name }, query: { window } } })).catch((e: unknown) => { problem = e; return null; });
+    const [today, month, all] = await Promise.all([read('today'), read('month'), read('all')]);
+    if (!today && !month && !all) throw new Error(problem ? errText(problem) : 'The usage could not be read');
+    return toVmUsage({ today, month, all });
+  }
+
+  /** The usage of every window as a JSON file, as the engine reported it. Said saved only once it is: a closed save
+      dialog says nothing, a failed save its reason. */
+  exportVmUsage(vmId: string) {
+    const ref = this.vmRef(vmId);
+    if (!ref) return;
+    void this.run(async () => {
+      const u = await this.vmUsage(vmId);
+      const host = this.s.hosts.find(h => h.id === ref.engine)?.name ?? ref.engine;
+      const r = await this.saveText(`${ref.name}-token-usage.json`, JSON.stringify({ vm: ref.name, host, exportedAt: new Date().toISOString(), windows: u.raw }, null, 2),
+        { label: 'JSON file', extension: 'json', type: 'application/json' });
+      if (r.saved) this.note(r.path ? `Usage saved to ${r.path}` : 'Usage download requested');
+    });
+  }
+
+  /** A text file the user saves (an export): the agent's save dialog on this device. Only a plain browser tab whose agent
+      has no dialog (501) downloads it itself; the desktop shell's WebView2 drops downloads, so there the failure stands. */
+  private async saveText(fileName: string, content: string, kind: { label: string; extension: string; type: string }): Promise<{ saved: boolean; path: string | null }> {
+    try {
+      const r = await ok(this.agent.POST('/api/device/save-file', { body: { fileName, content, filterLabel: kind.label, extension: kind.extension } }));
+      return { saved: r.saved, path: r.path ?? null };
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 501) || !browserCanDownload(globalThis as { chrome?: { webview?: unknown } })) throw e;
+      downloadFile(fileName, content, kind.type);
+      return { saved: true, path: null };
+    }
+  }
   setVmPassword(..._: unknown[]) { this.note(NA); }
 
   power(vmId: string, on: boolean) {
@@ -1669,9 +1811,15 @@ export class ApiBackend implements Backend {
   }
 
   /** The screen asked in place first: Wipe, with the fresh-image switch. */
-  reinstall(vmId: string, freshImage: boolean) {
+  /** The agent adds the stored backup's key for `existing`; `save` is the engine's default and is not sent. */
+  reinstall(vmId: string, freshImage: boolean, backup: ReinstallBackup = { mode: 'save' }) {
     const ref = this.vmRef(vmId);
-    if (ref) void this.vmJob(ref.engine, ref.name, 'reinstall', { freshImage }, { kind: 'reinstall', freshImage });
+    if (!ref) return;
+    if (backup.mode === 'existing' && !ref.vm.backups.some(b => b.id === backup.backupId)) { this.note('That backup is gone; choose another'); return; }
+    const extra: Loose = { freshImage };
+    if (backup.mode !== 'save') extra.backupMode = backup.mode;
+    if (backup.mode === 'existing') extra.backupId = backup.backupId;
+    void this.vmJob(ref.engine, ref.name, 'reinstall', extra, { kind: 'reinstall', freshImage, ...(backup.mode === 'existing' ? { backupId: backup.backupId } : {}) });
   }
 
   /** The agent's "update everything": each host the user administers, then the user's VMs on each host, then this
@@ -1742,8 +1890,38 @@ export class ApiBackend implements Backend {
     if (!ref) return;
     const c = this.engine(ref.engine);
     const path = { params: { path: { name: ref.name } } };
-    if (patch.disk || patch.hw?.checkpoints !== undefined || patch.hw?.startWithHost !== undefined) { this.note(NA); return; }
-    if (patch.services?.t3ProxyUrl !== undefined || patch.identity?.historyDays !== undefined) { this.note(NA); return; }
+    if (patch.disk?.ubuntu !== undefined) { this.note('The host sets the Ubuntu release (24.04 LTS)'); return; }
+    if (patch.hw?.startWithHost !== undefined) { this.note('A VM starts with its host when its idle policy keeps it running'); return; }
+    if (patch.disk?.diskGb !== undefined) {
+      const diskGb = patch.disk.diskGb;
+      void this.run(async () => {
+        const r = await ok(c.PUT('/api/v1/vms/{name}/disk', { ...path, body: { diskGb } }));
+        this.setParts(ref.engine, ref.name, { disk: r });
+        this.note(r.pending ? `Saved; the next reinstall builds a ${r.desired} GB disk` : `Saved; the disk stays ${r.current} GB`);
+      }, undefined, ref.engine);
+      return;
+    }
+    if (patch.hw?.checkpoints !== undefined) {
+      const automaticCheckpoints = patch.hw.checkpoints;
+      void this.run(async () => {
+        const r = await ok(c.PUT('/api/v1/vms/{name}/boot', { ...path, body: { automaticCheckpoints } }));
+        this.setParts(ref.engine, ref.name, { boot: r });
+      }, automaticCheckpoints ? 'Automatic checkpoints on' : 'Automatic checkpoints off', ref.engine);
+      return;
+    }
+    if (patch.services?.t3ProxyUrl !== undefined) {
+      const proxy = normalizeProxyUrl(patch.services.t3ProxyUrl);
+      if (proxy === null) { this.note(PROXY_URL_ERROR); return; }
+      // Written into the running VM at once by the engine; a VM that is off gets it at its next reprovision.
+      void this.run(async () => {
+        // Always written into the VM, even when unchanged: the user asked for it (a clear, or a retry of a failed write).
+        const r = await this.changeDesired(ref.engine, ref.name, settingsFields({ services: { t3ProxyUrl: patch.services!.t3ProxyUrl } }), undefined, undefined, true);
+        const cleared = proxy === '';
+        this.note(r.t3CodeProxyUrlApplied === false ? `Saved; ${ref.name} gets it at its next reprovision (the VM is off or did not answer)`
+          : cleared ? 'Removed; new pairing links use the VM\'s own address' : 'Saved; new pairing links use it');
+      }, undefined, ref.engine);
+      return;
+    }
     if (patch.services || patch.identity || patch.agents || patch.swap) {
       // Stored for the next reprovision; the VM itself stays as it is until then (7.5).
       const agents = patch.agents && ((cur: string[]) => agentList({ ...agentSwitches(cur), ...patch.agents }));
@@ -1761,24 +1939,35 @@ export class ApiBackend implements Backend {
     }, patch.hw ? (when === 'now' ? `Restarting ${ref.name}` : 'Saved, applies at the next restart') : 'Saved', ref.engine);
   }
 
+  /** Replaces some of a VM's parts as the engine just answered them, and shows the change. */
+  private setParts(engine: string, name: string, change: Partial<VmParts>) {
+    const sl = this.slices.get(engine);
+    if (!sl) return;
+    const key = [...sl.parts.keys()].find(k => k.toLowerCase() === name.toLowerCase()) ?? name;
+    sl.parts.set(key, { ...(sl.parts.get(key) ?? {}), ...change });
+    this.compose();
+  }
+
   /** Reads the VM's desired state from its engine, changes the named fields (and the projects), and stores it whole,
       so fields this page does not show are kept as the engine holds them. */
+  /** `applyProxy`: the user submitted the T3 Code proxy address now, so the engine writes it into the running VM even
+      when it equals the stored one (a clear of the guest's own address, a retry of a write that failed). */
   private changeDesired(engine: string, name: string, fields: Partial<ProvisionSettings>, projects?: (current: string[]) => string[],
-    agents?: (current: string[]) => string[]): Promise<void> {
+    agents?: (current: string[]) => string[], applyProxy = false): Promise<DesiredResponse> {
     // One save per VM at a time: each reads what the one before it stored, so neither drops the other's change.
     const key = vmKey(engine, name.toLowerCase());
-    const next = (this.desiredSaves.get(key) ?? Promise.resolve()).catch(() => {}).then(() => this.storeDesired(engine, name, fields, projects, agents));
+    const next = (this.desiredSaves.get(key) ?? Promise.resolve()).catch(() => {}).then(() => this.storeDesired(engine, name, fields, projects, agents, applyProxy));
     this.desiredSaves.set(key, next);
     return next;
   }
 
   private async storeDesired(engine: string, name: string, fields: Partial<ProvisionSettings>, projects?: (current: string[]) => string[],
-    agents?: (current: string[]) => string[]) {
+    agents?: (current: string[]) => string[], applyProxy = false) {
     const c = this.engine(engine);
     const path = { params: { path: { name } } };
     const now = await ok(c.GET('/api/v1/vms/{name}/desired', path));
     const next = withDesired(now.desired, fields, projects?.(now.desired?.projects ?? []), agents?.(codingAgents(now.desired)));
-    await ok(c.PUT('/api/v1/vms/{name}/desired', { ...path, body: next }));
+    return await ok(c.PUT('/api/v1/vms/{name}/desired', { params: { path: { name }, ...(applyProxy ? { query: { applyT3CodeProxyUrl: true } } : {}) }, body: next }));
   }
 
   /** Updates one coding agent (`agent` = tool id), or every coding agent that is behind when omitted,
@@ -1843,12 +2032,90 @@ export class ApiBackend implements Backend {
     void this.saveProfile(n, { name: n }, undefined).then(r => this.note(r.ok ? `Added ${n}` : r.text));
   }
 
-  syncProjects() { void this.loadProfiles(); }
+  /** Deletes the profile at the revision this device read; the engine refuses it when it changed meanwhile. */
+  deleteProfile(name: string) {
+    const engine = this.profileEngine();
+    if (!engine) { this.note('No host to delete it on'); return; }
+    const revision = this.s.projects.find(p => p.name === name)?.revision;
+    void this.run(async () => {
+      try {
+        const r = await ok(this.engine(engine).DELETE('/api/v1/profiles/{profile}', { params: { path: { profile: name }, query: revision === undefined ? {} : { baseRevision: revision } } }));
+        if (r.status === 'conflict') throw new Error(`${name} changed meanwhile; an agent is resolving this`);
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409 && e.code === 'refused-by-store') throw new Error(`${name} changed meanwhile; look at it again`);
+        throw e;
+      } finally {
+        await this.loadProfiles();
+      }
+    }, `Deleted ${name}`);
+  }
+
+  /** Through the agent: every host in the store syncs at once, VMs on other hosts are synced by this device, the
+      upstream config repos are refreshed. Profiles, conflicts and the upstream view are read again either way. */
+  syncProjects() {
+    if (this.s.syncing) return;
+    this.emit({ syncing: true });
+    void this.run(async () => {
+      try {
+        const r = await ok(this.agent.POST('/api/profiles/sync'));
+        const open = r.conflicts ? `; ${r.conflicts} conflict${r.conflicts === 1 ? '' : 's'} open` : '';
+        const more = r.errors.length > 1 ? ` (and ${r.errors.length - 1} more)` : '';
+        this.note(r.errors.length ? `Synced profiles${open}; ${r.errors[0]}${more}` : `Synced profiles${open}`);
+      } catch (e) {
+        throw new Error(`Sync failed: ${errText(e)}`);
+      } finally {
+        try {
+          await Promise.all([this.loadProfiles(), this.loadUpstream(), this.loadDispatches()]);
+        } finally {
+          this.emit({ syncing: false });
+        }
+      }
+    });
+  }
+
+  /** Starts the agent of a running primary VM on the conflict: the one given, else the one the device picks. */
+  dispatchConflict(id: string, vmId?: string) {
+    const ref = vmId ? this.vmRef(vmId) : null;
+    void this.run(async () => {
+      const st = await ok(this.agent.POST('/api/profiles/conflicts/{id}/dispatch', {
+        params: { path: { id } }, body: ref ? { engineId: ref.engine, vmName: ref.name } : {},
+      }));
+      this.dispatches = [...this.dispatches.filter(d => d.id !== st.id), st];
+      this.emit({ conflicts: this.conflictView() });
+    }, undefined);
+  }
+
+  /** Resolves at the store's engine with the profile, or (null) in favour of the deletion; profiles and the upstream view
+      are read again, a tracked file in conflict is checked again. */
+  async resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave> {
+    const engine = this.profileEngine();
+    if (!engine) return { ok: false, changed: false, text: 'No host to resolve it on' };
+    const name = this.openConflicts.find(c => c.id === id)?.profile;
+    try {
+      const body = profile === null ? { profile: null, delete: true } : { profile: profile as never };
+      const r = await ok(this.engine(engine).POST('/api/v1/profile-conflicts/{id}/resolve', { params: { path: { id } }, body }));
+      await Promise.all([this.loadProfiles(), this.loadUpstream()]);
+      if (name && this.s.upstream?.repos.some(repo => repo.files.some(f => f.profile === name && (f.state === 'conflict' || f.state === 'waiting')))) this.refreshUpstream();
+      if (r.status === 'recomputed') return { ok: false, changed: true, text: `${name ?? 'The profile'} changed meanwhile; it is in conflict again` };
+      return { ok: true, text: r.status === 'closed' ? 'Already resolved elsewhere' : profile === null ? `Resolved: ${name ?? 'the profile'} is deleted` : 'Resolved' };
+    } catch (e) {
+      return { ok: false, changed: false, text: errText(e) };
+    }
+  }
 
   refreshUpstream() {
     if (this.s.upstream?.running) return;
     if (this.s.upstream) this.emit({ upstream: { ...this.s.upstream, running: true } });
     void this.run(async () => this.showUpstream(await ok(this.agent.POST('/api/upstream/refresh'))));
+  }
+
+  async pushUpstream(id: string, profiles?: string[], message?: string): Promise<UpstreamPushResult> {
+    const body = { ...(profiles?.length ? { profiles } : {}), ...(message?.trim() ? { message: message.trim() } : {}) };
+    const r = await ok(this.agent.POST('/api/upstream/repos/{id}/push', { params: { path: { id } }, body }));
+    this.showUpstream(r.view);
+    const pushed = r.results.filter(x => x.state === 'pushed').length;
+    this.note(r.commit ? `Pushed ${pushed} profile${pushed === 1 ? '' : 's'} to ${r.branch}` : 'Nothing to push; upstream has these versions');
+    return { branch: r.branch, commit: r.commit ?? null, results: r.results.map(x => ({ profile: x.profile, path: x.path, state: x.state, message: x.message ?? null })) };
   }
 
   async addUpstreamRepo(url: string, ref?: string): Promise<UpstreamRepoFiles> {
@@ -1920,7 +2187,17 @@ export class ApiBackend implements Backend {
     if (key === 'mic') void this.run(() => ok(this.agent.PUT('/api/connections/{engine}/{vm}/mic', { ...path, body: { on } }))).then(() => this.loadConnections());
     else if (key === 'smb') void this.run(() => ok(on ? this.agent.POST('/api/connections/{engine}/{vm}/share', path) : this.agent.DELETE('/api/connections/{engine}/{vm}/share', path)))
       .then(() => this.loadConnections());
-    else this.note(NA);
+    else if (key === 'vscodeWeb') void this.run(async () => {
+      // Kept in the desired state and switched in the running VM at once; a VM that is off gets it at its next start.
+      const r = await ok(this.engine(ref.engine).PUT('/api/v1/vms/{name}/vscode-web', { params: { path: { name: ref.name } }, body: { on } }));
+      const parts = this.slices.get(ref.engine)?.parts.get(ref.name);
+      const desired = parts?.desired;
+      this.setParts(ref.engine, ref.name, {
+        vscodeWeb: r,
+        ...(desired?.desired ? { desired: { ...desired, desired: { ...desired.desired, settings: { ...desired.desired.settings, vsCodeServeWeb: on ? 'true' : 'false' } } } } : {}),
+      });
+      this.note(r.applied ? (on ? `VS Code web runs on :${r.port}` : 'VS Code web stopped') : vscodeWebNote(r.problem, ref.name));
+    }, undefined, ref.engine);
   }
 
   /** The VM's `Host` alias in this device's SSH config: written again, or removed. */
@@ -1952,6 +2229,28 @@ export class ApiBackend implements Backend {
         params: { path: { engine, vm, backup: backupId } }, body: { requestId: crypto.randomUUID() },
       }));
       await this.track(engine, r.jobId, { kind: 'restore', backupId });
+    }, undefined, engine));
+  }
+
+  /** The agent asks where (its save dialog) and streams the backup from the engine into the file itself. */
+  saveBackupFile(vmId: string, backupId: string) {
+    const ref = this.vmRef(vmId);
+    if (!ref || !ref.vm.backups.some(b => b.id === backupId)) return;
+    void this.run(async () => {
+      const r = await ok(this.agent.POST('/api/engines/{engine}/vms/{vm}/backups/{backup}/save-file', { params: { path: { engine: ref.engine, vm: ref.name, backup: backupId } } }));
+      if (r.saved) this.note(r.path ? `Backup saved to ${r.path}` : 'Backup saved');
+    });
+  }
+
+  /** The agent asks which file (its open dialog), brings the backup back under its own id and starts the restore. */
+  restoreBackupFile(vmId: string) {
+    const ref = this.vmRef(vmId);
+    if (!ref) return;
+    const { engine, name } = ref;
+    void this.whileStarting(engine, name, 'restore', () => this.run(async () => {
+      const r = await ok(this.agent.POST('/api/engines/{engine}/vms/{vm}/backups/restore-file', { params: { path: { engine, vm: name } }, body: { requestId: crypto.randomUUID() } }));
+      if (!r.started || !r.jobId) return;
+      await this.track(engine, r.jobId, { kind: 'restore', backupId: r.backupId ?? undefined });
     }, undefined, engine));
   }
 
@@ -2270,6 +2569,29 @@ export class ApiBackend implements Backend {
     void this.run(() => fn(this.engine(hostId)), done, hostId);
   }
 
+  /** A host added after the first run, with the fingerprint the user confirmed; its VMs show once it is read. */
+  async addHost(req: AddHostRequest): Promise<void> {
+    const windows = req.signIn === 'windows';
+    if (windows && !this.windows) throw new Error('Windows sign-in works on Windows only');
+    const token = windows ? null : (req.token ?? '').trim() || null;
+    if (!windows && !token) throw new Error('Enter your token for this host');
+    const id = await this.addEngine(req.address.trim(), token, req.pin, undefined, windows);
+    this.note(`Added ${this.slices.get(id)?.view.name ?? 'the host'}`);
+    await this.load();
+  }
+
+  /** This device forgets the host and its sign-in; nothing on the host changes. */
+  removeHost(hostId: string) {
+    const name = this.slices.get(hostId)?.view.name ?? hostId;
+    void this.run(async () => {
+      await ok(this.agent.DELETE('/api/engines/{id}', { params: { path: { id: hostId } } }));
+      this.slices.delete(hostId);
+      this.clients.delete(hostId);
+      this.compose();
+      await this.load();
+    }, `Removed ${name}`);
+  }
+
   updateHost(hostId: string) {
     this.hostAct(hostId, c => ok(c.POST('/api/v1/host/updates/run')), `Updating ${this.slices.get(hostId)?.view.name ?? ''}`);
   }
@@ -2381,29 +2703,34 @@ export class ApiBackend implements Backend {
     const path = { params: { path: { name: vm } } };
     const hv = this.s.hosts.find(h => h.id === hostId)?.vms.find(v => v.name === vm);
     switch (action) {
-      case 'console': case 'rotate-token': this.note(NA); return;
+      case 'console': this.hostConsole(hostId, vm); return;
+      case 'rotate-token':
+        // One request: the engine rotates the token only once the provision that hands it to the VM is admitted, so a
+        // busy VM or a host in maintenance refuses it with the old token still working.
+        this.hostAct(hostId, c => ok(c.POST('/api/v1/vms/{name}/token', { ...path, body: { kind: null, reprovision: true, requestId: `token-${crypto.randomUUID()}` } })),
+          `New token for ${vm}; reprovisioning it`);
+        return;
       case 'start': case 'restart': case 'shutdown':
         this.hostAct(hostId, c => ok(c.POST('/api/v1/vms/{name}/lifecycle', { ...path, body: { action, ...(action === 'start' && hv?.role === 'child' ? { lifetime: '12h' } : {}) } as never })),
           action === 'start' ? `Starting ${vm}` : action === 'restart' ? `Restarting ${vm}` : `Shutting down ${vm}`);
         return;
       case 'delete': {
-        // A primary with children: the screen listed them and the admin typed the name. The engine answers with
-        // its own list and a token; the delete goes ahead only when that list is the one the admin confirmed.
+        // A primary with children: the screen listed them and the admin typed the name.
         const kids = new Set(this.s.hosts.find(h => h.id === hostId)?.vms.filter(v => v.parent === vm).map(v => v.name) ?? []);
-        this.hostAct(hostId, async c => {
-          try { await ok(c.DELETE('/api/v1/vms/{name}', path)); } catch (e) {
-            if (!(e instanceof ApiError) || e.code !== 'cascade-confirmation-required' || typeof e.body?.cascadeToken !== 'string') throw e;
-            const listed = (Array.isArray(e.body.children) ? e.body.children : []) as unknown[];
-            const names = listed.map(x => (typeof x === 'string' ? x : String((x as Loose)?.name ?? (x as Loose)?.vmName ?? '')));
-            if (names.length !== kids.size || names.some(n => !kids.has(n))) throw new Error(`The child VMs of ${vm} changed; look again`);
-            await ok(c.DELETE('/api/v1/vms/{name}', { ...path, body: { cascade: { token: e.body.cascadeToken } } } as never));
-          }
-        }, `Deleting ${vm}`);
+        this.hostAct(hostId, c => this.deleteNamed(c, vm, kids), `Deleting ${vm}`);
         return;
       }
       case 'toggle-shared': this.hostAct(hostId, c => ok(c.PUT('/api/v1/vms/{name}/sharing', { ...path, body: { scope: hv?.shared ? 'private' : 'host' } as never })), 'Saved'); return;
       case 'renew-lease': this.hostAct(hostId, c => ok(c.POST('/api/v1/vms/{name}/lease', { ...path, body: {} as never })), 'Lifetime restarted'); return;
     }
+  }
+
+  /** A host VM's console opens through a primary VM of the user on that host: the user's own VM, the parent of
+      the user's child VM, or (for a VM shared on the host) any running primary of the user there. */
+  private hostConsole(hostId: string, vm: string) {
+    const target = consoleRoute(this.s, hostId, vm);
+    if (!target) { this.note('The console opens through a running VM of yours on this host'); return; }
+    this.openConsole(target.vmId, target.child);
   }
 
   saveHostVm(hostId: string, vm: string, patch: Partial<Pick<HostVm, 'cpus' | 'memMaxGb' | 'network'>>) {
@@ -2422,6 +2749,72 @@ export class ApiBackend implements Backend {
     }, 'Saved, applies at the next restart');
   }
 
+  /** One VM's admin controls, each from its own route; a route that fails (or does not apply to this VM) leaves its part out. */
+  async hostVmAdmin(hostId: string, vm: string): Promise<HostVmAdmin> {
+    const c = this.engine(hostId);
+    const hv = this.s.hosts.find(h => h.id === hostId)?.vms.find(v => v.name === vm);
+    const primary = hv?.role !== 'child';
+    const path = { params: { path: { name: vm } } };
+    const problems: string[] = [];
+    const read = <T,>(what: string, p: Promise<{ data?: T; error?: unknown; response: Response }>) =>
+      ok(p).catch((e: unknown) => { if (!(e instanceof ApiError && (e.status === 404 || e.status === 400 || e.status === 409))) problems.push(`${what}: ${errText(e)}`); return null; });
+    const [o, n, m, x, i] = await Promise.all([
+      primary ? read('Overrides', c.GET('/api/v1/vms/{name}/overrides', path)) : null,
+      primary ? read('Address', c.GET('/api/v1/vms/{name}/network', path)) : null,
+      primary ? read('Memory floor', c.GET('/api/v1/vms/{name}/memory-floor', path)) : null,
+      primary ? read('Nested virtualization', c.GET('/api/v1/vms/{name}/nested', path)) : null,
+      read('Idle policy', c.GET('/api/v1/vms/{name}/idle-policy', path)),
+    ]);
+    return toHostVmAdmin(o, n, m, x, i, problems);
+  }
+
+  async saveHostVmAdmin(hostId: string, vm: string, patch: HostVmAdminPatch): Promise<HostVmAdmin> {
+    const c = this.engine(hostId);
+    const path = { params: { path: { name: vm } } };
+    try {
+      switch (patch.part) {
+        case 'overrides': {
+          const v = patch.value;
+          if (!v) { await ok(c.DELETE('/api/v1/vms/{name}/overrides', path)); break; }
+          await ok(c.PUT('/api/v1/vms/{name}/overrides', { ...path, body: {
+            allowChildCreation: v.allowChildCreation, maxRetainedChildren: v.maxRetainedChildren,
+            maxChildLifetimeSeconds: lifetimeSeconds(v),
+            allowNeverLifetime: v.allowNeverLifetime, allowSharing: v.allowSharing,
+          } }));
+          break;
+        }
+        case 'network': {
+          const address = patch.value.address.trim();
+          const dns = patch.value.dns.map(d => d.trim()).filter(Boolean);
+          await ok(c.PUT('/api/v1/vms/{name}/network', { ...path, body: { address: address || null, gateway: address ? patch.value.gateway.trim() || null : null, dns: address && dns.length ? dns : null } as never }));
+          break;
+        }
+        case 'memoryFloor': await ok(c.PUT('/api/v1/vms/{name}/memory-floor', { ...path, body: { minimumRamGb: patch.value } })); break;
+        case 'nested': await ok(c.PUT('/api/v1/vms/{name}/nested', { ...path, body: { enabled: patch.value } })); break;
+        case 'idle': await ok(c.PUT('/api/v1/vms/{name}/idle-policy', { ...path, body: { timeoutMinutes: patch.value.timeoutMinutes, action: patch.value.action } })); break;
+      }
+    } finally {
+      void this.refreshEngine(hostId);
+    }
+    this.note('Saved');
+    return this.hostVmAdmin(hostId, vm);
+  }
+
+  /** The host's inventory read again now (the slow poll reads the cached one). */
+  reinventory(hostId: string) {
+    this.hostAct(hostId, c => ok(c.GET('/api/v1/host/capacity', { params: { query: { refresh: true } } })), 'Inventory read again');
+  }
+
+  prepareWindows(hostId: string, mediaId: string) {
+    this.hostAct(hostId, c => ok(c.POST('/api/v1/media/{id}/prepare-windows', { params: { path: { id: mediaId } } } as never)), 'Preparing the Windows image');
+  }
+
+  installPfx(hostId: string, pfxBase64: string, password: string) {
+    const pfx = pfxBase64.replace(/\s+/g, '');
+    if (!pfx || !/^[A-Za-z0-9+/]+={0,2}$/.test(pfx)) { this.note('That is not a PFX file'); return; }
+    this.hostAct(hostId, c => ok(c.PUT('/api/v1/host/https/certificate', { body: { certificatePem: null, privateKeyPem: null, pfx, password: password || null } })), 'Certificate installed');
+  }
+
   deleteMedia(hostId: string, name: string) {
     const m = this.slices.get(hostId)?.admin?.media.find(x => x.name === name);
     if (m) this.hostAct(hostId, c => ok(c.DELETE('/api/v1/media/{id}', { params: { path: { id: m.id } } })), `Deleted ${name}`);
@@ -2434,7 +2827,9 @@ export class ApiBackend implements Backend {
   }
 
   addWinKey(hostId: string, key: Omit<WinKey, 'id' | 'partial' | 'used' | 'held'> & { key: string }) {
-    this.hostAct(hostId, c => ok(c.POST('/api/v1/host/windows/keys', { body: { product: key.product, edition: key.edition, kind: key.kind, key: key.key.trim() } as never })), 'Key added');
+    const notes = key.notes?.trim() || null;
+    const budget = key.kind === 'MAK' && key.budget ? key.budget : null;
+    this.hostAct(hostId, c => ok(c.POST('/api/v1/host/windows/keys', { body: { product: key.product, edition: key.edition, kind: key.kind, key: key.key.trim(), budget, notes } as never })), 'Key added');
   }
 
   removeWinKey(hostId: string, id: string) {
@@ -2507,7 +2902,17 @@ export class ApiBackend implements Backend {
       const body = { ...(patch.channel !== undefined ? { channel: patch.channel } : {}), ...(patch.startWithOs !== undefined ? { startWithOs: patch.startWithOs } : {}) };
       void this.run(() => ok(this.agent.PUT('/api/device/settings', { body })), 'Saved').then(() => this.loadDevice());
     }
-    if (patch.notifications !== undefined) this.note(NA);
+    if (patch.notifications !== undefined)
+      void this.run(() => ok(this.agent.PUT('/api/device/settings', { body: { notifications: patch.notifications } })), 'Saved').then(() => this.loadDevice());
+    // An empty id is the system default; the passthrough records from it from its next start.
+    if (patch.micDevice !== undefined)
+      void this.run(() => ok(this.agent.PUT('/api/device/settings', { body: { micDevice: patch.micDevice ?? '' } })), 'Saved; applies when the microphone starts next')
+        .then(() => this.loadDevice());
+  }
+
+  async microphones(): Promise<Microphone[]> {
+    const r = await ok(this.agent.GET('/api/device/microphones'));
+    return r.devices.map(d => ({ id: d.id, name: d.name, isDefault: d.isDefault }));
   }
 
   dismissAutoUpdateTip() {
@@ -2550,8 +2955,16 @@ export class ApiBackend implements Backend {
     return codeGroups(r.recoveryCode);
   }
 
-  exportRecoveryCode(..._: unknown[]) { this.note(NA); }
-  openLog(..._: unknown[]) { this.note(NA); }
+  /** Saved through the agent's save dialog (a plain browser tab without one downloads it); printed from a frame of its own. */
+  exportRecoveryCode(how: 'file' | 'print', code: string[], account?: string | null) {
+    if (!code.length) return;
+    if (how === 'print') { printText('Construct recovery code', recoveryText(code, account)); return; }
+    void this.run(async () => {
+      const r = await this.saveText('construct-recovery-code.txt', recoveryText(code, account), { label: 'Text file', extension: 'txt', type: 'text/plain' });
+      if (r.saved) this.note(r.path ? `Saved to ${r.path}` : 'Download requested');
+    });
+  }
+  openLog() { void this.run(() => ok(this.agent.POST('/api/device/log'))); }
 
   /* --- first run --- */
 
@@ -2684,5 +3097,46 @@ export class ApiBackend implements Backend {
       void this.agent.DELETE('/api/pairing').catch(() => {});
       this.emit({ firstRun: { ...fr, step: 'start', pairing: null } });
     }
+  }
+}
+
+/** The recovery code as a text file or a printed page: the code, the account it recovers, and what it is for. */
+export function recoveryText(code: string[], account?: string | null): string {
+  return [
+    'The Construct: recovery code', '', code.join('-'), '',
+    ...(account ? [`Account: ${account}`, ''] : []),
+    'With this code a new device restores this account\'s key vault and backups when no paired device is left.',
+    'Keep it offline and private; anyone holding it can recover the account.', '',
+  ].join('\n');
+}
+
+/** Prints text from a hidden frame of its own: nothing is downloaded, and the page itself is not printed. */
+function printText(title: string, text: string) {
+  const doc = globalThis.document;
+  if (!doc) return;
+  const frame = doc.createElement('iframe');
+  frame.setAttribute('aria-hidden', 'true');
+  frame.style.cssText = 'position:fixed;width:0;height:0;border:0;right:0;bottom:0';
+  doc.body.appendChild(frame);
+  const w = frame.contentWindow;
+  if (!w) { frame.remove(); return; }
+  const pre = w.document.createElement('pre');
+  pre.textContent = text;
+  pre.style.cssText = 'font:14px/1.6 monospace;white-space:pre-wrap;margin:24px';
+  w.document.title = title;
+  w.document.body.appendChild(pre);
+  setTimeout(() => frame.remove(), 60_000);
+  w.addEventListener('afterprint', () => frame.remove());
+  w.focus();
+  w.print();
+}
+
+/** Why a VS Code web switch did not reach the VM yet. */
+function vscodeWebNote(problem: string | null | undefined, vm: string): string {
+  switch (problem) {
+    case 'vm-not-running': return `Saved; ${vm} starts VS Code web with it`;
+    case 'not-installed': return `Saved; VS Code web is installed at ${vm}'s next reprovision`;
+    case 'vm-unreachable': case 'vm-endpoint-unknown': return `Saved; ${vm} did not answer, it applies at its next start`;
+    default: return `Saved; switching it in ${vm} failed, it applies at its next start`;
   }
 }

@@ -508,21 +508,27 @@ public sealed partial class DeviceAgent
         {
             var text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             if (response.IsSuccessStatusCode) return text.Length == 0 ? null : JsonNode.Parse(text) as JsonObject;
-            string code = "engine-refused", message = $"The engine answered {(int)response.StatusCode}.";
-            try
-            {
-                if (JsonNode.Parse(text) is JsonObject problem)
-                {
-                    if (problem["code"]?.GetValue<string>() is { Length: > 0 } c) code = c;
-                    if (problem["detail"]?.GetValue<string>() is { Length: > 0 } d) message = d;
-                    else if (problem["title"]?.GetValue<string>() is { Length: > 0 } t) message = t;
-                }
-            }
-            catch (Exception ex) when (ex is JsonException or InvalidOperationException) { }
-
-            var status = (int)response.StatusCode switch { 401 => 403, >= 400 and < 500 and var s => s, _ => 502 };
-            throw new AgentFailure(status, code, message);
+            throw EngineRefusal(response.StatusCode, text);
         }
+    }
+
+    /// <summary>An engine's refusal as an <see cref="AgentFailure"/>: its problem code and detail, a 401 as 403 and a 5xx as 502.</summary>
+    private static AgentFailure EngineRefusal(System.Net.HttpStatusCode statusCode, string text)
+    {
+        string code = "engine-refused", message = $"The engine answered {(int)statusCode}.";
+        try
+        {
+            if (JsonNode.Parse(text) is JsonObject problem)
+            {
+                if (problem["code"]?.GetValue<string>() is { Length: > 0 } c) code = c;
+                if (problem["detail"]?.GetValue<string>() is { Length: > 0 } d) message = d;
+                else if (problem["title"]?.GetValue<string>() is { Length: > 0 } t) message = t;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) { }
+
+        var status = (int)statusCode switch { 401 => 403, >= 400 and < 500 and var s => s, _ => 502 };
+        return new AgentFailure(status, code, message);
     }
 
     private static readonly JsonSerializerOptions AgentJsonWeb = new(JsonSerializerDefaults.Web);

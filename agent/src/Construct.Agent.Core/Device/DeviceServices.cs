@@ -69,6 +69,9 @@ public sealed class DeviceServices : IAsyncDisposable
     /// <summary>The installed executable that starts with the session (the current version's), or this process.</summary>
     public string? StartExecutable { get; init; }
 
+    /// <summary>The agent's log (<c>shell.log</c> in the data directory) that Settings → Open log shows; null: none to show.</summary>
+    public string? LogPath { get; init; }
+
     /// <summary>The features with real processes and the system clock.</summary>
     public static DeviceServices Create(DeviceAgent agent, AgentOptions options, IDevicePlatform platform, Action stop)
     {
@@ -97,6 +100,7 @@ public sealed class DeviceServices : IAsyncDisposable
         var services = new DeviceServices(platform, settings, ssh, links, updater, everything, engines, agent.Events, options.Time, t3Desktop)
         {
             StartExecutable = running is not null ? install.AppExecutable : Environment.ProcessPath,
+            LogPath = Path.Combine(options.DataDirectory, "shell.log"),
         };
         updater.OpenSurfaces = () => services.Shell?.Visible() ?? [];
         return services;

@@ -33,6 +33,12 @@ public static class UpstreamRoutes
             TypedResults.Ok(await upstream.ImportAsync(id, request?.Files, ct))).WithName("ImportUpstreamFiles")
             .WithDescription("Imports selected profile files from a linked upstream config repo into the account through the store's engine and starts tracking them for future refreshes.");
 
+        api.MapPost("/upstream/repos/{id}/push", async (string id, [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] PushUpstreamRequest? request,
+                CancellationToken ct) => TypedResults.Ok(await upstream.PushAsync(id, request?.Profiles, request?.Message, ct))).WithName("PushUpstream")
+            .WithDescription("Publishes this account's version of tracked profiles (all, or `profiles`) to the linked repository: one commit on the fetched branch with this PC's " +
+                "git identity, pushed with this PC's git credentials and never forced. Per profile pushed, up-to-date, conflict (left out until resolved) or missing; " +
+                "409 push-rejected when the branch moved on (refresh and push again), push-refused (protected branch or hook), not-a-branch; 422 fetch-failed or push-failed.");
+
         api.MapDelete("/upstream/repos/{id}", async (string id, CancellationToken ct) =>
         {
             await upstream.RemoveRepoAsync(id, ct);
@@ -43,5 +49,9 @@ public static class UpstreamRoutes
 }
 
 public sealed record AddUpstreamRepoRequest(string? Url, string? Ref = null);
+
+/// <param name="Profiles">The tracked profiles to publish; all of them when empty.</param>
+/// <param name="Message">The commit message; "config update from The Construct (…)" when empty.</param>
+public sealed record PushUpstreamRequest(IReadOnlyList<string>? Profiles = null, string? Message = null);
 
 public sealed record ImportUpstreamRequest(IReadOnlyList<ImportUpstreamFile>? Files);

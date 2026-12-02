@@ -34,12 +34,18 @@ export function Switch({ on, onChange, label, disabled, title }: { on: boolean; 
   return <button type="button" role="switch" class={`sw ${on ? 'on' : ''}`} aria-checked={on} aria-label={label} title={title} disabled={disabled} onClick={() => onChange(!on)} />;
 }
 
-export function Seg<T extends string | number>({ opts, value, onChange, label, labels }: { opts: readonly T[]; value: T; onChange: (v: T) => void; label: string; labels?: Partial<Record<string, string>> }) {
+/** A segmented choice; an option named in `disabled` cannot be chosen and shows why (its value) as its title. */
+export function Seg<T extends string | number>({ opts, value, onChange, label, labels, disabled }: { opts: readonly T[]; value: T; onChange: (v: T) => void; label: string;
+  labels?: Partial<Record<string, string>>; disabled?: Partial<Record<string, string>> }) {
   return (
     <span class="seg" role="radiogroup" aria-label={label}>
-      {opts.map(o => (
-        <button type="button" role="radio" aria-checked={o === value} class={o === value ? 'on' : ''} onClick={() => onChange(o)}>{labels?.[String(o)] ?? String(o)}</button>
-      ))}
+      {opts.map(o => {
+        const why = disabled?.[String(o)];
+        return (
+          <button type="button" role="radio" aria-checked={o === value} class={o === value ? 'on' : ''} disabled={why !== undefined} title={why}
+            onClick={() => onChange(o)}>{labels?.[String(o)] ?? String(o)}</button>
+        );
+      })}
     </span>
   );
 }
@@ -117,6 +123,19 @@ export function Field({ value, onInput, label, type = 'text', placeholder, mono,
     <input class={`in ${mono ? 'm' : ''} ${wide ? 'wide' : ''}`} type={type} value={value} placeholder={placeholder} aria-label={label}
       onInput={(e: JSX.TargetedEvent<HTMLInputElement>) => onInput(e.currentTarget.value)}
       onKeyDown={onEnter ? (e: KeyboardEvent) => { if (e.key === 'Enter') onEnter(); } : undefined} />
+  );
+}
+
+/** A drop-down of choices; `null` is the option labelled by `none` (a default). */
+export function Select({ value, opts, onChange, label, none }: {
+  value: string | null; opts: readonly { value: string; label: string }[]; onChange: (v: string | null) => void; label: string; none?: string;
+}) {
+  return (
+    <select class="in" aria-label={label} value={value ?? ''}
+      onChange={(e: JSX.TargetedEvent<HTMLSelectElement>) => onChange(e.currentTarget.value === '' ? null : e.currentTarget.value)}>
+      {none !== undefined && <option value="">{none}</option>}
+      {opts.map(o => <option value={o.value}>{o.label}</option>)}
+    </select>
   );
 }
 

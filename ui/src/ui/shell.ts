@@ -69,3 +69,22 @@ export function openExternal(w: Win & Pick<Window, 'open'>, url: string): void {
   if (framed) { framed.postMessage({ type: 'openExternal', url }); return; }
   try { w.open(url, '_blank', 'noopener'); } catch { /* no window here */ }
 }
+
+/** Whether this page can download a file itself: a browser tab can, the desktop shell's WebView2 cannot (it drops every
+    download, so files are saved through the agent there). */
+export function browserCanDownload(w: { chrome?: { webview?: unknown } }): boolean {
+  return !w.chrome?.webview;
+}
+
+/** Hands a text file to the browser's download (a plain browser tab only, see `browserCanDownload`). */
+export function downloadFile(name: string, text: string, type = 'text/plain'): void {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}

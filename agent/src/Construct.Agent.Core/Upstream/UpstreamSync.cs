@@ -33,6 +33,12 @@ public sealed record UpstreamRepoFiles(string Id, string Url, string? Ref, strin
 public sealed record ImportUpstreamFile(string Path, string? As = null);
 
 /// <summary>The outcome of importing selected files from one linked repository.</summary>
+/// <summary>
+/// What a push did: the branch, the commit pushed (null when nothing had changed) and per profile <c>pushed</c>,
+/// <c>up-to-date</c>, <c>conflict</c> (left out until resolved) or <c>missing</c>.
+/// </summary>
+public sealed record UpstreamPushResult(string Id, string Url, string Branch, string? Commit, IReadOnlyList<UpstreamFileStatus> Results, UpstreamView View);
+
 public sealed record UpstreamImportResult(string Id, string Url, string Commit, IReadOnlyList<UpstreamFileStatus> Results, UpstreamView View);
 
 /// <summary>
@@ -288,6 +294,206 @@ public sealed class UpstreamSync : IAsyncDisposable
         {
             _running.Release();
         }
+    }
+
+    /// <summary>
+    /// Publishes this account's version of tracked profiles to their upstream repository (the old client's "push to
+    /// upstream"): fetches the branch, writes each changed profile file in one new commit on top of it with this PC's git
+    /// identity and pushes it with this PC's git credentials, never forced. A branch that moved on since the fetch is
+    /// refused (<c>push-rejected</c>): refresh and push again. A profile with an open conflict is left out. The pushed
+    /// versions then go back to the engine as the new upstream base, so the next refresh finds them up to date.
+    /// </summary>
+    public async Task<UpstreamPushResult> PushAsync(string id, IReadOnlyList<string>? profiles, string? message, CancellationToken ct)
+    {
+        var engine = RequireEngine();
+        var subject = string.IsNullOrWhiteSpace(message) ? null : message.Trim();
+        if (subject is { Length: > 500 } || subject?.Any(c => char.IsControl(c) && c != '\n') == true)
+            throw new AgentFailure(400, "invalid-request", "The commit message is at most 500 characters of text.");
+
+        await _running.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var link = await Links.FindAsync(id, ct).ConfigureAwait(false)
+                ?? throw new AgentFailure(404, "not-found", "No such linked repository.");
+            var files = link.Files.Where(f => profiles is not { Count: > 0 } || profiles.Contains(f.Profile, StringComparer.OrdinalIgnoreCase)).ToList();
+            if (files.Count == 0) throw new AgentFailure(400, "invalid-request", "None of those profiles is tracked from this repository.");
+
+            var fetched = await FetchRepoAsync(link.Url, link.Ref, ct).ConfigureAwait(false);
+            if (fetched.Error is not null) throw new AgentFailure(422, "fetch-failed", fetched.Error);
+            var (git, cache, parent) = (fetched.Git!, fetched.Cache!, fetched.Commit!);
+            var branch = await BranchAsync(git, link, ct).ConfigureAwait(false);
+
+            var conflicted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (await _engines.GetAsync(engine, "profile-conflicts", ct).ConfigureAwait(false) is JsonArray open)
+                foreach (var c in open) if (c?["profile"]?.GetValue<string>() is { } name) conflicted.Add(name);
+
+            var results = new List<UpstreamFileStatus>();
+            var changed = new List<(UpstreamFile File, string Text)>();
+            foreach (var file in files)
+            {
+                if (conflicted.Contains(file.Profile))
+                {
+                    results.Add(new(file.Profile, file.Path, "conflict", "Resolve the open conflict on this profile first."));
+                    continue;
+                }
+
+                JsonObject? ours;
+                try { ours = (await _engines.GetAsync(engine, "profiles/" + Uri.EscapeDataString(file.Profile), ct).ConfigureAwait(false))?["profile"] as JsonObject; }
+                catch (AgentFailure failure) when (failure.Code is "not-found" || failure.Status == 404) { ours = null; }
+                if (ours is null)
+                {
+                    results.Add(new(file.Profile, file.Path, "missing", "The profile is no longer in this account."));
+                    continue;
+                }
+
+                var blob = await GitAsync(git, ["-C", cache, "cat-file", "blob", parent + ":" + file.Path], ct).ConfigureAwait(false);
+                JsonNode? theirs = null;
+                if (blob is { Exit: 0 })
+                {
+                    try { theirs = JsonNode.Parse(blob.Value.Output); }
+                    catch (JsonException) { }
+                }
+
+                if (theirs is not null && JsonNode.DeepEquals(theirs, ours))
+                {
+                    results.Add(new(file.Profile, file.Path, "up-to-date"));
+                    continue;
+                }
+
+                // The fetched file goes to the engine first, against the base stored at the last sync: only a file that
+                // did not change upstream since then is overwritten. One changed upstream is merged here (or held as a
+                // conflict) and left out of this push, so a colleague's edit is never replaced by the older local copy.
+                var synced = await RefreshFileAsync(git, cache, link, file, parent, engine, import: false, ct).ConfigureAwait(false);
+                if (synced.State != "up-to-date")
+                {
+                    results.Add(new(file.Profile, file.Path, "conflict", synced.State switch
+                    {
+                        "merged" => "Changed upstream since the last sync; those changes were merged here. Review the profile and push again.",
+                        "conflict" => synced.Message + " Resolve the conflict first.",
+                        "waiting" => "Resolve the open conflict on this profile first.",
+                        "removed-upstream" => "Removed upstream since the last sync; it is not written back.",
+                        "invalid" => "The upstream file changed since the last sync and is no valid profile; it is not overwritten.",
+                        _ => synced.Message ?? "The upstream version could not be compared with the last sync; refresh and push again.",
+                    }));
+                    continue;
+                }
+
+                changed.Add((file, ours.ToJsonString(PushJson) + "\n"));
+            }
+
+            string? commit = null;
+            if (changed.Count > 0)
+            {
+                commit = await CommitAsync(git, cache, parent, changed, subject ?? DefaultMessage(changed.Select(c => c.File.Profile)), ct).ConfigureAwait(false);
+                var push = await GitAsync(git, ["-C", cache, "-c", "core.hooksPath=", "push", "--porcelain", "--no-verify", "--", link.Url,
+                    commit + ":refs/heads/" + branch], ct).ConfigureAwait(false);
+                if (push is not { Exit: 0 })
+                    throw PushProblem(push?.Output + "\n" + push?.Error);
+                await GitAsync(git, ["-C", cache, "update-ref", "refs/construct/upstream", commit], ct).ConfigureAwait(false);
+                // The engine takes the pushed version as the new upstream base (ours, so nothing merges into the profile).
+                foreach (var (file, _) in changed)
+                {
+                    var applied = await RefreshFileAsync(git, cache, link, file, commit, engine, import: false, ct).ConfigureAwait(false);
+                    results.Add(applied.State is "up-to-date" or "merged" ? new(file.Profile, file.Path, "pushed") : applied with { State = applied.State == "failed" ? "pushed" : applied.State });
+                }
+            }
+
+            var existing = (_last ?? Read())?.Links.FirstOrDefault(l => l.Id == id);
+            var byPath = new Dictionary<string, UpstreamFileStatus>(StringComparer.Ordinal);
+            foreach (var f in existing?.Files ?? []) byPath[f.Path] = f;
+            foreach (var r in results.Where(r => r.State is "pushed" or "up-to-date"))
+                byPath[r.Path] = new UpstreamFileStatus(r.Profile, r.Path, "up-to-date");
+            await UpdateCachedLinkAsync(id, new UpstreamLinkStatus(id, UpstreamUrls.Display(link.Url), link.Ref, commit ?? parent, null,
+                byPath.Values.OrderBy(f => f.Path, StringComparer.Ordinal).ToList()), ct).ConfigureAwait(false);
+            _agent.Events.Publish("upstream");
+            return new UpstreamPushResult(id, UpstreamUrls.Display(link.Url), branch, commit, results.OrderBy(r => r.Path, StringComparer.Ordinal).ToList(), _last!);
+        }
+        finally
+        {
+            _running.Release();
+        }
+    }
+
+    private static readonly JsonSerializerOptions PushJson = new() { WriteIndented = true };
+
+    private static string DefaultMessage(IEnumerable<string> profiles) =>
+        "config update from The Construct (" + string.Join(", ", profiles.Order(StringComparer.Ordinal)) + ")";
+
+    /// <summary>The branch a push goes to: the link's ref when it is a branch there, else the repository's default branch.</summary>
+    private async Task<string> BranchAsync(string git, UpstreamLink link, CancellationToken ct)
+    {
+        if (link.Ref is { Length: > 0 } named && named != "HEAD")
+        {
+            var name = named.StartsWith("refs/heads/", StringComparison.Ordinal) ? named["refs/heads/".Length..] : named;
+            var heads = await GitAsync(git, ["-c", "core.hooksPath=", "ls-remote", "--heads", "--", link.Url, "refs/heads/" + name], ct).ConfigureAwait(false);
+            if (heads is not { Exit: 0 } || !heads.Value.Output.Contains("\trefs/heads/" + name, StringComparison.Ordinal))
+                throw new AgentFailure(409, "not-a-branch", "The repository is followed at a ref that is not a branch; only a branch can be pushed to.");
+            return name;
+        }
+
+        var symref = await GitAsync(git, ["-c", "core.hooksPath=", "ls-remote", "--symref", "--", link.Url, "HEAD"], ct).ConfigureAwait(false);
+        var line = symref is { Exit: 0 } ? symref.Value.Output.Split('\n').FirstOrDefault(l => l.StartsWith("ref: refs/heads/", StringComparison.Ordinal)) : null;
+        var branch = line?["ref: refs/heads/".Length..].Split('\t')[0].Trim();
+        if (branch is null || !SafeRef(branch)) throw new AgentFailure(422, "fetch-failed", "The repository's default branch could not be read.");
+        return branch;
+    }
+
+    /// <summary>One commit on <paramref name="parent"/> with the changed files, built in a private index; its id.</summary>
+    private async Task<string> CommitAsync(string git, string cache, string parent, IReadOnlyList<(UpstreamFile File, string Text)> changed, string message, CancellationToken ct)
+    {
+        var work = Path.Combine(_directory, "upstream-push-" + Guid.NewGuid().ToString("n"));
+        Directory.CreateDirectory(work);
+        try
+        {
+            var index = new Dictionary<string, string> { ["GIT_INDEX_FILE"] = Path.Combine(work, "index") };
+            if (await GitProcess.RunAsync(git, ["-C", cache, "read-tree", parent], null, index, GitTimeout, ct, _directory).ConfigureAwait(false) is not { Exit: 0 })
+                throw new AgentFailure(500, "push-failed", "The fetched tree could not be read.");
+            var n = 0;
+            foreach (var (file, text) in changed)
+            {
+                var source = Path.Combine(work, "blob-" + n++);
+                await File.WriteAllTextAsync(source, text, new UTF8Encoding(false), ct).ConfigureAwait(false);
+                var hashed = await GitAsync(git, ["-C", cache, "hash-object", "-w", "--no-filters", "--", source], ct).ConfigureAwait(false);
+                var blob = hashed is { Exit: 0 } ? hashed.Value.Output.Trim() : "";
+                if (blob.Length is < 40 or > 64 || !blob.All(Uri.IsHexDigit)) throw new AgentFailure(500, "push-failed", "A profile file could not be written.");
+                if (await GitProcess.RunAsync(git, ["-C", cache, "update-index", "--add", "--cacheinfo", "100644," + blob + "," + file.Path], null, index, GitTimeout, ct, _directory)
+                        .ConfigureAwait(false) is not { Exit: 0 })
+                    throw new AgentFailure(500, "push-failed", "A profile file could not be staged.");
+            }
+
+            var written = await GitProcess.RunAsync(git, ["-C", cache, "write-tree"], null, index, GitTimeout, ct, _directory).ConfigureAwait(false);
+            var tree = written is { Exit: 0 } ? written.Value.Output.Trim() : "";
+            if (tree.Length is < 40 or > 64) throw new AgentFailure(500, "push-failed", "The new tree could not be written.");
+
+            // This PC's git identity, as a commit made by hand would carry; a fallback when it has none.
+            var identity = new Dictionary<string, string>();
+            var name = await GitAsync(git, ["config", "--get", "user.name"], ct).ConfigureAwait(false);
+            var email = await GitAsync(git, ["config", "--get", "user.email"], ct).ConfigureAwait(false);
+            if (name is not { Exit: 0 } || name.Value.Output.Trim().Length == 0) { identity["GIT_AUTHOR_NAME"] = identity["GIT_COMMITTER_NAME"] = "The Construct"; }
+            if (email is not { Exit: 0 } || email.Value.Output.Trim().Length == 0) { identity["GIT_AUTHOR_EMAIL"] = identity["GIT_COMMITTER_EMAIL"] = "construct@localhost.invalid"; }
+            var made = await GitProcess.RunAsync(git, ["-C", cache, "commit-tree", tree, "-p", parent, "-F", "-"], message, identity, GitTimeout, ct, _directory)
+                .ConfigureAwait(false);
+            var commit = made is { Exit: 0 } ? made.Value.Output.Trim() : "";
+            if (commit.Length is < 40 or > 64 || !commit.All(Uri.IsHexDigit)) throw new AgentFailure(500, "push-failed", "The commit could not be made.");
+            return commit;
+        }
+        finally
+        {
+            try { Directory.Delete(work, recursive: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>Why a push failed, from git's porcelain without anything it echoed.</summary>
+    private static AgentFailure PushProblem(string text)
+    {
+        if (text.Contains("non-fast-forward", StringComparison.OrdinalIgnoreCase) || text.Contains("[rejected]", StringComparison.Ordinal)
+            || text.Contains("fetch first", StringComparison.OrdinalIgnoreCase))
+            return new AgentFailure(409, "push-rejected", "The branch moved on upstream since it was read; refresh and push again.");
+        if (text.Contains("protected branch", StringComparison.OrdinalIgnoreCase) || text.Contains("pre-receive hook declined", StringComparison.OrdinalIgnoreCase))
+            return new AgentFailure(409, "push-refused", "The repository refused the push (a protected branch or a server hook).");
+        return new AgentFailure(422, "push-failed", FetchProblem(text) is var why && why.StartsWith("Git has no working credential", StringComparison.Ordinal)
+            ? why : "The repository did not take the push.");
     }
 
     /// <summary>Unlinks a repository and removes its local git cache; already-imported profiles stay in the account.</summary>

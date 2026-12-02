@@ -91,12 +91,15 @@ public static partial class ProvisionScript
         Add("MIC_PASSTHROUGH", s.MicPassthrough ?? "false");
         Add("OPENCODE_BACKGROUND_WATCHER", s.OpenCodeBackgroundWatcher);
         Add("SWAP_SIZE_GB", s.SwapSizeGb);
+        Add("HISTORY_RETENTION_DAYS", s.HistoryRetentionDays?.ToString(System.Globalization.CultureInfo.InvariantCulture));
         Add("T3CODE", s.T3Code);
         Add("T3CODE_CHANNEL", s.T3CodeChannel);
         Add("T3CODE_BUILD_SOURCE", s.T3CodeBuildSource);
         Add("T3CODE_PATCHED", s.T3CodePatched);
         Add("T3CODE_AUTO_APPROVE", s.T3CodeAutoApprove);
         Add("T3CODE_HTTPS", s.T3CodeHttps);
+        // Sent only when stated: an absent variable keeps the VM's saved address, an empty one removes it.
+        if (s.T3CodeProxyUrl is not null) Add("T3CODE_PROXY_URL", s.T3CodeProxyUrl);
         Add("DOCKER_REGISTRY_MIRRORS", s.DockerRegistryMirrors);
         // Get-ExternalEnvSuffix: the client-reachable identity, sent only when stated.
         if (!string.IsNullOrEmpty(s.ExternalHost))
@@ -136,6 +139,12 @@ public static partial class ProvisionScript
         vars.Add(new("GIT_CLONE_SKIP_HOSTS_B64", s.GitCloneSkipHostsB64 ?? string.Empty));
         return vars;
     }
+
+    /// <summary>The longest chat history a backup keeps by days (ten years); 0 keeps all of it.</summary>
+    public const int MaxHistoryRetentionDays = 3650;
+
+    /// <summary>A <c>HISTORY_RETENTION_DAYS</c> the engine sends: 0 (all) to <see cref="MaxHistoryRetentionDays"/>.</summary>
+    public static bool IsHistoryRetention(int? days) => days is >= 0 and <= MaxHistoryRetentionDays;
 
     /// <summary>
     /// A <c>SWAP_SIZE_GB</c> as <c>bin/setup-swap.sh</c> takes it: <c>auto</c>, or a whole number of GiB from 0 to
@@ -320,11 +329,13 @@ public static partial class ProvisionScript
 
     /// <summary>
     /// <c>CONSTRUCT_DESIRED_HASH</c>: SHA-256 over the canonical JSON of the desired state (fields in
-    /// declaration order, unset fields left out), so the same choices always hash the same.
+    /// declaration order, unset fields left out), so the same choices always hash the same. The T3 Code proxy address
+    /// is left out: it is applied to a running VM at once and never waits for a reprovision.
     /// </summary>
     public static string DesiredHash(VmDesiredState desired) =>
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            desired with { CodingAgents = CodingAgents.Canonical(desired.CodingAgents) }, CanonicalJson)));
+            desired with { CodingAgents = CodingAgents.Canonical(desired.CodingAgents), Settings = desired.Settings is { } settings ? settings with { T3CodeProxyUrl = null } : desired.Settings },
+            CanonicalJson)));
 }
 
 /// <summary>

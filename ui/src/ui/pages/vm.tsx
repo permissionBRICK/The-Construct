@@ -1,11 +1,11 @@
-import { useState } from 'preact/hooks';
-import type { Agent, ChildVm, Profile, SettingsPatch, Upstream, UpstreamRepoFiles, Vm, VmSettings } from '../../backend/types';
+import { useEffect, useState } from 'preact/hooks';
+import type { Agent, ChildVm, Profile, ProfileConflict, SettingsPatch, Upstream, UpstreamRepoFiles, Vm, VmSettings, VmUsage } from '../../backend/types';
 import { activeJob, running, vmDot, vmWord, newer, vmUpdateTarget, warnedJob } from '../../model/vm';
 import { AGENTS, groupApplies, hwChange, swapSize } from '../../model/settings';
 import { profileError } from '../../model/profile';
-import { aliasWritten, UPSTREAM_SAYS } from '../../backend/api/map';
+import { aliasWritten, proxySubmission, PROXY_URL_ERROR, UPSTREAM_SAYS } from '../../backend/api/map';
 import { Icon } from '../icons';
-import { Btn, Confirm, Dot, Field, Head, KV, NotYet, Page, Row, Sec, Seg, Switch, Table, Tabs, Tag, UpTag } from '../kit';
+import { Btn, Confirm, Dot, Field, Head, KV, NotYet, Page, Row, Sec, Seg, Select, Switch, Table, Tabs, Tag, UpTag } from '../kit';
 import { copy, na, useApp } from '../ctx';
 import { ActionButtons, JobBlock, MoveDiskRow, MovedNotes, NEEDS_RUNNING, PowerBtn, ReinstallConfirm, SignInBlock, SignInCards, VaultCards, WarnedBlock } from '../blocks';
 import { signInState } from '../../model/signin';
@@ -95,6 +95,7 @@ export function Overview({ vm }: { vm: Vm }) {
           <Btn kind="pri" icon="open" onClick={() => be.open(vm.id, 't3')} disabled={na(s, 'open') || !running(vm)} title={running(vm) ? undefined : NEEDS_RUNNING}>T3 Code</Btn>
           <Btn icon="code" onClick={() => be.open(vm.id, 'vscode')} disabled={na(s, 'open') || !running(vm)} title={running(vm) ? undefined : NEEDS_RUNNING}>VS Code</Btn>
           <Btn icon="term" onClick={() => be.open(vm.id, 'ssh')} disabled={na(s, 'open') || !running(vm)} title={running(vm) ? undefined : NEEDS_RUNNING}>SSH</Btn>
+          <Btn icon="open" onClick={() => be.openConsole(vm.id)} disabled={na(s, 'console') || !running(vm)} title={running(vm) ? 'The VM\'s screen in the browser' : NEEDS_RUNNING}>Console</Btn>
           <span class="grow" />
           <ActionButtons vm={vm} busy={busy} onReinstall={() => setWipe(true)} />
         </div>
@@ -128,7 +129,9 @@ export function Overview({ vm }: { vm: Vm }) {
                 const acts = (
                   <span class="acts one">
                     <ChildPowerBtn vmId={vm.id} c={c} />
-                    <Btn sm onClick={() => be.openChildConsole(vm.id, c.name)} disabled={na(s, 'console')}>Console</Btn>
+                    <Btn sm onClick={() => be.openConsole(vm.id, c.name)} disabled={na(s, 'console') || !running(vm) || c.power !== 'on'}
+                      title={!running(vm) ? `The console opens through ${vm.name}; start it first` : c.power !== 'on' ? `Start ${c.name} first` : undefined}>Console</Btn>
+                    <Confirm key={`delete-${c.name}`} label="Delete" icon="trash" verb={`Delete ${c.name}`} onYes={() => be.deleteChild(vm.id, c.name)} />
                   </span>
                 );
                 return hasOs ? [name, c.os, c.left, acts] : [name, c.left, acts];
@@ -137,7 +140,33 @@ export function Overview({ vm }: { vm: Vm }) {
           })()}
         </Sec>
       </div>
+      <TokenUsage vm={vm} />
     </Page>
+  );
+}
+
+/** The VM's token usage today, this month and all time, as its engine counts it (read when the page opens). */
+function TokenUsage({ vm }: { vm: Vm }) {
+  const { be } = useApp();
+  const [u, setU] = useState<VmUsage | null>(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const load = () => {
+    setBusy(true);
+    void be.vmUsage(vm.id).then(r => { setU(r); setErr(''); setBusy(false); }, (e: unknown) => { setErr(e instanceof Error ? e.message : 'The usage could not be read'); setBusy(false); });
+  };
+  useEffect(load, [vm.id]);
+  const cell = (k: keyof VmUsage['windows']) => { const w = u?.windows[k]; return w ? <><b class="m">{w.tokens}</b> <span class="d m">{w.cost}</span></> : <span class="d">–</span>; };
+  return (
+    <Sec title="Token usage" right={<span class="acts one">
+      <Btn sm icon="repro" title="Read again" disabled={busy} onClick={load} />
+      <Btn sm icon="save" disabled={!u} onClick={() => be.exportVmUsage(vm.id)}>Export JSON</Btn>
+    </span>}>
+      {err && <div class="line badc">{err}</div>}
+      <KV k="Today">{cell('today')}</KV>
+      <KV k="This month">{cell('month')}</KV>
+      <KV k="All time">{cell('all')}</KV>
+    </Sec>
   );
 }
 
@@ -149,23 +178,27 @@ export function Projects({ vm }: { vm: Vm }) {
   if (na(s, 'projects')) return <Page><Head title="Projects" back={useBack()} /><NotYet /></Page>;
   return (
     <Page>
-      <Head title="Projects" back={useBack()} acts={<><Btn sm icon="repro" onClick={() => be.syncProjects()}>Sync</Btn><Btn sm icon="plus" onClick={() => setAdding(!adding)}>Add</Btn></>} />
+      <Head title="Projects" back={useBack()} acts={<><Btn sm icon="repro" disabled={!!s.syncing} onClick={() => be.syncProjects()}>{s.syncing ? 'Syncing…' : 'Sync'}</Btn><Btn sm icon="plus" onClick={() => setAdding(!adding)}>Add</Btn></>} />
       {adding && (
         <div class="line"><Field value={name} onInput={setName} label="Project name" placeholder="name" mono onEnter={add} /><Btn sm onClick={() => setAdding(false)}>Cancel</Btn><Btn sm kind="pri" onClick={add} disabled={!name.trim()}>Add</Btn></div>
       )}
       <div class="line"><span>Synced {s.sync.when}</span><code>{s.sync.remote}</code>{s.sync.rev && <code>{s.sync.rev}</code>}</div>
       {s.problems.projects && <div class="line badc">{s.problems.projects}</div>}
+      {s.problems.conflicts && <div class="line badc" role="alert">{s.problems.conflicts}</div>}
+      {(s.conflicts?.length ?? 0) > 0 && (
+        <Sec title="Conflicts">{s.conflicts!.map(c => <ConflictPanel key={c.id} c={c} vm={vm} compact />)}</Sec>
+      )}
       <Sec>
         <Table
           cols={[{ h: 'Project' }, { h: 'Repos', cls: 'x m' }, { h: 'SDKs', cls: 'x m' }, { h: 'MCP', cls: 'x m' }, { h: na(s, 'project-on') ? '' : `On ${vm.name}`, cls: 'e' }]}
           rows={s.projects.map(p => [
-            <>{p.name}{p.conflict && <> <Tag>an agent is resolving this</Tag></>}</>, p.repos.length, Object.entries(p.sdks).map(e => e.join(' ')).join(', ') || '–', p.mcp.length || '–',
+            <>{p.name}{p.conflict && <> <Tag warn>{conflictWord(s.conflicts?.find(c => c.profile === p.name))}</Tag></>}</>, p.repos.length, Object.entries(p.sdks).map(e => e.join(' ')).join(', ') || '–', p.mcp.length || '–',
             na(s, 'project-on') ? '' : <span onClick={e => e.stopPropagation()}><Switch on={vm.projectsOn.includes(p.name)} onChange={on => be.setProjectOn(vm.id, p.name, on)} label={`${p.name} on ${vm.name}`} /></span>,
           ])}
           onRow={i => go({ page: 'project', arg: s.projects[i].name })}
         />
       </Sec>
-      <UpstreamRepos u={s.upstream ?? null} />
+      <UpstreamRepos u={s.upstream ?? null} vm={vm} />
     </Page>
   );
 }
@@ -180,7 +213,7 @@ function freeName(base: string, existing: Set<string>): string {
 }
 
 /** Remote upstream config repos (design 9.7): add/remove git URLs, import profiles, and check for updates. */
-function UpstreamRepos({ u }: { u: Upstream | null }) {
+function UpstreamRepos({ u, vm }: { u: Upstream | null; vm: Vm }) {
   const { s, be } = useApp();
   const [adding, setAdding] = useState(false);
   const [url, setUrl] = useState('');
@@ -236,6 +269,26 @@ function UpstreamRepos({ u }: { u: Upstream | null }) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setLoadingId(null);
+    }
+  };
+
+  // Publishing this account's versions upstream: one commit, never forced; what came of it shows under the repository.
+  const [pushing, setPushing] = useState<string | null>(null);
+  const [pushed, setPushed] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const push = async (id: string) => {
+    if (pushing) return;
+    setPushing(id);
+    try {
+      const r = await be.pushUpstream(id);
+      const left = r.results.filter(x => x.state !== 'pushed' && x.state !== 'up-to-date');
+      const done = r.results.filter(x => x.state === 'pushed').map(x => x.profile);
+      const text = (r.commit ? `Pushed ${done.join(', ')} to ${r.branch} (${r.commit.slice(0, 8)})` : 'Nothing to push; upstream has these versions')
+        + (left.length ? `. Left out: ${left.map(x => `${x.profile} (${x.message ?? x.state})`).join(', ')}` : '');
+      setPushed(p => ({ ...p, [id]: { ok: left.length === 0, text } }));
+    } catch (e) {
+      setPushed(p => ({ ...p, [id]: { ok: false, text: e instanceof Error ? e.message : String(e) } }));
+    } finally {
+      setPushing(null);
     }
   };
 
@@ -364,9 +417,21 @@ function UpstreamRepos({ u }: { u: Upstream | null }) {
             <Row l={<span class="upurl"><code title={r.url}>{r.url}</code>{r.ref && <Tag>{r.ref}</Tag>}</span>}>
               <span class="d">{r.files.length} {r.files.length === 1 ? 'profile' : 'profiles'}{u?.when ? ` · ${u.when}` : ''}</span>
               <Btn sm icon="save" onClick={() => void openImport(r.id)} disabled={loadingId === r.id}>{loadingId === r.id ? 'Fetching…' : 'Import'}</Btn>
+              {r.files.length > 0 && <Confirm label={pushing === r.id ? 'Pushing…' : 'Push'} danger={false} disabled={pushing !== null}
+                verb={`Push ${r.files.length} ${r.files.length === 1 ? 'profile' : 'profiles'} to ${r.ref ?? 'its default branch'}`} onYes={() => void push(r.id)} />}
               <Confirm label="Remove" verb="Remove" onYes={() => void removeRepo(r.id)} />
             </Row>
             {issue && <div class="line"><span class="badc">{issue}</span></div>}
+            {r.files.filter(f => f.state === 'conflict' || f.state === 'waiting').map(f => {
+              const c = s.conflicts?.find(x => x.profile === f.profile);
+              return (
+                <div key={f.profile} class="upfile">
+                  <div class="line"><code>{f.path ?? f.profile}</code><Tag warn>{f.state}</Tag>{!c && <span class="d">{f.message ?? UPSTREAM_SAYS[f.state]}</span>}</div>
+                  {c && <ConflictPanel c={c} vm={vm} compact />}
+                </div>
+              );
+            })}
+            {pushed[r.id] && <div class="line" role="status"><span class={pushed[r.id].ok ? 'okc' : 'badc'}>{pushed[r.id].text}</span></div>}
           </div>
         );
       })}
@@ -376,12 +441,102 @@ function UpstreamRepos({ u }: { u: Upstream | null }) {
 
 function ProjHead({ p, vm, cur }: { p: Profile; vm: Vm; cur: 'project' | 'file' }) {
   const { s, be, go } = useApp();
+  const users = s.vms.filter(v => v.projectsOn.includes(p.name)).map(v => v.name);
+  const del = <Confirm key={`delete-${p.name}`} label="Delete" icon="trash" verb={users.length ? `Delete; ${users.join(', ')} keep${users.length === 1 ? 's' : ''} what it installed` : `Delete ${p.name}`}
+    onYes={() => { be.deleteProfile(p.name); go({ page: 'projects' }); }} />;
   return (
     <>
-      <Head title={p.name} back={() => go({ page: 'projects' })} acts={na(s, 'project-on') ? undefined : <><span class="d">On {vm.name}</span><Switch on={vm.projectsOn.includes(p.name)} onChange={on => be.setProjectOn(vm.id, p.name, on)} label={`${p.name} on ${vm.name}`} /></>} />
-      {p.conflict && <div class="line"><Tag>an agent is resolving this</Tag></div>}
+      <Head title={p.name} back={() => go({ page: 'projects' })} acts={<>{!na(s, 'project-on') && <><span class="d">On {vm.name}</span><Switch on={vm.projectsOn.includes(p.name)} onChange={on => be.setProjectOn(vm.id, p.name, on)} label={`${p.name} on ${vm.name}`} /></>}{del}</>} />
+      {s.conflicts?.filter(c => c.profile === p.name).map(c => <ConflictPanel key={c.id} c={c} vm={vm} />)}
+      {p.conflict && !s.conflicts?.some(c => c.profile === p.name) && <div class="line"><Tag warn>in conflict</Tag></div>}
       <Tabs items={[['project', 'Overview'], ['file', 'File']]} value={cur} onChange={t => go({ page: t, arg: p.name })} />
     </>
+  );
+}
+
+/** How a conflict stands in a list: what the agent on it is doing, else that it waits. */
+function conflictWord(c: ProfileConflict | undefined): string {
+  if (c?.dispatch?.state === 'running') return `resolving in ${c.dispatch.vm}`;
+  if (c?.dispatch?.state === 'failed') return 'conflict: the agent did not resolve it';
+  return 'conflict';
+}
+
+/**
+ * An open profile conflict: the fields in conflict, local, remote and the automatic merge side by side, and its
+ * resolution: by the agent of a running VM (this VM by default; another can be picked), or by hand: keep local, take
+ * remote, or edit the merge.
+ */
+function ConflictPanel({ c, vm, compact }: { c: ProfileConflict; vm?: Vm; compact?: boolean }) {
+  const { s, be, toast } = useApp();
+  const [open, setOpen] = useState(!compact);
+  const [edit, setEdit] = useState<string | null>(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const vms = s.vms.filter(v => running(v));
+  const [pick, setPick] = useState<string | null>(vm && running(vm) ? vm.id : null);
+  const d = c.dispatch;
+  const resolving = d?.state === 'running';
+  const resolve = (profile: Record<string, unknown> | null) => {
+    if (busy) return;
+    setBusy(true);
+    void be.resolveConflict(c.id, profile).then(r => {
+      setBusy(false);
+      if (r.ok) { setEdit(null); setErr(''); toast(r.text); } else setErr(r.text);
+    });
+  };
+  const submit = () => {
+    if (edit === null) return;
+    let o: unknown;
+    try { o = JSON.parse(edit); } catch (e) { setErr(`Not valid JSON: ${(e as Error).message}`); return; }
+    const bad = profileError(o);
+    if (bad) { setErr(bad); return; }
+    if ((o as { name?: unknown }).name !== c.profile) { setErr(`The name stays ${c.profile}`); return; }
+    resolve(o as Record<string, unknown>);
+  };
+  const json = (v: Record<string, unknown> | null) => (v ? JSON.stringify(v, null, 2) : 'null');
+  return (
+    <div class="conflict" role="group" aria-label={`Conflict in ${c.profile}`}>
+      <div class="line">
+        <b>{c.profile}</b><span class="d">conflict in</span>{c.fields.map(f => <Tag warn>{f}</Tag>)}
+        <span class="grow" />
+        <Btn sm onClick={() => setOpen(!open)}>{open ? 'Hide sides' : 'Show sides'}</Btn>
+      </div>
+      {d && (
+        <div class="line" role="status">
+          {d.state === 'running' ? <><Dot s="busy" /><span>Resolving in {d.vm}…</span></>
+            : d.state === 'resolved' ? <span class="okc">{d.message ?? `Resolved in ${d.vm}`}</span>
+            : d.state === 'failed' ? <span class="badc">{d.message ?? `The agent in ${d.vm} did not resolve it`}</span>
+            : <span class="d">{d.message ?? `An agent in ${d.vm} works on it`}</span>}
+        </div>
+      )}
+      {open && (
+        <div class="sides">
+          <div><div class="side-h">Local{c.ours === null && <span class="d"> (deleted)</span>}</div><JsonView text={json(c.ours)} /></div>
+          <div><div class="side-h">Remote{c.theirs === null && <span class="d"> (deleted)</span>}</div><JsonView text={json(c.theirs)} /></div>
+          <div><div class="side-h">Auto-merged</div><JsonView text={json(c.merged)} /></div>
+        </div>
+      )}
+      {err && <div class="blk bad row"><Icon n="x" /><span>{err}</span></div>}
+      {edit !== null ? (
+        <>
+          <textarea class="code edit" spellcheck={false} aria-label={`Resolved ${c.profile} JSON`} value={edit} onInput={e => setEdit(e.currentTarget.value)}
+            rows={Math.max(10, edit.split('\n').length + 1)} />
+          <div class="line"><span class="grow" /><Btn sm onClick={() => { setEdit(null); setErr(''); }}>Cancel</Btn><Btn sm kind="pri" disabled={busy} onClick={submit}>Resolve</Btn></div>
+        </>
+      ) : (
+        <div class="line wrap">
+          {vms.length > 1 && <Select value={pick} opts={vms.map(v => ({ value: v.id, label: v.name }))} onChange={setPick} label="VM to resolve in" none="Any running VM" />}
+          <Btn sm icon="fix" disabled={resolving || vms.length === 0} title={vms.length === 0 ? 'No VM is running' : undefined}
+            onClick={() => be.dispatchConflict(c.id, pick ?? undefined)}>
+            {resolving ? `Resolving in ${d!.vm}…` : d?.state === 'failed' ? 'Retry with agent' : 'Resolve with agent'}
+          </Btn>
+          {/* A side that deleted the profile resolves the conflict in favour of the deletion. */}
+          <Btn sm disabled={busy || resolving} onClick={() => resolve(c.ours)}>{c.ours ? 'Keep local' : 'Keep local (delete)'}</Btn>
+          <Btn sm disabled={busy || resolving} onClick={() => resolve(c.theirs)}>{c.theirs ? 'Take remote' : 'Take remote (delete)'}</Btn>
+          <Btn sm icon="edit" disabled={busy || resolving} onClick={() => { setErr(''); setEdit(json(c.merged ?? c.ours ?? c.theirs ?? { name: c.profile })); }}>Edit &amp; resolve</Btn>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -497,7 +652,8 @@ export function Connections({ vm }: { vm: Vm }) {
         {vm.link?.sshConfig === 'failed' && <div class="line badc">The alias could not be written to the SSH config</div>}
       </Sec>
       <Sec title="Sharing">
-        <Row l={<>VS Code web <span class="d m">:8000</span></>}>{na(s, 'sharing') ? <span class="d">Not available yet</span> : <Switch on={vm.sharing.vscodeWeb} onChange={v => be.setSharing(vm.id, 'vscodeWeb', v)} label="VS Code web" />}</Row>
+        <Row l={<>VS Code web <span class="d m">:{vm.vscodeWebLive?.port ?? 8000}</span></>}>{na(s, 'sharing') ? <span class="d">Not available yet</span> : <Switch on={vm.sharing.vscodeWeb} onChange={v => be.setSharing(vm.id, 'vscodeWeb', v)} label="VS Code web" />}</Row>
+        {vm.vscodeWebLive && !vm.vscodeWebLive.applied && <div class="line d">{vscodeWebPending(vm.vscodeWebLive.problem)}</div>}
         <Row l={<>SMB share {vm.link?.share && <span class="d m">{vm.link.share}</span>}</>}>{can && !can.share ? off : <Switch on={vm.sharing.smb} onChange={v => be.setSharing(vm.id, 'smb', v)} label="SMB share" />}</Row>
         <Row l="Microphone">{can && !can.mic ? off : <Switch on={vm.sharing.mic} onChange={v => be.setSharing(vm.id, 'mic', v)} label="Microphone" />}</Row>
       </Sec>
@@ -511,7 +667,10 @@ export function Backups({ vm }: { vm: Vm }) {
   const { s, be } = useApp();
   return (
     <Page>
-      <Head title="Backups" back={useBack()} acts={<Btn sm icon="plus" onClick={() => be.backupNow(vm.id)}>Back up now</Btn>} />
+      <Head title="Backups" back={useBack()} acts={<>
+        <Confirm label="Restore from file" danger={false} sm disabled={na(s, 'restore')} onYes={() => be.restoreBackupFile(vm.id)} />{' '}
+        <Btn sm icon="plus" onClick={() => be.backupNow(vm.id)}>Back up now</Btn>
+      </>} />
       <Sec title="Schedule">
         <Row l="Every"><Seg label="Every" opts={withValue([6, 12, 24], vm.backupSchedule.everyH)} labels={{ [vm.backupSchedule.everyH]: `${vm.backupSchedule.everyH} h`, 6: '6 h', 12: '12 h', 24: '24 h' }} value={vm.backupSchedule.everyH} onChange={v => be.setBackupSchedule(vm.id, { everyH: v })} /></Row>
         <Row l="Keep"><Seg label="Keep" opts={withValue([5, 10, 20], vm.backupSchedule.keep)} value={vm.backupSchedule.keep} onChange={v => be.setBackupSchedule(vm.id, { keep: v })} /></Row>
@@ -521,6 +680,7 @@ export function Backups({ vm }: { vm: Vm }) {
         <Table cols={[{ h: 'When' }, { h: 'Kind', cls: 'x' }, { h: 'Size', cls: 'x m' }, { h: 'Files', cls: 'x m' }, { h: '', cls: 'e' }]}
           rows={vm.backups.map(b => [<>{b.at}{b.protected && <> <Tag>protected</Tag></>}</>, b.kind, b.size, b.files === null ? '–' : b.files.toLocaleString('en-US'), <>
             <button type="button" class={`lk ${b.pinned ? 'on' : ''}`} aria-pressed={b.pinned} title="Protect" aria-label="Protect" onClick={() => be.pinBackup(vm.id, b.id, !b.pinned)}><Icon n="lock" /></button>{' '}
+            <Btn sm icon="save" title="Save to this PC" onClick={() => be.saveBackupFile(vm.id, b.id)}>Save</Btn>{' '}
             <Confirm key={`restore-${b.id}`} label="Restore" danger={false} disabled={na(s, 'restore')} onYes={() => be.restoreBackup(vm.id, b.id)} />{' '}
             <Confirm key={`delete-${b.id}`} label="Delete" icon="trash" verb={b.protected ? 'Delete protected' : 'Delete'} onYes={() => be.deleteBackup(vm.id, b.id)} />
           </>])} />
@@ -560,8 +720,11 @@ export function Settings({ vm }: { vm: Vm }) {
             </div>
           )}
           {na(s, 'vm-boot') ? null : <>
-          <Row l="Checkpoints"><Switch on={st.hw.checkpoints} onChange={v => save({ hw: { checkpoints: v } })} label="Checkpoints" /></Row>
-          <Row l="Start with host"><Switch on={st.hw.startWithHost} onChange={v => save({ hw: { startWithHost: v } })} label="Start with host" /></Row>
+          <Row l="Checkpoints">{vm.checkpointsSupported === false
+            ? <span class="d">Not on this host</span>
+            : <Switch on={st.hw.checkpoints} onChange={v => save({ hw: { checkpoints: v } })} label="Checkpoints" disabled={vm.checkpointsSupported === undefined} />}</Row>
+          {/* The host starts a VM with itself when the VM's idle policy keeps it running; it is not switched here. */}
+          <Row l="Start with host"><span class="d" title="Follows the idle policy below">{st.hw.startWithHost ? 'Yes' : 'No'}, by the idle policy</span></Row>
           </>}
           {na(s, 'vm-services') ? null : <SwapSize value={st.swap.sizeGb} tag={tag('swap')} onSave={v => save({ swap: { sizeGb: v } })} />}
         </Sec>
@@ -571,18 +734,29 @@ export function Settings({ vm }: { vm: Vm }) {
           </Sec>
         )}
         <Sec title="Disk and system" right={tag('disk')}>
-          {na(s, 'vm-disk') ? <NotYet /> : <><Row l={<>Disk <span class="d">GB</span></>}><Seg label="Disk" opts={[60, 120, 240] as const} value={st.disk.diskGb as 120} onChange={v => save({ disk: { diskGb: v } })} /></Row>
-          <Row l="Ubuntu"><Seg label="Ubuntu" opts={['22.04', '24.04'] as const} value={st.disk.ubuntu as '24.04'} onChange={v => save({ disk: { ubuntu: v } })} /></Row></>}
+          {na(s, 'vm-disk') ? <NotYet /> : <><DiskSize vm={vm} onSave={diskGb => save({ disk: { diskGb } })} />
+          <Row l="Ubuntu"><span class="d">{st.disk.ubuntu || '24.04'} LTS, set by the host</span></Row></>}
         </Sec>
         <Sec title="When idle">
           <Row l={<>After <span class="d">min</span></>}><Seg label="Idle after" opts={withValue([15, 30, 60], st.idle.afterMin)} value={st.idle.afterMin} onChange={v => save({ idle: { afterMin: v } })} /></Row>
           <Row l="Then"><Seg label="Then" opts={['save', 'shutdown', 'never'] as const} labels={{ save: 'Save', shutdown: 'Shut down', never: 'Never' }} value={st.idle.then} onChange={v => save({ idle: { then: v } })} /></Row>
         </Sec>
+        <DeleteOwnVm vm={vm} />
       </>
     ),
     svc: () => na(s, 'vm-services') ? <Sec title="Services"><NotYet /></Sec> : (
       <Sec title="Services" right={tag('services')}>
-        <Row l={<>T3 Code web <span class="d m">:5178</span></>}><Switch on={st.services.t3Web} onChange={v => svc('t3Web', v)} label="T3 Code web" /></Row>
+        <Row l="T3 Code"><Switch on={st.services.t3Code} onChange={v => svc('t3Code', v)} label="T3 Code" /></Row>
+        <Row l={<>T3 Code web over HTTPS <span class="d m">:5178</span></>}>
+          <Switch on={st.services.t3Web} disabled={!st.services.t3Code} title={st.services.t3Code ? undefined : 'Runs only while T3 Code is on'} onChange={v => svc('t3Web', v)} label="T3 Code web over HTTPS" />
+        </Row>
+        <Row l="T3 Code channel">
+          <Seg label="T3 Code channel" opts={['stable', 'nightly'] as const} labels={{ stable: 'Stable', nightly: 'Nightly' }} value={st.services.t3Channel} onChange={v => svc('t3Channel', v)} />
+        </Row>
+        <Row l="Construct's T3 Code build"><Switch on={st.services.t3Patched} onChange={v => svc('t3Patched', v)} label="Construct's T3 Code build" title="Construct integration, voice input and OpenCode monitoring" /></Row>
+        <Row l="Approve tool requests by itself">
+          <Switch on={st.services.t3AutoApprove} disabled={!st.services.t3Patched} title={st.services.t3Patched ? 'Questions and sign-ins still ask' : 'Needs Construct\'s T3 Code build'} onChange={v => svc('t3AutoApprove', v)} label="Approve tool requests by itself" />
+        </Row>
         <Row l="T3 Code on another machine">
           <Btn sm icon="copy" onClick={() => be.t3Link(vm.id).then(url => { copy(url); toast('Pairing link copied; it works once, for ten minutes'); },
             (e: unknown) => toast(e instanceof Error ? e.message : 'No pairing link'))}>Copy link</Btn>
@@ -593,7 +767,7 @@ export function Settings({ vm }: { vm: Vm }) {
         <Row l="Microphone"><Switch on={st.services.mic} onChange={v => svc('mic', v)} label="Microphone" /></Row>
         <Row l="Claude Code live streaming"><Switch on={st.services.claudeLive} onChange={v => svc('claudeLive', v)} label="Claude Code live streaming" /></Row>
         <Row l="OpenCode background watcher"><Switch on={st.services.opencodeWatcher} onChange={v => svc('opencodeWatcher', v)} label="OpenCode background watcher" /></Row>
-        <Row l="T3 proxy URL">{na(s, 't3-proxy') ? <span class="d">Not available yet</span> : inp('T3 proxy URL', st.services.t3ProxyUrl, v => svc('t3ProxyUrl', v))}</Row>
+        <Row l={<>T3 Code address via your own proxy <Tag>applies now</Tag></>}>{na(s, 't3-proxy') ? <span class="d">Not available yet</span> : <ProxyUrl value={st.services.t3ProxyUrl} onSave={v => svc('t3ProxyUrl', v)} />}</Row>
       </Sec>
     ),
     id: () => na(s, 'vm-services') ? <Sec title="Git"><NotYet /></Sec> : (
@@ -605,7 +779,7 @@ export function Settings({ vm }: { vm: Vm }) {
         </Sec>
         <Sec title="Login">
           <Row l={<>Password <span class="d m">agent</span></>}>{na(s, 'vm-password') ? <span class="d">Not available yet</span> : <PasswordChange vm={vm} />}</Row>
-          <Row l={<>Chat history in backups <span class="d">days</span></>}>{na(s, 'vm-history') ? <span class="d">Not available yet</span> : <Seg label="Chat history" opts={['30', '90', 'all'] as const} labels={{ all: 'All' }} value={st.identity.historyDays} onChange={v => save({ identity: { historyDays: v } })} />}</Row>
+          <Row l={<>Chat history in backups <span class="d">days</span></>}>{na(s, 'vm-history') ? <span class="d">Not available yet</span> : <Seg label="Chat history" opts={HISTORY.includes(st.identity.historyDays) ? HISTORY : [...HISTORY.slice(0, -1), st.identity.historyDays, 'all']} labels={{ all: 'All' }} value={st.identity.historyDays} onChange={v => save({ identity: { historyDays: v } })} />}</Row>
         </Sec>
       </>
     ),
@@ -643,6 +817,49 @@ export function Settings({ vm }: { vm: Vm }) {
   );
 }
 
+/** The T3 Code proxy address: Apply (or Enter) writes what the field holds into the VM, even when it is the stored address
+    (a retry after a write that failed); Clear removes it, also one the VM holds on its own. Red with the rule in its tooltip
+    while it is not an http(s) origin. */
+function ProxyUrl({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+  const [typed, setTyped] = useState<string | null>(null);
+  const send = proxySubmission(typed, value);
+  const bad = send === null;
+  const dirty = typed !== null && send !== value;
+  const apply = (v: string | null) => { if (v === null) return; setTyped(null); onSave(v); };
+  return (
+    <span class="acts one">
+      <input class={`in m ${bad ? 'bad' : ''}`} aria-label="T3 Code address via your own proxy" aria-invalid={bad} placeholder="https://t3.example.net:8443"
+        title={PROXY_URL_ERROR} value={typed ?? value} onInput={e => setTyped(e.currentTarget.value)} onKeyDown={e => { if (e.key === 'Enter') apply(send); if (e.key === 'Escape') setTyped(null); }} />
+      <Btn sm kind={dirty ? 'pri' : undefined} disabled={bad} title="Writes it into the running VM now" onClick={() => apply(send)}>Apply</Btn>
+      <Btn sm title="Removes the address, also one the VM holds on its own" onClick={() => apply('')}>Clear</Btn>
+    </span>
+  );
+}
+
+/** Deleting the user's own VM, in place: with child VMs they are named and the VM's name is typed. */
+function DeleteOwnVm({ vm }: { vm: Vm }) {
+  const { be, go } = useApp();
+  const [asking, setAsking] = useState(false);
+  const [typed, setTyped] = useState('');
+  const yes = () => { be.deleteVm(vm.id); go({ page: 'home' }); };
+  const kids = vm.children.map(c => c.name);
+  return (
+    <Sec title="Delete">
+      <Row l={<>Delete {vm.name} <span class="d">with everything on it</span></>}>
+        {!kids.length ? <Confirm label="Delete VM" icon="trash" verb={`Delete ${vm.name}`} onYes={yes} />
+          : !asking ? <Btn sm icon="trash" onClick={() => setAsking(true)}>Delete VM</Btn>
+            : (
+              <span class="confirm col">
+                <span class="d">Its child VMs go too: {kids.join(', ')}</span>
+                <Field value={typed} onInput={setTyped} label={`Type ${vm.name}`} placeholder={vm.name} mono />
+                <span class="confirm"><Btn sm onClick={() => { setAsking(false); setTyped(''); }}>Cancel</Btn><Btn sm kind="red" disabled={typed !== vm.name} onClick={yes}>Delete all</Btn></span>
+              </span>
+            )}
+      </Row>
+    </Sec>
+  );
+}
+
 /** A text setting that saves when it loses focus or on Enter. */
 function BlurField({ label, value, onSave }: { label: string; value: string; onSave: (v: string) => void }) {
   const [v, setV] = useState(value);
@@ -653,6 +870,44 @@ function BlurField({ label, value, onSave }: { label: string; value: string; onS
 /** The swap file size, saved on blur or Enter. It shows the stored value unless something was typed, so only a
     typed value is ever saved, also one equal to the shown `auto` that is only the default; the field turns red while
     the typed value is not one the guest takes. What it takes is in the field's tooltip (finding 25). */
+const HISTORY = ['30', '90', 'all'];
+
+/** Why a VS Code web switch has not reached the VM yet. */
+function vscodeWebPending(problem: string | null): string {
+  if (problem === 'vm-not-running') return 'Saved; it starts with the VM.';
+  if (problem === 'not-installed') return 'Saved; installed at the next reprovision.';
+  return 'Saved; the VM did not take it now, it applies at its next start.';
+}
+
+/** The disk size the next reinstall builds, within what the host allows; a disk is never resized in place. */
+function DiskSize({ vm, onSave }: { vm: Vm; onSave: (gb: number) => void }) {
+  const d = vm.diskSize;
+  const [typed, setTyped] = useState<string | null>(null);
+  const [bad, setBad] = useState(false);
+  const value = d?.desiredGb ?? vm.settings.disk.diskGb;
+  const commit = () => {
+    if (typed === null) return;
+    const n = Number(typed.trim());
+    const ok = Number.isInteger(n) && n >= (d?.minGb ?? 8) && n <= (d?.maxGb ?? 8192);
+    setBad(!ok);
+    if (!ok) return;
+    setTyped(null);
+    if (n !== value) onSave(n);
+  };
+  return (
+    <>
+      <Row l={<>Disk <span class="d">GB</span></>}>
+        <input class={`in m short ${bad ? 'bad' : ''}`} aria-label="Disk" aria-invalid={bad} inputMode="numeric"
+          title={d ? `${d.minGb} to ${d.maxGb} GB on this host` : undefined} value={typed ?? String(value)}
+          onInput={e => setTyped(e.currentTarget.value)} onBlur={commit} onKeyDown={e => { if (e.key === 'Enter') commit(); }} />
+        {d && <span class="d"> of up to {d.maxGb}</span>}
+      </Row>
+      {bad && d && <div class="line badc">Between {d.minGb} and {d.maxGb} GB on this host</div>}
+      {d?.pending && <div class="line d">Now {d.currentGb} GB; the next reinstall builds {d.desiredGb} GB</div>}
+    </>
+  );
+}
+
 function SwapSize({ value, tag, onSave }: { value: string; tag: preact.JSX.Element; onSave: (v: string) => void }) {
   const [typed, setTyped] = useState<string | null>(null);
   const [bad, setBad] = useState(false);

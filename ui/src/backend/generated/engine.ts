@@ -276,6 +276,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vms/{name}/boot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["GetVmBoot"];
+        put: operations["SetVmBoot"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vms/{name}/disk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["GetVmDisk"];
+        put: operations["SetVmDisk"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vms/{name}/vscode-web": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["GetVmVsCodeWeb"];
+        put: operations["SetVmVsCodeWeb"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/vms/{name}/memory-floor": {
         parameters: {
             query?: never;
@@ -429,6 +477,54 @@ export interface paths {
         };
         get: operations["DownloadBackup"];
         put: operations["UploadBackup"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vms/{name}/backups/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ImportBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vms/{name}/backups/{id}/import/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["PutImportedBackupKeys"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vms/{name}/backups/{id}/import/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["UploadImportedBackup"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1066,6 +1162,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @description Issues a new VM token; the old one stops working. With `reprovision` the token is not returned: it is rotated only once a provision job that hands it to the VM was admitted (202 with the job), and a refusal (another operation, maintenance, no SSH endpoint) leaves the old token working. */
         post: operations["RotateVmToken"];
         delete: operations["RevokeVmToken"];
         options?: never;
@@ -2076,6 +2173,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vault/scrubs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["GetVaultPendingScrubs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vault/scrubs/{vm}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["ForgetVaultScrubs"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/vault/device": {
         parameters: {
             query?: never;
@@ -2403,6 +2532,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @description The account's profiles with their revisions. With includeDeleted=true the deleted ones too, as tombstones (deleted: true) at the revision of their deletion, so a client can tell a deletion from a profile it has not heard of. */
         get: operations["ListProfiles"];
         put?: never;
         post?: never;
@@ -2445,6 +2575,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/profiles/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Syncs the calling device's account at once, and no other account: reads the projects folders of its running primary VMs on this engine, pushes and pulls the store, writes changed profiles back, and counts the profiles and open conflicts. 409 not-participating when this engine holds no replica of the account; 503 store-unavailable when the account's store could not be reached (the edits read stay queued). */
+        post: operations["SyncProfiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/profile-conflicts": {
         parameters: {
             query?: never;
@@ -2470,6 +2617,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @description Resolves an open conflict with the resolved profile, or with delete: true in favour of the deletion (the profile's tombstone and the closing of the conflict in one batch). Exactly one of profile and delete. */
         post: operations["ResolveProfileConflict"];
         delete?: never;
         options?: never;
@@ -4394,6 +4542,12 @@ export interface components {
             /** Format: int32 */
             maxKeep: number;
         };
+        BackupImportRequest: {
+            backupId: null | string;
+            /** Format: int64 */
+            estimatedBytes: null | number;
+            sha256?: null | string;
+        };
         BackupListResponse: {
             backups: components["schemas"]["BackupSummaryResponse"][];
         };
@@ -5401,9 +5555,16 @@ export interface components {
         PowerRequest: {
             action: null | string;
         };
+        PrimaryBootEndpointsRequest: {
+            automaticCheckpoints: null | boolean;
+        };
         PrimaryCpuEndpointsRequest: {
             /** Format: int32 */
             cpus: number;
+        };
+        PrimaryDiskEndpointsRequest: {
+            /** Format: int32 */
+            diskGb: null | number;
         };
         PrimaryMemoryEndpointsRequest: {
             /** Format: int32 */
@@ -5466,6 +5627,7 @@ export interface components {
         };
         ProfileResolveRequest: {
             profile: null | components["schemas"]["JsonObject"];
+            delete?: null | boolean;
         };
         ProfileResponse: {
             name: string;
@@ -5477,6 +5639,16 @@ export interface components {
             name: string;
             /** Format: int64 */
             revision: number;
+            /** @default false */
+            deleted: boolean;
+        };
+        ProfileSyncResponse: {
+            /** Format: int32 */
+            vms: number;
+            /** Format: int32 */
+            profiles: number;
+            /** Format: int32 */
+            conflicts: number;
         };
         ProfileWriteRequest: {
             profile: null | components["schemas"]["JsonObject"];
@@ -5517,12 +5689,15 @@ export interface components {
             micPassthrough?: null | string;
             openCodeBackgroundWatcher?: null | string;
             swapSizeGb?: null | string;
+            /** Format: int32 */
+            historyRetentionDays?: null | number;
             t3Code?: null | string;
             t3CodeChannel?: null | string;
             t3CodeBuildSource?: null | string;
             t3CodePatched?: null | string;
             t3CodeAutoApprove?: null | string;
             t3CodeHttps?: null | string;
+            t3CodeProxyUrl?: null | string;
             dockerRegistryMirrors?: null | string;
             externalHost?: null | string;
             /** Format: int32 */
@@ -6110,6 +6285,15 @@ export interface components {
             records: boolean;
             unlockedVms: string[];
         };
+        VaultPendingScrubView: {
+            vm: string;
+            /** Format: int32 */
+            count: number;
+            names: string[];
+            /** Format: int64 */
+            since: number;
+            delivered: boolean;
+        };
         VaultPromptFact: {
             label: string;
             value: string;
@@ -6124,6 +6308,9 @@ export interface components {
             revision: number;
             /** Format: int32 */
             applied: number;
+        };
+        VaultScrubsResponse: {
+            vms: components["schemas"]["VaultPendingScrubView"][];
         };
         VirtualizationConfig: {
             nestedDefault: boolean;
@@ -6159,6 +6346,12 @@ export interface components {
             /** Format: date-time */
             readAt: string;
             jobId: string;
+        };
+        VmBootResponse: {
+            checkpointsSupported: boolean;
+            automaticCheckpoints: boolean;
+            startsWithHost: boolean;
+            startWithHostFollows: string;
         };
         VmCpuResponse: {
             /** Format: int32 */
@@ -6210,6 +6403,19 @@ export interface components {
             /** Format: date-time */
             updatedAt: null | string;
             updatedBy: null | string;
+            t3CodeProxyUrlApplied?: null | boolean;
+        };
+        VmDiskResponse: {
+            /** Format: int32 */
+            current: number;
+            /** Format: int32 */
+            desired: number;
+            pending: boolean;
+            /** Format: int32 */
+            minimumGb: number;
+            /** Format: int32 */
+            maximumGb: number;
+            appliesOn: string;
         };
         VmIdentityResponse: {
             vmName: string;
@@ -6236,6 +6442,7 @@ export interface components {
             secrets?: null | components["schemas"]["ProvisionSecretsRequest"];
             backupId?: null | string;
             freshImage?: null | boolean;
+            backupMode?: null | string;
         };
         /**
          * @default primary
@@ -6392,6 +6599,15 @@ export interface components {
         VmTokenKind: "legacy" | "primary";
         VmTokenRequest: {
             kind?: null | string;
+            reprovision?: null | boolean;
+            requestId?: null | string;
+        };
+        VmTokenRotatedResponse: {
+            jobId: string;
+            kind: components["schemas"]["VmTokenKind"];
+            replayed: boolean;
+            /** Format: date-time */
+            issuedAt: string;
         };
         VmUpdateResponse: {
             jobId: null | string;
@@ -6403,6 +6619,15 @@ export interface components {
             availableCommit: null | string;
             appliedCommit: null | string;
             hostUpdate: null | components["schemas"]["HostUpdateOfferResponse"];
+        };
+        VmVsCodeWebResponse: {
+            wanted: boolean;
+            installed: null | boolean;
+            active: null | boolean;
+            applied: null | boolean;
+            problem: null | string;
+            /** Format: int32 */
+            port: number;
         };
         VolumeCapacity: {
             root: string;
@@ -6416,6 +6641,9 @@ export interface components {
             growthReservedBytes: number;
             /** Format: int64 */
             availableBytes: number;
+        };
+        VsCodeWebEndpointsRequest: {
+            on: null | boolean;
         };
         WhoAmIResponse: {
             name: string;
@@ -7461,6 +7689,204 @@ export interface operations {
             };
         };
     };
+    GetVmBoot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmBootResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    SetVmBoot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PrimaryBootEndpointsRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmBootResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    GetVmDisk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmDiskResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    SetVmDisk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PrimaryDiskEndpointsRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmDiskResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    GetVmVsCodeWeb: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmVsCodeWebResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    SetVmVsCodeWeb: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VsCodeWebEndpointsRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmVsCodeWebResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     GetVmMemoryFloor: {
         parameters: {
             query?: never;
@@ -7963,6 +8389,111 @@ export interface operations {
         };
     };
     UploadBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupUploadedResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    ImportBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": null | components["schemas"]["BackupImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupCreatedResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    PutImportedBackupKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    UploadImportedBackup: {
         parameters: {
             query?: never;
             header?: never;
@@ -8607,7 +9138,9 @@ export interface operations {
     };
     SetVmDesiredState: {
         parameters: {
-            query?: never;
+            query?: {
+                applyT3CodeProxyUrl?: boolean;
+            };
             header?: never;
             path: {
                 name: string;
@@ -9581,6 +10114,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VmTokenIssuedResponse"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmTokenRotatedResponse"];
                 };
             };
             /** @description An error, as a Problem document. */
@@ -10982,6 +11524,64 @@ export interface operations {
             };
         };
     };
+    GetVaultPendingScrubs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultScrubsResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    ForgetVaultScrubs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     GetVaultDevice: {
         parameters: {
             query?: never;
@@ -11689,7 +12289,9 @@ export interface operations {
     };
     ListProfiles: {
         parameters: {
-            query?: never;
+            query?: {
+                includeDeleted?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -11837,6 +12439,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpstreamApplyResponse"];
+                };
+            };
+            /** @description An error, as a Problem document. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    SyncProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileSyncResponse"];
                 };
             };
             /** @description An error, as a Problem document. */

@@ -28,7 +28,7 @@ public sealed class FakePlatform : IDevicePlatform, IAgentLauncher, IDisposable
 
     public IToastRaiser? Notifications { get; init; }
 
-    public IAudioCapture? Microphone { get; init; }
+    public IAudioCapture? Microphone { get; set; }
 
     public IShareMapper? Shares { get; init; }
 
@@ -49,6 +49,52 @@ public sealed class FakePlatform : IDevicePlatform, IAgentLauncher, IDisposable
     {
         Opened.Enqueue("terminal:" + alias);
         return Task.CompletedTask;
+    }
+
+    /// <summary>The platform has a file manager; the paths it was asked to show go to <see cref="Opened"/> as <c>folder:&lt;path&gt;</c>.</summary>
+    public bool FileManager { get; set; }
+
+    public Task OpenFolderAsync(string path, CancellationToken ct)
+    {
+        if (!FileManager) return Task.FromException(NotAvailable.Feature("Opening the log"));
+        Opened.Enqueue("folder:" + path);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// What the save dialog does: null (the default) has none (not available); else it answers the chosen path, or
+    /// null for a cancel. Saved files go to <see cref="Saved"/>.
+    /// </summary>
+    public Func<string, string?>? SaveDialog { get; set; }
+
+    public ConcurrentQueue<(string Name, string Content, string? FilterLabel, string? Extension, string Path)> Saved { get; } = new();
+
+    public Task<SaveFileResult> SaveTextFileAsync(string suggestedName, string content, string? filterLabel, string? extension, CancellationToken ct)
+    {
+        if (SaveDialog is null) return Task.FromException<SaveFileResult>(NotAvailable.Feature("Saving a file"));
+        if (SaveDialog(suggestedName) is not { } path) return Task.FromResult(SaveFileResult.Cancel);
+        Saved.Enqueue((suggestedName, content, filterLabel, extension, path));
+        return Task.FromResult(SaveFileResult.At(path));
+    }
+
+    public Task<string?> PickSavePathAsync(string suggestedName, string? filterLabel, string? extension, CancellationToken ct)
+    {
+        if (SaveDialog is null) return Task.FromException<string?>(NotAvailable.Feature("A save dialog"));
+        Picked.Enqueue(("save:" + suggestedName, filterLabel, extension));
+        return Task.FromResult(SaveDialog(suggestedName));
+    }
+
+    /// <summary>What the open dialog does: null (the default) has none (not available); else it answers the chosen path, or null for a cancel.</summary>
+    public Func<string?>? OpenDialog { get; set; }
+
+    /// <summary>Each save and open dialog shown: <c>save:&lt;suggested name&gt;</c> or <c>open</c>, with its filter.</summary>
+    public ConcurrentQueue<(string Dialog, string? FilterLabel, string? Extension)> Picked { get; } = new();
+
+    public Task<string?> PickOpenPathAsync(string? filterLabel, string? extension, CancellationToken ct)
+    {
+        if (OpenDialog is null) return Task.FromException<string?>(NotAvailable.Feature("An open dialog"));
+        Picked.Enqueue(("open", filterLabel, extension));
+        return Task.FromResult(OpenDialog());
     }
 
     /// <summary>Construct's patched T3 Code desktop app is installed here.</summary>

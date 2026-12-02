@@ -304,7 +304,7 @@ public sealed class ProvisionJob(ISshRunner ssh, ISourceCache sources, IVmApplie
         GuestRun result;
         try
         {
-            result = await RootCommandAsync(context, "restore", BackupScript.Restore(restore.BackupId), ProvisionTimeout, key + "\n");
+            result = await RootCommandAsync(context, "restore", BackupScript.RestoreReportingHostKeys(restore.BackupId), ProvisionTimeout, key + "\n");
         }
         catch (ProvisionStepException ex) when (ex.Code == "secret-missing")
         {
@@ -329,16 +329,22 @@ public sealed class ProvisionJob(ISshRunner ssh, ISourceCache sources, IVmApplie
         // again and the job's own file goes out of use. A backup without host keys (an older one) leaves the
         // new VM's key, which then replaces the stored one. A restore into the running VM that changed its
         // keys makes the stored one wrong: the next connection learns the restored one.
+        // The keys the VM holds now were read in the restore's own session, which the engine had authenticated: they are
+        // pinned as they are. A backup older than a host-key rotation brings back keys the stored pin no longer matches,
+        // so the stored pin is never trusted blindly after a restore. Without that list (an older guest) the rules above apply.
         var hostKeys = BackupScript.HostKeys(result.Lines);
+        var presented = BackupScript.PrintedHostKeys(result.Lines);
         if (restore.KnownHosts is { } stored)
         {
             var back = context.Run.Target with { KnownHostsFile = stored };
-            if (!hostKeys.Replaced && !hostKeys.Kept) await ProvisionTargets.ForgetAsync(back, CancellationToken.None);
+            if (presented.Count > 0) await ProvisionTargets.PinAsync(back, presented, CancellationToken.None);
+            else if (!hostKeys.Replaced && !hostKeys.Kept) await ProvisionTargets.ForgetAsync(back, CancellationToken.None);
             context.Run = context.Run with { Target = back };
         }
         else if (hostKeys.Replaced)
         {
-            await ProvisionTargets.ForgetAsync(context.Run.Target, CancellationToken.None);
+            if (presented.Count > 0) await ProvisionTargets.PinAsync(context.Run.Target, presented, CancellationToken.None);
+            else await ProvisionTargets.ForgetAsync(context.Run.Target, CancellationToken.None);
         }
 
         // A backup made for a reinstall carries that job's recipient in its recipient list, and the

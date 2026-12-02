@@ -23,10 +23,25 @@ public sealed class WasapiAudioCapture : IAudioCapture
             using (device) devices.Add(new(device.ID, device.FriendlyName, device.ID == defaultId));
         return Task.FromResult<IReadOnlyList<AudioDevice>>(devices);
     }
+    // A chosen device that is gone (unplugged, renamed) falls back to the system default rather than failing the passthrough.
+    private static MMDevice Endpoint(MMDeviceEnumerator enumerator, string? deviceId)
+    {
+        if (!string.IsNullOrEmpty(deviceId))
+        {
+            try
+            {
+                var chosen = enumerator.GetDevice(deviceId);
+                if (chosen.DataFlow == DataFlow.Capture && chosen.State == DeviceState.Active) return chosen;
+                chosen.Dispose();
+            }
+            catch (System.Runtime.InteropServices.COMException) { }
+        }
+        return enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
+    }
     public async IAsyncEnumerable<ReadOnlyMemory<byte>> CaptureAsync(string? deviceId, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         using var enumerator = new MMDeviceEnumerator();
-        using var device = string.IsNullOrEmpty(deviceId) ? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console) : enumerator.GetDevice(deviceId);
+        using var device = Endpoint(enumerator, deviceId);
         using var capture = new WasapiCapture(device);
         // Keep the MFT stream open between callbacks. A temporary empty queue must
         // block rather than return zero (which means end-of-stream to the resampler).

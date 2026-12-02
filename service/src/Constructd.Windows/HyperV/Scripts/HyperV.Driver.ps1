@@ -241,6 +241,25 @@ function Set-ConstructVmStartWithHost {
     }
 }
 
+function Get-ConstructVmAutomaticCheckpoints {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Name)
+    [bool](Get-VM -Name $Name -ErrorAction Stop).AutomaticCheckpointsEnabled
+}
+
+function Set-ConstructVmAutomaticCheckpoints {
+    <#
+        Hyper-V's checkpoint at every start of the VM. Hyper-V takes the change in
+        every power state; it is written only when it differs.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][bool]$Enabled)
+    $vm = Get-VM -Name $Name -ErrorAction Stop
+    if ([bool]$vm.AutomaticCheckpointsEnabled -ne $Enabled) {
+        Set-VM -VM $vm -AutomaticCheckpointsEnabled $Enabled -ErrorAction Stop
+    }
+}
+
 function Set-ConstructVmNested {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][bool]$Enabled)

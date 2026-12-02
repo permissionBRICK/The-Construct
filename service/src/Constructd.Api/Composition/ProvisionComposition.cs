@@ -34,6 +34,8 @@ public static class ProvisionComposition
         services.AddSingleton<ISshRunner>(_ => new SystemSshRunner(new ProcessRunner()));
         services.AddSingleton<IProvisionTargets, ProvisionTargets>();
         services.AddSingleton<Constructd.Api.Devices.DeviceSshKeys>();
+        services.AddSingleton<T3ProxyUrlLive>();
+        services.AddSingleton<VsCodeWebLive>();
         services.AddSingleton<Constructd.Api.Devices.AccountBackupKeys>();
         services.AddSingleton<RecoveryMarks>();
         services.AddSingleton<JobDevices>();

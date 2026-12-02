@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { FirstRunRequest, HostProbe, Scheme, ThemeMode, UpgradeStep } from '../../backend/types';
+import type { FirstRunRequest, HostProbe, Microphone, Scheme, ThemeMode, UpgradeStep } from '../../backend/types';
 import { shortVersion, updateDue, updateParts } from '../../model/update';
 import { convertRows } from '../../model/upgrade';
 import { SCHEME_ORDER, SCHEMES } from '../../model/tokens';
 import { AGENTS, agentList, agentSwitches, DEFAULT_AGENTS } from '../../model/settings';
 import { Icon } from '../icons';
-import { Bar, Btn, Confirm, Copyable, Field, Head, KV, Page, Row, Sec, Seg, Switch, Table, Tag } from '../kit';
+import { Bar, Btn, Confirm, Copyable, Field, Head, KV, Page, Row, Sec, Seg, Select, Switch, Table, Tag } from '../kit';
 import { copy, na, useApp } from '../ctx';
 import { EverythingBlock, JobBlock, SignInBlock } from '../blocks';
 import { SignInCell } from './vm';
@@ -45,6 +45,7 @@ export function Construct() {
         </Row>
         {!na(s, 'os-prefs') && (!s.device.can || s.device.can.startWithOs) && <Row l="Start with Windows"><Switch on={s.prefs.startWithOs} onChange={startWithOs => be.setPrefs({ startWithOs })} label="Start with Windows" /></Row>}
         {!na(s, 'notifications') && <Row l="Notifications"><Switch on={s.prefs.notifications} onChange={notifications => be.setPrefs({ notifications })} label="Notifications" /></Row>}
+        {(!s.device.can || s.device.can.mic) && <MicDevice />}
       </Sec>
       <Sec title="This device">
         <KV k="Name">{s.device.name}</KV>
@@ -78,6 +79,18 @@ function SchemeSwatch({ k, on, onPick }: { k: Scheme; on: boolean; onPick: () =>
   );
 }
 
+/** The capture device the microphone passthrough records from (`construct.micDevice`); the system default unless chosen.
+    A chosen device that is gone shows as its id and records from the default until it is back. */
+function MicDevice() {
+  const { s, be } = useApp();
+  const [devices, setDevices] = useState<Microphone[] | null>(null);
+  useEffect(() => { let live = true; void be.microphones().then(d => { if (live) setDevices(d); }, () => { if (live) setDevices([]); }); return () => { live = false; }; }, [be]);
+  const chosen = s.prefs.micDevice ?? null;
+  const opts = (devices ?? []).map(d => ({ value: d.id, label: d.isDefault ? `${d.name} (default)` : d.name }));
+  if (chosen && !opts.some(o => o.value === chosen)) opts.push({ value: chosen, label: devices ? 'A device not connected now' : 'Reading…' });
+  return <Row l="Microphone"><Select label="Microphone" value={chosen} none="System default" opts={opts} onChange={micDevice => be.setPrefs({ micDevice })} /></Row>;
+}
+
 /** The recovery code shown in place for a minute, with copy. Where the backend cannot show the code again
     (`code-reveal`), the button makes a new one after a confirm in place; the old one stops working. */
 function Reveal() {
@@ -98,6 +111,8 @@ function Reveal() {
       <code class="m">{code.join(' ')}</code>
       <span class="d m">{left}s</span>
       <Btn sm icon="copy" title="Copy" onClick={() => { copy(code.join(' ')); toast('Copied'); }} />
+      <Btn sm icon="save" title="Save as a file" onClick={() => be.exportRecoveryCode('file', code)} disabled={na(s, 'export-code')} />
+      <Btn sm icon="print" title="Print" onClick={() => be.exportRecoveryCode('print', code)} disabled={na(s, 'export-code')} />
       <Btn sm onClick={() => setCode(null)}>Hide</Btn>
     </span>
   );
@@ -105,7 +120,7 @@ function Reveal() {
 
 /** A host's certificate fingerprint as the agent read it, to compare with the one its admin sees, before the
     host is added. */
-function PinConfirm({ probe, onYes, onNo }: { probe: HostProbe; onYes: () => void; onNo: () => void }) {
+export function PinConfirm({ probe, onYes, onNo }: { probe: HostProbe; onYes: () => void; onNo: () => void }) {
   return (
     <div class="blk pin" role="group" aria-label="Host fingerprint">
       <div class="bh"><Icon n="shield" /><b class="m">{probe.url}</b></div>
@@ -116,7 +131,7 @@ function PinConfirm({ probe, onYes, onNo }: { probe: HostProbe; onYes: () => voi
 }
 
 /** Probing a host and holding what it presented until the user confirms it; a new address starts over. */
-function usePin() {
+export function usePin() {
   const { be } = useApp();
   const [probe, setProbe] = useState<HostProbe | null>(null);
   const [busy, setBusy] = useState(false);
@@ -306,8 +321,8 @@ export function Upgrade() {
         <div class="codebox">{code.map(c => <span>{c}</span>)}</div>
         <div class="three">
           <Btn icon="copy" onClick={() => { copy(code.join('-')); toast('Copied'); }}>Copy</Btn>
-          <Btn icon="save" onClick={() => be.exportRecoveryCode('file')} disabled={na(s, 'export-code')}>Save</Btn>
-          <Btn icon="print" onClick={() => be.exportRecoveryCode('print')} disabled={na(s, 'export-code')}>Print</Btn>
+          <Btn icon="save" onClick={() => be.exportRecoveryCode('file', code)} disabled={na(s, 'export-code')}>Save</Btn>
+          <Btn icon="print" onClick={() => be.exportRecoveryCode('print', code)} disabled={na(s, 'export-code')}>Print</Btn>
         </div>
         <label class="bf check"><input type="checkbox" checked={stored} onChange={e => setStored(e.currentTarget.checked)} /><span>I stored it</span></label>
         {problem}
@@ -381,8 +396,8 @@ export function FirstRun() {
       {f.account && <KV k="Account"><span class="m sel">{f.account}</span></KV>}
       <div class="three">
         <Btn icon="copy" onClick={() => { copy(f.code!.join('-')); toast('Copied'); }}>Copy</Btn>
-        <Btn icon="save" onClick={() => be.exportRecoveryCode('file')} disabled={na(s, 'export-code')}>Save</Btn>
-        <Btn icon="print" onClick={() => be.exportRecoveryCode('print')} disabled={na(s, 'export-code')}>Print</Btn>
+        <Btn icon="save" onClick={() => be.exportRecoveryCode('file', f.code!, f.account)} disabled={na(s, 'export-code')}>Save</Btn>
+        <Btn icon="print" onClick={() => be.exportRecoveryCode('print', f.code!, f.account)} disabled={na(s, 'export-code')}>Print</Btn>
       </div>
       <label class="bf check"><input type="checkbox" checked={stored} onChange={e => setStored(e.currentTarget.checked)} /><span>I stored it</span></label>
       {f.problem && <div class="line badc" role="alert">{f.problem}</div>}

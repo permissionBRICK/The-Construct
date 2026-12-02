@@ -25,8 +25,9 @@ namespace Construct.Agent.Http;
 public sealed class AgentHost : IAsyncDisposable
 {
     private AgentHost(WebApplication app, DeviceAgent agent, AgentOptions options, string token, DeviceServices device, Upgrade.UpgradeService upgrade,
-        Engines.LocalEngineSetup engineSetup, Upstream.UpstreamSync upstream)
+        Engines.LocalEngineSetup engineSetup, Upstream.UpstreamSync upstream, Profiles.AgentProfileSync profiles)
     {
+        Profiles = profiles;
         Upstream = upstream;
         Upgrade = upgrade;
         EngineSetup = engineSetup;
@@ -42,6 +43,12 @@ public sealed class AgentHost : IAsyncDisposable
 
     /// <summary>Upstream config repos (9.7): fetched on a schedule and on demand, merged by the store's engine.</summary>
     public Upstream.UpstreamSync Upstream { get; }
+
+    /// <summary>
+    /// Profile sync this device drives (the Sync button, VMs on engines outside the account's store) and agents in VMs
+    /// resolving profile conflicts.
+    /// </summary>
+    public Profiles.AgentProfileSync Profiles { get; }
 
     /// <summary>Setting up the engine on this PC (5.3): the first run's and the upgrade's engine step.</summary>
     public Engines.LocalEngineSetup EngineSetup { get; }
@@ -106,7 +113,15 @@ public sealed class AgentHost : IAsyncDisposable
         // A shared host that moved to the new stack through Update: this device connects there as the converter would (R5).
         services.Everything.Connect = upgrade.ConnectHostAsync;
         var upstream = new Upstream.UpstreamSync(agent, new AgentEngines(agent), options.DataDirectory, options.Time);
-        var host = new AgentHost(app, agent, options, token, services, upgrade, engineSetup, upstream);
+        var profiles = new Profiles.AgentProfileSync(new AgentEngines(agent),
+            () => services.Links.Connections().Where(c => c.State == "running" && c.Linked).Select(c => new Profiles.RunningVm(c.Engine, c.Vm)).ToArray(),
+            services.Links.Transport, options.DataDirectory, options.Time, agent.Events, () => agent.IsRegistered,
+            async ct =>
+            {
+                // Only when repositories are linked: a refresh without any has nothing to fetch.
+                if ((await upstream.ViewAsync(ct).ConfigureAwait(false)).Links.Count > 0) await upstream.RefreshAsync(ct).ConfigureAwait(false);
+            });
+        var host = new AgentHost(app, agent, options, token, services, upgrade, engineSetup, upstream, profiles);
         self = host;
         var startedAt = options.Time.GetUtcNow();
 
@@ -138,6 +153,7 @@ public sealed class AgentHost : IAsyncDisposable
         DeviceRoutes.Map(app.MapGroup("/api").WithTags("device"), services, engineSetup);
         UpgradeRoutes.Map(app.MapGroup("/api").WithTags("upgrade"), upgrade);
         UpstreamRoutes.Map(app.MapGroup("/api").WithTags("upstream"), upstream);
+        ProfileRoutes.Map(app.MapGroup("/api").WithTags("profiles"), profiles);
         return host;
     }
 
@@ -151,6 +167,7 @@ public sealed class AgentHost : IAsyncDisposable
         Device.Start();
         Upgrade.Start();
         Upstream.Start();
+        Profiles.Start();
         Agent.StartTableVaultSync();
         StrayGrants = Task.Run(async () =>
         {
@@ -173,6 +190,7 @@ public sealed class AgentHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        await Profiles.DisposeAsync().ConfigureAwait(false);
         await Upstream.DisposeAsync().ConfigureAwait(false);
         await Device.DisposeAsync().ConfigureAwait(false);
         Upgrade.Dispose();
