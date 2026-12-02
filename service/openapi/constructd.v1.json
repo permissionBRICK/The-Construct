@@ -7724,6 +7724,37 @@
         }
       }
     },
+    "/api/v1/profiles/sync": {
+      "post": {
+        "tags": [
+          "ProfileEndpoints"
+        ],
+        "description": "Syncs the calling device's account at once: reads the projects folders of its running primary VMs on this engine, pushes and pulls the store, writes changed profiles back, and counts the profiles and open conflicts. 409 not-participating when this engine holds no replica of the account.",
+        "operationId": "SyncProfiles",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileSyncResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error, as a Problem document.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/profile-conflicts": {
       "get": {
         "tags": [
@@ -14544,6 +14575,28 @@
           "revision": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "ProfileSyncResponse": {
+        "required": [
+          "vms",
+          "profiles",
+          "conflicts"
+        ],
+        "type": "object",
+        "properties": {
+          "vms": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "profiles": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "conflicts": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },

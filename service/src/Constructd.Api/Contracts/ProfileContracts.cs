@@ -59,3 +59,10 @@ public sealed record UpstreamBaseRequest(string? Commit, JsonObject? Content);
 /// profile was deleted here: the file is no longer tracked).
 /// </summary>
 public sealed record UpstreamApplyResponse(string Status, long? Revision, string? ConflictId, IReadOnlyList<string>? Fields);
+
+/// <summary>
+/// <c>POST /profiles/sync</c>: one pass of profile sync run at once for the calling device's account, after the
+/// projects folders of its running primary VMs (<c>vms</c>) were read. <c>profiles</c> and <c>conflicts</c> count what
+/// the engine holds afterwards.
+/// </summary>
+public sealed record ProfileSyncResponse(int Vms, int Profiles, int Conflicts);

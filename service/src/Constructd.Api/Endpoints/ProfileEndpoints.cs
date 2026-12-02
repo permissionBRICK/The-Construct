@@ -44,6 +44,9 @@ public static class ProfileEndpoints
         api.MapPost("/profiles/{profile}/upstream", UpstreamFromDeviceAsync)
             .RequireAuthorization(Policies.User).Audited("profile.upstream", "profile").WithName("ApplyUpstreamProfile").Produces<UpstreamApplyResponse>()
             .WithDescription("A device's new version of the file an upstream config repo tracks for this profile (design 9.7): merged with the stored base, written with the new base in one batch, or held as a conflict. A retry of the same operation or commit changes nothing.");
+        api.MapPost("/profiles/sync", SyncFromDeviceAsync)
+            .RequireAuthorization(Policies.User).Audited("profile.sync").WithName("SyncProfiles").Produces<ProfileSyncResponse>()
+            .WithDescription("Syncs the calling device's account at once: reads the projects folders of its running primary VMs on this engine, pushes and pulls the store, writes changed profiles back, and counts the profiles and open conflicts. 409 not-participating when this engine holds no replica of the account.");
         api.MapGet("/profile-conflicts", DeviceConflictsAsync)
             .RequireAuthorization(Policies.User).WithName("ListProfileConflicts").Produces<List<ProfileConflictResponse>>();
         api.MapPost("/profile-conflicts/{id}/resolve", ResolveFromDeviceAsync)
@@ -132,6 +135,14 @@ public static class ProfileEndpoints
     {
         if (Device(http) is not { } device) return DevicesOnly();
         return Answer(await sync.SubmitAsync(device.Account, profile, null, baseRevision, ProfileSync.DeviceOrigin(device.DeviceId), null, ct));
+    }
+
+    private static async Task<IResult> SyncFromDeviceAsync(HttpContext http, ProfileSync sync, CancellationToken ct)
+    {
+        if (Device(http) is not { } device) return DevicesOnly();
+        if (await sync.SyncNowAsync(device.Account, ct) is not { } done)
+            return CodedProblems.Create(409, "not-participating", "No device has granted this engine the record key of this account, or its store is elsewhere.");
+        return TypedResults.Ok(new ProfileSyncResponse(done.Vms, done.Profiles, done.Conflicts));
     }
 
     private static async Task<IResult> DeviceConflictsAsync(HttpContext http, ProfileSync sync, CancellationToken ct)

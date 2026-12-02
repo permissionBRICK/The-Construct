@@ -9,6 +9,7 @@ using Constructd.Api.Jobs;
 using Constructd.Core.Abstractions;
 using Constructd.Core.Configuration;
 using Constructd.Core.Domain;
+using Constructd.Core.Logic;
 using Constructd.Store.Client;
 using Constructd.Store.Records;
 using Constructd.Sync.Participation;
@@ -80,7 +81,7 @@ public sealed class ProfileSync : IDisposable
     private readonly string _directory;
     private readonly bool _inMemory;
 
-    private readonly ConcurrentDictionary<string, EngineReplica> _replicas = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, EngineReplica> _replicas = new(Ownership.NameComparer);
     private readonly ConcurrentDictionary<string, string?> _reads = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _loop = new(1, 1);
     private readonly SemaphoreSlim _folders = new(1, 1);
@@ -141,10 +142,10 @@ public sealed class ProfileSync : IDisposable
     /// granted it <c>D</c>, or when the account's store is elsewhere and not named here (E12): a replica against this
     /// engine's own store would be a second account store.
     /// </summary>
-    public EngineReplica? Replica(string account)
+    public EngineReplica? Replica(string owner)
     {
-        if (_replicas.TryGetValue(account, out var existing)) return existing;
-        if (!_keys.GrantingAccounts(EngineGrants.Records).Contains(account, StringComparer.Ordinal) || !_stores.TakesPart(account)) return null;
+        if (_replicas.TryGetValue(owner, out var existing)) return existing;
+        if (Account(owner) is not { } account) return null;
         lock (_create)
         {
             if (_replicas.TryGetValue(account, out existing)) return existing;
@@ -153,6 +154,14 @@ public sealed class ProfileSync : IDisposable
             return replica;
         }
     }
+
+    /// <summary>
+    /// The account as it granted <c>D</c> here, for a VM owner or user name (user names compare without case, as
+    /// ownership does; <see cref="Constructd.Api.Devices.DeviceSshKeys"/> resolves it the same way). Null when no
+    /// device granted it <c>D</c> or this engine does not take part in its store.
+    /// </summary>
+    public string? Account(string owner) =>
+        _keys.GrantingAccounts(EngineGrants.Records).FirstOrDefault(a => Ownership.SameName(a, owner) && _stores.TakesPart(a));
 
     /// <summary>
     /// Forgets the replica of an account this engine does not take part in, its file included: the keys a device granted
@@ -199,10 +208,26 @@ public sealed class ProfileSync : IDisposable
         finally { _loop.Release(); }
     }
 
+    /// <summary>
+    /// Syncs an account at once (<c>POST /profiles/sync</c>): schedules a read of the projects folder of each of its
+    /// running primary VMs here, runs one pass (after any pass already running: passes never overlap) and counts the
+    /// profiles and open conflicts. Null when this engine holds no replica of the account.
+    /// </summary>
+    public async Task<(int Vms, int Profiles, int Conflicts)?> SyncNowAsync(string owner, CancellationToken ct)
+    {
+        if (Replica(owner) is not { } replica) return null;
+        var vms = (await RunningVmsAsync(owner, ct)).Where(v => v.Kind == VmKind.Primary).ToList();
+        foreach (var vm in vms) _reads[vm.Name] = null;
+        await SyncAsync(ct);
+        var profiles = (await replica.RecordsAsync(Constructd.Store.Records.RecordKinds.Profile, ct)).Count(r => !r.Deleted);
+        var conflicts = (await replica.ConflictsAsync(ct)).Count;
+        return (vms.Count, profiles, conflicts);
+    }
+
     private async Task SyncAccountAsync(string account, CancellationToken ct)
     {
         var replica = Replica(account)!;
-        var vms = (await _vms.ListAsync(account, ct)).Where(v => v.Owner == account && v.State == VmState.Running && !v.Deleting).ToList();
+        var vms = (await RunningVmsAsync(account, ct)).ToList();
 
         foreach (var vm in vms)
         {
@@ -373,9 +398,9 @@ public sealed class ProfileSync : IDisposable
         if (Replica(account) is not { } replica)
             return new UpstreamOutcome.Refused("not-participating", "No device has granted this engine the record key of this account yet.");
         var users = new List<string>();
-        foreach (var vm in await _vms.ListAsync(account, ct))
+        foreach (var vm in await _vms.ListAsync(null, ct))
         {
-            if (vm.Owner == account && (await _desired.GetDesiredAsync(vm.Name, ct))?.Desired.Projects.Contains(name, StringComparer.Ordinal) == true)
+            if (Ownership.SameName(vm.Owner, account) && (await _desired.GetDesiredAsync(vm.Name, ct))?.Desired.Projects.Contains(name, StringComparer.Ordinal) == true)
                 users.Add(VmOrigin(vm.Name));
         }
 
@@ -411,7 +436,28 @@ public sealed class ProfileSync : IDisposable
         return await ConflictsForAsync(replica, vm, ct);
     }
 
+    /// <summary>
+    /// The open conflicts for a VM's agent to resolve: those its own edits are part of and, for a primary VM, those no
+    /// running primary VM of its owner on this engine is part of (an upstream version against a device edit, an edit
+    /// of a profile no VM here selects, a conflict of VMs on another engine). Without the second kind such a conflict
+    /// would reach no agent at all; a second resolution of the same conflict writes nothing.
+    /// </summary>
     public async Task<IReadOnlyList<ConflictView>> ConflictsForAsync(EngineReplica replica, Vm vm, CancellationToken ct)
+    {
+        var origin = VmOrigin(vm.Name);
+        var conflicts = await replica.ConflictsAsync(ct);
+        if (vm.Kind != VmKind.Primary) return conflicts.Where(c => Origins(c.Value).Contains(origin, StringComparer.Ordinal)).ToList();
+
+        var primaries = (await RunningVmsAsync(vm.Owner, ct)).Where(v => v.Kind == VmKind.Primary).Select(v => VmOrigin(v.Name)).ToHashSet(StringComparer.Ordinal);
+        return conflicts.Where(c =>
+        {
+            var origins = Origins(c.Value).ToList();
+            return origins.Contains(origin, StringComparer.Ordinal) || !origins.Any(primaries.Contains);
+        }).ToList();
+    }
+
+    /// <summary>The open conflicts a VM's own edits are part of: its folder is left alone for those meanwhile.</summary>
+    private async Task<IReadOnlyList<ConflictView>> OwnConflictsAsync(EngineReplica replica, Vm vm, CancellationToken ct)
     {
         var origin = VmOrigin(vm.Name);
         return (await replica.ConflictsAsync(ct)).Where(c => Origins(c.Value).Contains(origin, StringComparer.Ordinal)).ToList();
@@ -535,7 +581,7 @@ public sealed class ProfileSync : IDisposable
             var states = States.Get(vm.Name);
             var selected = (await _desired.GetDesiredAsync(vm.Name, ct))?.Desired.Projects ?? [];
             var names = states.Keys.Concat(selected).Where(VmProfileFolder.SafeName).Distinct(StringComparer.Ordinal).ToList();
-            var conflicted = (await ConflictsForAsync(replica, vm, ct)).Select(c => c.ProfileId).ToHashSet(StringComparer.Ordinal);
+            var conflicted = (await OwnConflictsAsync(replica, vm, ct)).Select(c => c.ProfileId).ToHashSet(StringComparer.Ordinal);
 
             var writes = new List<(VmProfileWrite Write, string? Content)>();
             foreach (var name in names)
@@ -580,6 +626,10 @@ public sealed class ProfileSync : IDisposable
     }
 
     // ---- internals ------------------------------------------------------------------------------
+
+    /// <summary>The running VMs of an account on this engine, its owner names compared without case.</summary>
+    private async Task<IEnumerable<Vm>> RunningVmsAsync(string account, CancellationToken ct) =>
+        (await _vms.ListAsync(null, ct)).Where(v => Ownership.SameName(v.Owner, account) && v.State == VmState.Running && !v.Deleting);
 
     private async Task<List<string>?> RunAsync(Vm vm, string script, CancellationToken ct)
     {
