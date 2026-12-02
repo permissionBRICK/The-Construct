@@ -38,7 +38,8 @@ public sealed record VmJobRequest(
     bool? DeferProjectCommands = null,
     ProvisionSecretsRequest? Secrets = null,
     string? BackupId = null,
-    bool? FreshImage = null);
+    bool? FreshImage = null,
+    string? BackupMode = null);
 
 /// <summary>The accepted job. <paramref name="Replayed"/> is true when the request id was seen before.</summary>
 public sealed record VmJobAcceptedResponse(string JobId, string Kind, bool Replayed);

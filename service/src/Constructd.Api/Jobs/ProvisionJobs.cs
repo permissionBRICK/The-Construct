@@ -125,7 +125,7 @@ public sealed class ProvisionRequestException(int status, string code, string me
 /// </summary>
 public sealed record ProvisionSubmission(string RequestId, string? Commit, VmDesiredState? Desired, bool DeferProjectCommands, JobSecretBag Secrets,
     string Kind = JobKinds.Provision, string? BackupId = null, bool FreshImage = false, string? Device = null, bool StartStopped = false,
-    VmTokenKind? RotateVmToken = null);
+    VmTokenKind? RotateVmToken = null, string? BackupMode = null);
 
 /// <summary>
 /// Accepts <c>provision</c>, <c>reinstall</c> and <c>restore</c> jobs (design 7.1): a repeated <c>requestId</c> returns the job it started,
@@ -279,8 +279,12 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
         {
             if (driver is ExternalEndpointDriver)
                 throw new ProvisionRequestException(409, "unsupported-capability", "An external machine cannot be reinstalled by the engine.");
-            if (!(await backups.ConfigAsync(ct)).Enabled)
+            var mode = request.BackupMode ?? ReinstallBackupModes.Save;
+            if (mode == ReinstallBackupModes.Save && !(await backups.ConfigAsync(ct)).Enabled)
                 throw new ProvisionRequestException(409, "backups-disabled", "A reinstall keeps the VM's config in a host backup, and config backups are disabled on this host.");
+            if (mode == ReinstallBackupModes.Existing && (request.BackupId is not { } chosen || await backups.Store.GetAsync(chosen, ct) is not { IsComplete: true } stored
+                    || !BackupCoordinator.Belongs(stored, vm)))
+                throw new ProvisionRequestException(404, "not-found", "No such complete backup of this VM.");
         }
 
         var commit = SourceCommit(request.Commit);
@@ -358,7 +362,7 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
             devices.Remember(id, request.Device);
             Func<IProgress<string>, CancellationToken, Task<JobOutcome>> work = request.Kind == JobKinds.Reinstall
                 ? (progress, token) => reinstall.RunAsync(new ReinstallRun(id, vm, commit, state, channel, options.Iso.SeedUser, request.FreshImage,
-                    request.Secrets), progress, token)
+                    request.Secrets, request.BackupMode ?? ReinstallBackupModes.Save, request.BackupId), progress, token)
                 : async (progress, token) =>
                 {
                     var dial = target;

@@ -54,16 +54,20 @@ public static partial class ProvisionEndpoints
         if (vm.Kind != VmKind.Primary) return LifecycleEndpoints.Problem("not-a-primary");
         if (request.Kind is not (JobKinds.Provision or JobKinds.Reinstall or JobKinds.Restore))
             return CodedProblems.Validation("kind", "Expected 'provision', 'reinstall' or 'restore'.");
-        if (request.Kind == JobKinds.Restore && !BackupScript.IsBackupId(request.BackupId)) return CodedProblems.Validation("backupId", "Expected 32 lowercase hex digits.");
-        if (request.Kind == JobKinds.Restore && !BackupJobKey.IsIdentity(request.Secrets?.BackupKey))
+        if (request.BackupMode is not null && (request.Kind != JobKinds.Reinstall || !ReinstallBackupModes.Valid(request.BackupMode)))
+            return CodedProblems.Validation("backupMode", "Expected 'save', 'existing' or 'wipe', on a reinstall only.");
+        // A restore, and a reinstall onto an existing backup, name the backup and bring its key.
+        var withBackup = request.Kind == JobKinds.Restore || request.BackupMode == ReinstallBackupModes.Existing;
+        if (withBackup && !BackupScript.IsBackupId(request.BackupId)) return CodedProblems.Validation("backupId", "Expected 32 lowercase hex digits.");
+        if (withBackup && !BackupJobKey.IsIdentity(request.Secrets?.BackupKey))
             return CodedProblems.Validation("secrets.backupKey", "A restore needs the backup's key (AGE-SECRET-KEY-1...).");
         if (request.RequestId is null || !RequestIdPattern().IsMatch(request.RequestId)) return CodedProblems.Validation("requestId", "Expected 1-128 letters, digits, '.', '_', ':' or '-'.");
         if (request.Commit is not null && !SourceZipRules.ValidCommit(request.Commit)) return CodedProblems.Validation("commit", "Expected 40 lowercase hex digits.");
         if (Validate(request.Desired) is { } field) return CodedProblems.Validation(field, "Invalid value.");
-        if (SecretBag(request.Secrets, request.Kind == JobKinds.Restore, out var bag) is { } invalid) return invalid;
+        if (SecretBag(request.Secrets, withBackup, out var bag) is { } invalid) return invalid;
         return await StartAsync(vm, http, provisioning, new ProvisionSubmission(request.RequestId, request.Commit, Normalized(request.Desired),
-            request.DeferProjectCommands == true, bag, request.Kind, request.Kind == JobKinds.Restore ? request.BackupId : null, request.FreshImage == true,
-            StartStopped: true), ct);
+            request.DeferProjectCommands == true, bag, request.Kind, withBackup ? request.BackupId : null, request.FreshImage == true,
+            StartStopped: true, BackupMode: request.Kind == JobKinds.Reinstall ? request.BackupMode ?? ReinstallBackupModes.Save : null), ct);
     }
 
     /// <summary>The validated secrets of a request in a new RAM bag; a problem when one is malformed.</summary>
@@ -208,6 +212,7 @@ public static partial class ProvisionEndpoints
         if (desired.Settings.GitCloneSkipHostsB64 is { } skip && !Base64Pattern().IsMatch(skip)) return "desired.settings.gitCloneSkipHostsB64";
         if (desired.CodingAgents is { } agents && !CodingAgents.Valid(agents)) return "desired.codingAgents";
         if (desired.Settings.SwapSizeGb is { } swap && !ProvisionScript.IsSwapSize(swap)) return "desired.settings.swapSizeGb";
+        if (desired.Settings.HistoryRetentionDays is { } days && !ProvisionScript.IsHistoryRetention(days)) return "desired.settings.historyRetentionDays";
         if (desired.Settings.T3CodeProxyUrl is { } proxy && T3ProxyUrl.Normalize(proxy) is null) return "desired.settings.t3CodeProxyUrl";
         return null;
     }

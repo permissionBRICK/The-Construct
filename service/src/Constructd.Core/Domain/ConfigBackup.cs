@@ -20,6 +20,8 @@ public static class BackupOrigins
 {
     public const string Host = "host";
     public const string Slot = "slot";
+    /// <summary>A backup the user brought back from a file saved on a device, under its own id; counts like a host-requested one.</summary>
+    public const string Import = "import";
 }
 
 public static class BackupStates

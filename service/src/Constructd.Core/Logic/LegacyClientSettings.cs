@@ -30,6 +30,12 @@ public static class LegacyClientSettings
         var swap = Text(vm, "swapSizeGb")?.ToLowerInvariant();
         if (int.TryParse(swap, NumberStyles.None, CultureInfo.InvariantCulture, out var swapGb)) swap = swapGb.ToString(CultureInfo.InvariantCulture);
 
+        // The old panel kept the days as a number field's text (extension/src/host.js setNum); a number is taken too.
+        int? history = vm["historyRetentionDays"] is JsonValue days
+            ? days.TryGetValue<int>(out var n) ? n
+            : days.TryGetValue<string>(out var t) && int.TryParse(t.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) ? parsed : null
+            : null;
+
         var projects = vm["projects"] is JsonArray list
             ? list.Select(p => p is JsonValue v && v.TryGetValue<string>(out var name) ? name.Trim() : null)
                 .Where(name => !string.IsNullOrEmpty(name)).Distinct(StringComparer.Ordinal).Select(name => name!).ToArray()
@@ -51,6 +57,7 @@ public static class LegacyClientSettings
             T3CodePatched = Toggle("t3codePatched"),
             T3CodeAutoApprove = Toggle("t3codeAutoApprove"),
             SwapSizeGb = ProvisionScript.IsSwapSize(swap) ? swap : null,
+            HistoryRetentionDays = ProvisionScript.IsHistoryRetention(history) ? history : null,
             // The address the old client read from the VM (its probe's t3codeProxyUrl); an invalid one is left out,
             // which keeps whatever the VM's config.env holds.
             T3CodeProxyUrl = T3ProxyUrl.Normalize(Text(vm, "t3codeProxyUrl")) is { Length: > 0 } proxy ? proxy : null,

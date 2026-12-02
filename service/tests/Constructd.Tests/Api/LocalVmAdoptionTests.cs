@@ -373,6 +373,20 @@ public sealed class LocalVmAdoptionTests : IDisposable
         Assert.Null(Swap("""{"swapSizeGb":8}"""));
     }
 
+    [Fact]
+    public void The_old_clients_history_retention_is_kept_when_valid()
+    {
+        static int? Days(string settings, string? instance = null) =>
+            LegacyClientSettings.ToDesired(JsonNode.Parse(settings) as JsonObject, instance is null ? null : JsonNode.Parse(instance) as JsonObject).Settings.HistoryRetentionDays;
+
+        Assert.Equal(90, Days("""{"historyRetentionDays":"90"}"""));
+        Assert.Equal(0, Days("""{"historyRetentionDays":0}"""));
+        Assert.Equal(7, Days("""{"historyRetentionDays":"30"}""", """{"historyRetentionDays":" 7 "}"""));
+        Assert.Null(Days("""{"historyRetentionDays":"-3"}"""));
+        Assert.Null(Days("""{"historyRetentionDays":"99999"}"""));
+        Assert.Null(Days("""{"historyRetentionDays":""}"""));
+    }
+
     private static string RepoFile(string relative)
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)

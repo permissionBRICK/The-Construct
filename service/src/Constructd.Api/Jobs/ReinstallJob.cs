@@ -16,7 +16,23 @@ public sealed record ReinstallRun(
     string? Channel,
     string DefaultSeedUser,
     bool FreshImage,
-    JobSecretBag Secrets);
+    JobSecretBag Secrets,
+    string BackupMode = ReinstallBackupModes.Save,
+    string? ExistingBackupId = null);
+
+/// <summary>
+/// What a reinstall does with the VM's config: <see cref="Save"/> makes a fresh backup and restores it (the default),
+/// <see cref="Existing"/> restores a stored backup of the VM named by the request (its key from the device), and
+/// <see cref="Wipe"/> neither backs up nor restores: the new VM starts clean.
+/// </summary>
+public static class ReinstallBackupModes
+{
+    public const string Save = "save";
+    public const string Existing = "existing";
+    public const string Wipe = "wipe";
+
+    public static bool Valid(string? mode) => mode is null or Save or Existing or Wipe;
+}
 
 /// <summary>
 /// The <c>reinstall</c> job (design 7.1, 10.2 "Reinstall without a device", S29). Steps, in order:
@@ -50,7 +66,7 @@ public sealed record ReinstallRun(
 /// </summary>
 public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targets, BackupCoordinator backups,
     IHypervisorDriver driver, IVmNestedDriver nested, IVmRepository vms, IServiceScopeFactory scopes, RecoveryMarks marks,
-    ReinstallKeys keys, IPersistedJobRunner phases, IClock clock)
+    ReinstallKeys keys, IPersistedJobRunner phases, IClock clock, PrimaryBootSettings boot, PrimaryDiskSettings disk)
 {
     public static readonly string[] Steps = ["media", "backup", "delete", "create"];
     public const string JobKeySecret = "jobKey";
@@ -64,6 +80,7 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
         public bool RecipientAdded;
         public bool Deleted;
         public bool NestedForCreate;
+        public string Mode = ReinstallBackupModes.Save;
         public bool RestoreStarted;
         public bool Restored;
         /// <summary>The install media the new VM is created from, built before anything happens to the old one.</summary>
@@ -82,7 +99,7 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
     {
         JobProgressTracker.Current?.Expect([.. Steps, VmJobs.InstallStep, .. ProvisionJob.ExpectedSteps(restore: true)],
             ProvisionJob.GuestStep, ProvisionJob.ExpectedGuestSections);
-        var state = new State();
+        var state = new State { Mode = run.BackupMode };
         var vm = run.Vm;
         var succeeded = false;
         state.Guest = Guest(run, vm, null!);
@@ -99,7 +116,10 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
             {
                 // The media first: a VM is only deleted once the one that replaces it can be built.
                 await MediaAsync(run, state, progress, cancel);
-                await BackupAsync(run, mark, state, progress, cancel);
+                // Kept for the new VM: Hyper-V's automatic checkpoints as the VM has them now.
+                await boot.RememberAsync(vm, CancellationToken.None);
+                if (state.Mode == ReinstallBackupModes.Save) await BackupAsync(run, mark, state, progress, cancel);
+                else await WithoutNewBackupAsync(run, state, progress, cancel);
                 await DeleteAsync(run, state, progress, cancel);
             }
 
@@ -115,7 +135,11 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
             }
 
             var current = await vms.GetAsync(vm.Name, CancellationToken.None) ?? throw Fail("create", "vm-deleting", "The VM's record is gone.");
-            var descriptor = new VmDescriptor(vm.Name, current.Cpu, current.RamGb, current.DiskGb, null, state.NestedForCreate, false);
+            // A disk size chosen since the last install is the new VM's (it is never resized in place).
+            try { current = await disk.ApplyForCreateAsync(current, CancellationToken.None); }
+            catch (LifecycleException) { throw Fail("create", "vm-deleting", "The VM's record is gone."); }
+            var descriptor = new VmDescriptor(vm.Name, current.Cpu, current.RamGb, current.DiskGb, null, state.NestedForCreate,
+                await boot.ForCreateAsync(current, CancellationToken.None));
             string token;
             await using (var scope = scopes.CreateAsyncScope())
             {
@@ -127,7 +151,7 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
             current = await vms.GetAsync(vm.Name, CancellationToken.None) ?? throw Fail("create", "vm-deleting", "The VM's record is gone.");
             var target = await targets.ResolveAsync(current, CancellationToken.None)
                 ?? throw Fail("create", "vm-endpoint-unknown", "The new VM has no SSH endpoint the engine can dial.");
-            if (state.PrivatePem is not null && target.KnownHostsFile is { Length: > 0 } stored)
+            if (RestoreFollows(run, state) && target.KnownHostsFile is { Length: > 0 } stored)
             {
                 // The rebuilt VM has a new host key until the restore brings its own back: the run trusts it
                 // from a file of this job, and the stored key stays for after the restore (ProvisionRestore).
@@ -144,13 +168,13 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
 
             // ── provision, restore, project commands ─────────────────────────────────
             ProvisionRestore? restore = null;
-            if (state.PrivatePem is not null)
+            if (RestoreFollows(run, state))
             {
                 restore = new ProvisionRestore(state.BackupId!, state.StoredHostKey?.KnownHostsFile);
                 if (run.Secrets.Get(ProvisionJob.BackupKeySecret) is null)
                 {
                     var backup = await backups.Store.GetAsync(state.BackupId!, CancellationToken.None);
-                    var key = BackupJobKey.Unwrap(backup?.KeysJson, state.BackupId!, state.PrivatePem)
+                    var key = BackupJobKey.Unwrap(backup?.KeysJson, state.BackupId!, state.PrivatePem!)
                         ?? throw Fail("restore", "backup-key-unreadable", $"backup {state.BackupId} no longer opens with the job's key; restore it from a device with a restore job.");
                     run.Secrets.Set(ProvisionJob.BackupKeySecret, key, base64: false);
                 }
@@ -179,7 +203,7 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
             state.Restored = restore is not null;
             succeeded = true;
             await marks.ClearReinstallAsync(vm, CancellationToken.None);
-            if (restore is null)
+            if (restore is null && state.BackupId is not null)
             {
                 // A retry without the key: the VM is back and provisioned, which is done; the restore waits for a device,
                 // and the result says which backup (F37): a client turns it into a one-click restore of exactly that one.
@@ -318,7 +342,7 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
         await BeginAsync(run, state, progress, "delete", cancel);
         // Recorded before the delete: from here on a retry starts at create and keeps this backup.
         await marks.SetReinstallAsync(vm, new RecoveryMarks.Reinstall(vm.Created, true, run.JobId, state.BackupId, state.Fingerprint,
-            state.NestedForCreate, clock.UtcNow), CancellationToken.None);
+            state.NestedForCreate, clock.UtcNow, state.Mode), CancellationToken.None);
         state.Deleted = true;
         await driver.RemoveVmAsync(vm.Name, new StepLines(guest, progress, "delete"), CancellationToken.None);
         // The VM built next is the engine's own: an adopted VM's old root key reaches it no more.
@@ -335,7 +359,14 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
         state.BackupId = mark.BackupId;
         state.Fingerprint = mark.Fingerprint;
         state.NestedForCreate = mark.Nested;
+        state.Mode = mark.Mode ?? ReinstallBackupModes.Save;
         await phases.SetPhaseAsync(run.JobId, "backup", CancellationToken.None);
+        if (state.Mode == ReinstallBackupModes.Wipe)
+        {
+            ProvisionJob.Report(guest, progress, "backup", "skipped", "retry: a clean reinstall, nothing is restored");
+            ProvisionJob.Report(guest, progress, "delete", "skipped", "the VM was deleted by an earlier attempt");
+            return;
+        }
         if (mark.BackupId is null)
             throw Fail("backup", "backup-missing", "an earlier attempt deleted the VM without a backup id on record; nothing is restored automatically.");
         // Any restore into the new VM since the delete: the VM may hold restored and newer data.
@@ -355,6 +386,38 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
             : $"retry: an earlier attempt made backup {mark.BackupId} and deleted the VM; the job's key is gone, so the restore will need a device");
         ProvisionJob.Report(guest, progress, "delete", "skipped", "the VM was deleted by an earlier attempt");
     }
+
+    /// <summary>
+    /// The backup step of a reinstall that makes no new backup: <see cref="ReinstallBackupModes.Existing"/> relies on a stored,
+    /// complete backup of this VM whose key came with the request; <see cref="ReinstallBackupModes.Wipe"/> relies on none.
+    /// Either way the VM's own state goes with the delete.
+    /// </summary>
+    private async Task WithoutNewBackupAsync(ReinstallRun run, State state, IProgress<string> progress, CancellationToken cancel)
+    {
+        var vm = run.Vm;
+        await BeginAsync(run, state, progress, "backup", cancel);
+        state.NestedForCreate = await nested.GetNestedAsync(vm.Name, CancellationToken.None);
+        if (state.Mode == ReinstallBackupModes.Existing)
+        {
+            var id = run.ExistingBackupId;
+            var backup = BackupScript.IsBackupId(id) ? await backups.Store.GetAsync(id!, CancellationToken.None) : null;
+            if (backup is null || !BackupCoordinator.Belongs(backup, vm) || !backup.IsComplete)
+                throw Fail("backup", "backup-missing", $"backup {id} is not a complete backup of this VM on the host; the VM is not deleted.");
+            if (!BackupJobKey.IsIdentity(run.Secrets.Get(ProvisionJob.BackupKeySecret)))
+                throw Fail("backup", "backup-key-missing", $"the key of backup {id} did not come with the request; the VM is not deleted.");
+            state.BackupId = id;
+        }
+
+        await marks.SetReinstallAsync(vm, new RecoveryMarks.Reinstall(vm.Created, true, run.JobId, state.BackupId, null, state.NestedForCreate, null, state.Mode),
+            CancellationToken.None);
+        ProvisionJob.Report(state.Guest, progress, "backup", "skipped", state.Mode == ReinstallBackupModes.Wipe
+            ? "a clean reinstall: no backup is made and nothing is restored"
+            : $"no new backup: the new VM gets backup {state.BackupId}");
+    }
+
+    /// <summary>A restore follows the provision: the job holds the backup's key, or the job's key that opens it.</summary>
+    private static bool RestoreFollows(ReinstallRun run, State state) =>
+        state.BackupId is not null && (state.PrivatePem is not null || run.Secrets.Get(ProvisionJob.BackupKeySecret) is not null);
 
     // ── failure ──────────────────────────────────────────────────────────────────
 
@@ -416,7 +479,7 @@ public sealed class ReinstallJob(ProvisionJob provision, IProvisionTargets targe
         new(run.JobId, vm, target, run.Commit, run.Desired, run.Channel, false, run.DefaultSeedUser, null, run.Secrets);
 
     private static ReinstallJobResult Result(State state, bool succeeded, string? step, string? code, string? message) =>
-        new(state.BackupId, succeeded, step, code, message, state.Deleted, state.Restored, state.Provision);
+        new(state.BackupId, succeeded, step, code, message, state.Deleted, state.Restored, state.Provision, BackupMode: state.Mode);
 
     private static ProvisionStepException Fail(string step, string code, string message) => new(step, code, message);
 

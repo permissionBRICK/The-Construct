@@ -35,6 +35,27 @@ public sealed record VmCpuResponse(int CurrentCpus, int DesiredCpus, bool Pendin
 public sealed record VmMemoryResponse(int CurrentRamGb, int DesiredRamGb, bool Pending, int? MaximumRamGb, int? RecommendedRamGb,
     IReadOnlyList<string> Warnings, string AppliesOn);
 
+/// <summary>VS Code web (<c>code serve-web</c>) of a primary.</summary>
+/// <param name="Wanted">The stored choice, which every provision keeps.</param>
+/// <param name="Installed">Whether the VM has the service; null when the VM did not answer (off, unreachable).</param>
+/// <param name="Active">Whether it runs now; null when the VM did not answer.</param>
+/// <param name="Applied">After a switch: whether the running VM took it now; null on a read.</param>
+/// <param name="Problem">Why nothing live is known or the switch waits: <c>vm-not-running</c>, <c>vm-endpoint-unknown</c>,
+/// <c>vm-unreachable</c>, <c>not-installed</c> (its next reprovision installs it) or <c>apply-failed</c>.</param>
+/// <param name="Port">The port it listens on in the VM.</param>
+public sealed record VmVsCodeWebResponse(bool Wanted, bool? Installed, bool? Active, bool? Applied, string? Problem, int Port);
+
+/// <summary>A primary's disk size: <paramref name="Desired"/> is what its next reinstall builds the disk with.</summary>
+/// <param name="AppliesOn">Always <c>next-reinstall</c>: a disk is never resized in place.</param>
+public sealed record VmDiskResponse(int Current, int Desired, bool Pending, int MinimumGb, int MaximumGb, string AppliesOn);
+
+/// <summary>A primary's boot settings.</summary>
+/// <param name="CheckpointsSupported">False on a host without automatic checkpoints (Proxmox, an external endpoint): the switch does not apply.</param>
+/// <param name="AutomaticCheckpoints">Hyper-V's checkpoint at every start; applies at once.</param>
+/// <param name="StartsWithHost">Whether a host boot brings the VM back.</param>
+/// <param name="StartWithHostFollows">Always <c>idle-policy</c>: a VM whose idle action is off starts with the host.</param>
+public sealed record VmBootResponse(bool CheckpointsSupported, bool AutomaticCheckpoints, bool StartsWithHost, string StartWithHostFollows);
+
 /// <param name="AppliesOn">Always <c>next-stop-start</c>.</param>
 public sealed record VmNestedResponse(bool Current, bool Desired, bool Pending, bool Available, bool Selectable, string AppliesOn);
 

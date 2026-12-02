@@ -739,6 +739,114 @@ public sealed class ReinstallJobTests : IAsyncLifetime
         Assert.Equal(id, Assert.Single(await BackupsAsync(second)).Id);
     }
 
+    private static Task<HttpResponseMessage> PostModeAsync(ProvisionHarness h, string requestId, string mode, string? backupId = null, string? key = null) =>
+        h.Client.PostJsonAsync($"/api/v1/vms/{ProvisionHarness.Vm}/jobs", new
+        {
+            kind = "reinstall", requestId, commit = ProvisionHarness.Commit, desired = ProvisionHarness.Desired(), backupMode = mode, backupId,
+            secrets = key is null ? null : new { backupKey = key },
+        });
+
+    private static async Task<JobResponse> ReinstallModeAsync(ProvisionHarness h, string requestId, string mode, string? backupId = null, string? key = null)
+    {
+        var response = await PostModeAsync(h, requestId, mode, backupId, key);
+        Assert.True(response.StatusCode == HttpStatusCode.Accepted, await response.Content.ReadAsStringAsync());
+        return await h.Client.WaitForJobAsync((await response.ReadAsync<VmJobAcceptedResponse>()).JobId);
+    }
+
+    [Fact]
+    public async Task A_reinstall_onto_an_existing_backup_makes_no_new_one_and_restores_the_chosen_one()
+    {
+        var guest = new FakeBackupGuest();
+        var h = await HostAsync(guest);
+        var first = await ReinstallAsync(h, "reinstall-save");
+        Assert.True(first.State == JobState.Succeeded, first.Error);
+        var id = Assert.Single(guest.Made.Keys);
+        guest.Restored.Clear();
+        guest.Verified.Clear();
+
+        var job = await ReinstallModeAsync(h, "reinstall-existing", ReinstallBackupModes.Existing, id, guest.Made[id].Key);
+
+        Assert.True(job.State == JobState.Succeeded, job.Error);
+        var result = Result<ReinstallJobResult>(job);
+        Assert.Equal(ReinstallBackupModes.Existing, result.BackupMode);
+        Assert.Equal(id, result.BackupId);
+        Assert.True(result.VmDeleted);
+        Assert.True(result.Restored);
+        Assert.Single(guest.Made.Keys);
+        Assert.Empty(guest.Verified);
+        Assert.Equal([id], guest.Restored);
+        Assert.Equal(2, h.App.Driver.Calls.Count(c => c == "remove:" + ProvisionHarness.Vm));
+    }
+
+    [Fact]
+    public async Task A_clean_reinstall_neither_backs_up_nor_restores()
+    {
+        var guest = new FakeBackupGuest();
+        var h = await HostAsync(guest);
+
+        var job = await ReinstallModeAsync(h, "reinstall-wipe", ReinstallBackupModes.Wipe);
+
+        Assert.True(job.State == JobState.Succeeded, job.Error);
+        var result = Result<ReinstallJobResult>(job);
+        Assert.Equal(ReinstallBackupModes.Wipe, result.BackupMode);
+        Assert.Null(result.BackupId);
+        Assert.True(result.VmDeleted);
+        Assert.False(result.Restored);
+        Assert.False(result.RestoreNeeded);
+        Assert.Empty(guest.Made);
+        Assert.Empty(guest.Restored);
+        Assert.DoesNotContain(guest.Commands, c => c.Contains(" recipients add", StringComparison.Ordinal));
+        Assert.Contains("create:" + ProvisionHarness.Vm, h.App.Driver.Calls);
+    }
+
+    [Fact]
+    public async Task Reinstall_modes_are_validated_before_a_job_starts()
+    {
+        var guest = new FakeBackupGuest();
+        var h = await HostAsync(guest);
+        var missingKey = await PostModeAsync(h, "existing-no-key", ReinstallBackupModes.Existing, new string('a', 32));
+        Assert.Equal(HttpStatusCode.BadRequest, missingKey.StatusCode);
+        Assert.Contains("secrets.backupKey", await missingKey.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        var unknown = await PostModeAsync(h, "existing-unknown", ReinstallBackupModes.Existing, new string('a', 32), BackupJobKeyTestsKey());
+        Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+        var bad = await PostModeAsync(h, "bad-mode", "keep");
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        Assert.Contains("backupMode", await bad.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        var onProvision = await h.Client.PostJsonAsync($"/api/v1/vms/{ProvisionHarness.Vm}/jobs",
+            new { kind = "provision", requestId = "provision-mode", commit = ProvisionHarness.Commit, desired = ProvisionHarness.Desired(), backupMode = "wipe" });
+        Assert.Equal(HttpStatusCode.BadRequest, onProvision.StatusCode);
+        Assert.DoesNotContain("remove:" + ProvisionHarness.Vm, h.App.Driver.Calls);
+    }
+
+    /// <summary>A well-formed age identity no backup opens with.</summary>
+    private static string BackupJobKeyTestsKey() => "AGE-SECRET-KEY-1" + new string('Q', 58);
+
+    [Fact]
+    public async Task A_reinstall_builds_the_disk_size_and_checkpoints_chosen_since_the_last_install()
+    {
+        var guest = new FakeBackupGuest();
+        var h = await HostAsync(guest);
+        var disk = await h.Client.PutJsonAsync($"/api/v1/vms/{ProvisionHarness.Vm}/disk", new { diskGb = 77 });
+        Assert.True(disk.IsSuccessStatusCode, await disk.Content.ReadAsStringAsync());
+        var view = await disk.ReadAsync<VmDiskResponse>();
+        Assert.Equal(77, view.Desired);
+        Assert.True(view.Pending);
+        Assert.Equal("next-reinstall", view.AppliesOn);
+        var boot = await h.Client.PutJsonAsync($"/api/v1/vms/{ProvisionHarness.Vm}/boot", new { automaticCheckpoints = true });
+        Assert.True(boot.IsSuccessStatusCode, await boot.Content.ReadAsStringAsync());
+        Assert.True(h.App.Driver.CheckpointValues[ProvisionHarness.Vm]);
+
+        var job = await ReinstallModeAsync(h, "reinstall-resized", ReinstallBackupModes.Wipe);
+
+        Assert.True(job.State == JobState.Succeeded, job.Error);
+        var created = h.App.Driver.Descriptors[ProvisionHarness.Vm];
+        Assert.Equal(77, created.DiskGb);
+        Assert.True(created.AutomaticCheckpoints);
+        Assert.Equal(77, (await h.App.Vms.GetAsync(ProvisionHarness.Vm, default))!.DiskGb);
+        var after = await (await h.Client.GetAsync($"/api/v1/vms/{ProvisionHarness.Vm}/disk")).ReadAsync<VmDiskResponse>();
+        Assert.False(after.Pending);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         var until = DateTime.UtcNow.AddSeconds(30);

@@ -244,6 +244,15 @@ public class RouteCoverageTests
         "POST /api/v1/vms/{name}/backups/request",
         "GET /api/v1/vms/{name}/backups/settings",
         "PUT /api/v1/vms/{name}/backups/settings",
+        "POST /api/v1/vms/{name}/backups/import",
+        "PUT /api/v1/vms/{name}/backups/{id:regex(^[0-9a-f]{{32}}$)}/import/keys",
+        "PUT /api/v1/vms/{name}/backups/{id:regex(^[0-9a-f]{{32}}$)}/import/content",
+        "GET /api/v1/vms/{name}/boot",
+        "PUT /api/v1/vms/{name}/boot",
+        "GET /api/v1/vms/{name}/disk",
+        "PUT /api/v1/vms/{name}/disk",
+        "GET /api/v1/vms/{name}/vscode-web",
+        "PUT /api/v1/vms/{name}/vscode-web",
     ];
 
     // The key vault's phone pages: anonymous static files, outside /api/v1.

@@ -37,7 +37,7 @@ public sealed class HypervisorOperationException(string operation, string vmName
 /// script dot-sources the driver's own <c>hyperv\HyperV.Driver.ps1</c> (<see cref="HyperVScripts"/>)
 /// and calls the contract function there.
 /// </summary>
-public sealed class HyperVDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDriver, IVmNestedDriver, IVmFactsDriver, IVmHostStartDriver, IVmStorageDriver
+public sealed class HyperVDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDriver, IVmNestedDriver, IVmFactsDriver, IVmHostStartDriver, IVmStorageDriver, IVmCheckpointsDriver
 {
     /// <summary>Moving a large VHDX across drives can take a while.</summary>
     private static readonly TimeSpan MoveStorageTimeout = TimeSpan.FromHours(2);
@@ -72,6 +72,12 @@ public sealed class HyperVDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDri
 
     public async Task SetNestedAsync(string name, bool enabled, CancellationToken ct) =>
         await RunAsync("set-nested", name, HyperVScript.SetNested(name, enabled), ShortTimeout, null, ct);
+
+    public async Task<bool> GetAutomaticCheckpointsAsync(string name, CancellationToken ct) =>
+        (await RunAsync("get-checkpoints", name, HyperVScript.GetAutomaticCheckpoints(name), ShortTimeout, null, ct)).GetBoolean();
+
+    public async Task SetAutomaticCheckpointsAsync(string name, bool enabled, CancellationToken ct) =>
+        await RunAsync("set-checkpoints", name, HyperVScript.SetAutomaticCheckpoints(name, enabled), ShortTimeout, null, ct);
 
     public async Task SetStartWithHostAsync(string name, bool enabled, CancellationToken ct) =>
         await RunAsync("set-start-with-host", name, HyperVScript.SetStartWithHost(name, enabled), ShortTimeout, null, ct);

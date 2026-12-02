@@ -60,6 +60,11 @@ public sealed class DesiredStateRouteTests
         response = await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { swapSizeGb = "256" } });
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("\"settings.swapSizeGb\"", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        response = await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { historyRetentionDays = 4000 } });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("\"settings.historyRetentionDays\"", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        response = await h.Client.PutJsonAsync(Url, new { projects = Array.Empty<string>(), settings = new { historyRetentionDays = -1 } });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Null((await (await h.Client.GetAsync(Url)).ReadAsync<VmDesiredStateResponse>()).Desired);
     }
 

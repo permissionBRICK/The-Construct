@@ -9,7 +9,7 @@ namespace Constructd.Fakes;
 /// so the API, the creation job and the idle engine can be tested on Linux. The real driver (B7)
 /// implements the same interface by invoking PowerShell.
 /// </summary>
-public sealed class FakeHypervisorDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDriver, IGuestNetworkConfigurator, IVmNestedDriver, IVmMemoryFloorDriver, IVmFactsDriver, IVmHostStartDriver, IVmStorageDriver, IStateReadSettling
+public sealed class FakeHypervisorDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDriver, IGuestNetworkConfigurator, IVmNestedDriver, IVmMemoryFloorDriver, IVmFactsDriver, IVmHostStartDriver, IVmStorageDriver, IStateReadSettling, IVmCheckpointsDriver
 {
     /// <summary>Current VHDX path per VM; populated on create or move.</summary>
     public ConcurrentDictionary<string, string> DiskPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -60,6 +60,16 @@ public sealed class FakeHypervisorDriver : IHypervisorDriver, IVmCpuDriver, IVmM
         if (StateOf(name) != VmState.Off) throw new InvalidOperationException("VM must be off.");
         if (NetworkFailure is not null) throw NetworkFailure;
         Calls.Enqueue($"network:{name}:{address ?? "dhcp"}:{gateway}:{string.Join(" ", dns ?? [])}");
+        return Task.CompletedTask;
+    }
+    /// <summary>Automatic checkpoints per VM: from its creation, then from the last <see cref="SetAutomaticCheckpointsAsync"/>.</summary>
+    public ConcurrentDictionary<string, bool> CheckpointValues { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Task<bool> GetAutomaticCheckpointsAsync(string name, CancellationToken ct) => Task.FromResult(CheckpointValues.GetValueOrDefault(name));
+    public Task SetAutomaticCheckpointsAsync(string name, bool enabled, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        Calls.Enqueue($"checkpoints:{name}:{enabled}");
+        CheckpointValues[name] = enabled;
         return Task.CompletedTask;
     }
     public bool NestedAvailable { get; set; } = true;
@@ -178,6 +188,7 @@ public sealed class FakeHypervisorDriver : IHypervisorDriver, IVmCpuDriver, IVmM
         Descriptors[descriptor.Name] = descriptor;
         StartWithHost[descriptor.Name] = descriptor.StartWithHost;
         NestedValues[descriptor.Name] = descriptor.Nested;
+        CheckpointValues[descriptor.Name] = descriptor.AutomaticCheckpoints;
 
         if (HoldCreate)
         {

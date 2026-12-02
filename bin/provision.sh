@@ -526,6 +526,17 @@ fi
 SWAP_SIZE_GB="${SWAP_SIZE_GB:-${_swap_size_saved:-auto}}"
 # <<< SWAP_SIZE_GB resolution
 
+# Days of Claude and Codex chat history the VM's config backups keep
+# (bin/export-config.sh reads it from config.env); 0 keeps all of it. Empty input
+# keeps the VM's saved choice; anything but a whole number is ignored.
+_history_retention_saved=""
+if [[ -f "${CONFIG_FILE}" ]]; then
+  _history_retention_saved="$(sed -n 's/^HISTORY_RETENTION_DAYS=//p' "${CONFIG_FILE}" | head -1 || true)"
+fi
+[[ "${_history_retention_saved}" =~ ^[0-9]{1,9}$ ]] || _history_retention_saved=""
+[[ "${HISTORY_RETENTION_DAYS:-}" =~ ^[0-9]{1,9}$ ]] || HISTORY_RETENTION_DAYS=""
+HISTORY_RETENTION_DAYS="${HISTORY_RETENTION_DAYS:-${_history_retention_saved}}"
+
 # Optional global git identity to set on the VM. Passed base64-encoded (see
 # Provision-AgentVM.ps1) so names/emails with spaces or apostrophes survive the
 # SSH/shell layers untouched. Empty when not supplied -- left unchanged on the VM.
@@ -688,6 +699,7 @@ note "    T3CODE_HTTPS=${T3CODE_HTTPS}"
 note "    T3CODE_PATCHED=${T3CODE_PATCHED}"
 note "    OPENCODE_BACKGROUND_WATCHER=${OPENCODE_BACKGROUND_WATCHER}"
 note "    SWAP_SIZE_GB=${SWAP_SIZE_GB}"
+note "    HISTORY_RETENTION_DAYS=${HISTORY_RETENTION_DAYS:-30}"
 note "    SMB_SHARE=${SMB_SHARE:-(saved/default)}"
 # Only mention the external identity when it carries information, so a default
 # install's provisioning log is unchanged.
@@ -822,6 +834,10 @@ write_configuration() {
   # Only when it says something, so a default install's config.env stays as it was.
   if [[ -n "${_swap_size_saved}" || "${SWAP_SIZE_GB}" != "auto" ]]; then
     cfg SWAP_SIZE_GB "${SWAP_SIZE_GB}" || return
+  fi
+  # Only once chosen, so a default install's config.env stays as it was.
+  if [[ -n "${HISTORY_RETENTION_DAYS}" ]]; then
+    cfg HISTORY_RETENTION_DAYS "${HISTORY_RETENTION_DAYS}" || return
   fi
   # Persist the external identity only when it carries information (a non-empty
   # host; a non-default or previously saved port), so a default install's

@@ -37,7 +37,7 @@ public sealed class ProvisionEnvironmentTests
             "GIT_CREDENTIAL_STORE", "GIT_CLONE_CREDENTIALS_B64", "GIT_CLONE_SKIP_HOSTS_B64", "CHECKOUT_PROJECTS", "SETUP_ROOT_SSH_KEY",
             "VSCODE_SERVER", "VSCODE_SERVE_WEB", "VSCODE_TUNNEL", "VSCODE_SERVE_WEB_TOKEN_B64", "VSCODE_CLIENT_COMMIT",
             "CONSTRUCT_VERSION", "SMB_SHARE", "CLAUDE_PARTIAL_STREAMING", "MIC_PASSTHROUGH", "OPENCODE_BACKGROUND_WATCHER",
-            "SWAP_SIZE_GB", "T3CODE", "T3CODE_CHANNEL", "T3CODE_BUILD_SOURCE", "T3CODE_PATCHED", "T3CODE_AUTO_APPROVE", "T3CODE_HTTPS",
+            "SWAP_SIZE_GB", "HISTORY_RETENTION_DAYS", "T3CODE", "T3CODE_CHANNEL", "T3CODE_BUILD_SOURCE", "T3CODE_PATCHED", "T3CODE_AUTO_APPROVE", "T3CODE_HTTPS",
             "DOCKER_REGISTRY_MIRRORS", "CONSTRUCT_EXTERNAL_HOST", "CONSTRUCT_EXTERNAL_SSH_PORT", "CONSTRUCT_SERVICE_URL",
             "CONSTRUCT_SERVICE_CA_B64", "CONSTRUCT_INSTANCE_NAME", "T3CODE_BUILD_MODE", "DEFER_PROJECT_COMMANDS", "REBOOT_AFTER_PROVISION",
         ];
@@ -94,6 +94,32 @@ public sealed class ProvisionEnvironmentTests
         Assert.Equal(string.Empty, Swap(Local()));
         Assert.Equal("4", Swap(Local() with { Desired = new VmDesiredState(["default"], new ProvisionSettings { SwapSizeGb = "4" }) }));
     }
+
+    [Fact]
+    public void The_history_retention_is_sent_as_stored_and_empty_keeps_the_vms_saved_choice()
+    {
+        static string History(ProvisionEnvInput input) => ProvisionScript.MainEnvironment(input).Single(v => v.Key == "HISTORY_RETENTION_DAYS").Value;
+        Assert.Equal(string.Empty, History(Local()));
+        Assert.Equal("90", History(Local() with { Desired = new VmDesiredState(["default"], new ProvisionSettings { HistoryRetentionDays = 90 }) }));
+        Assert.Equal("0", History(Local() with { Desired = new VmDesiredState(["default"], new ProvisionSettings { HistoryRetentionDays = 0 }) }));
+    }
+
+    [Fact]
+    public void An_unset_history_retention_leaves_the_desired_hash_as_before()
+    {
+        var plain = new VmDesiredState(["a"], new ProvisionSettings());
+        Assert.Equal(ProvisionScript.DesiredHash(plain), ProvisionScript.DesiredHash(plain with { Settings = new ProvisionSettings { HistoryRetentionDays = null } }));
+        Assert.NotEqual(ProvisionScript.DesiredHash(plain), ProvisionScript.DesiredHash(plain with { Settings = new ProvisionSettings { HistoryRetentionDays = 30 } }));
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(30, true)]
+    [InlineData(3650, true)]
+    [InlineData(3651, false)]
+    [InlineData(-1, false)]
+    [InlineData(null, false)]
+    public void History_retention_takes_zero_to_ten_years(int? days, bool valid) => Assert.Equal(valid, ProvisionScript.IsHistoryRetention(days));
 
     internal static string FindRepoFile(string relativePath)
     {

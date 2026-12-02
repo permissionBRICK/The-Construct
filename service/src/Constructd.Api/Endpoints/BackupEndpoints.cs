@@ -41,6 +41,19 @@ public static partial class BackupEndpoints
         api.MapPut(Item + "/content", UploadAsync).RequireAuthorization(Policies.VmToken).Audited("backup.upload").WithName("UploadBackup")
             .DocumentBody("application/octet-stream", new OpenApiSchema { Type = JsonSchemaType.String, Format = "binary" })
             .Produces<BackupUploadedResponse>();
+        // A backup saved on a device, brought back by its owner (or an admin) under its own id.
+        api.MapPost(Root + "/import", ImportAsync).RequireAuthorization(Policies.User).Audited("backup.import").WithName("ImportBackup")
+            .Produces<BackupCreatedResponse>(StatusCodes.Status201Created);
+        api.MapPut(Item + "/import/keys", (string name, string id, HttpContext http, IVmRepository vms, IAuthorizationService authorization,
+                BackupCoordinator backups, CancellationToken ct) => PutKeysCoreAsync(name, id, http, vms, authorization, backups, ct, imported: true))
+            .RequireAuthorization(Policies.User).Audited("backup.import.keys").WithName("PutImportedBackupKeys")
+            .DocumentBody("application/json", new OpenApiSchema { Type = JsonSchemaType.Object, Description = "The keys file (construct-backup-keys/1) saved with the backup." })
+            .Produces(StatusCodes.Status204NoContent);
+        api.MapPut(Item + "/import/content", (string name, string id, HttpContext http, IVmRepository vms, IAuthorizationService authorization,
+                BackupCoordinator backups, IMaintenanceGate maintenance, IClock clock) => UploadCoreAsync(name, id, http, vms, authorization, backups, maintenance, clock, imported: true))
+            .RequireAuthorization(Policies.User).Audited("backup.import.upload").WithName("UploadImportedBackup")
+            .DocumentBody("application/octet-stream", new OpenApiSchema { Type = JsonSchemaType.String, Format = "binary" })
+            .Produces<BackupUploadedResponse>();
         api.MapDelete(Item, DeleteAsync).RequireAuthorization(Policies.VmScoped).Audited("backup.delete").WithName("DeleteBackup").Produces(StatusCodes.Status204NoContent);
         api.MapPost(Root + "/report", ReportAsync).RequireAuthorization(Policies.VmToken).Audited("backup.report").WithName("ReportBackup")
             .Produces(StatusCodes.Status204NoContent);
@@ -112,7 +125,7 @@ public static partial class BackupEndpoints
     // ── the guest ───────────────────────────────────────────────────────────────
 
     /// <summary>What a backup counts as in the list: <c>slot</c>, or the host's request it answered.</summary>
-    internal static string Kind(ConfigBackup backup) => backup.IsSlot ? BackupTriggers.Slot : backup.Trigger switch
+    internal static string Kind(ConfigBackup backup) => backup.IsSlot ? BackupTriggers.Slot : backup.Origin == BackupOrigins.Import ? "imported" : backup.Trigger switch
     {
         BackupTriggers.Scheduled => BackupTriggers.Scheduled,
         BackupTriggers.PreReinstall => BackupTriggers.PreReinstall,
@@ -197,10 +210,64 @@ public static partial class BackupEndpoints
         return TypedResults.Created((string?)null, new BackupCreatedResponse(id, maxBytes, Kind(backup)));
     }
 
-    private static async Task<IResult> PutKeysAsync(string name, string id, HttpContext http, IVmRepository vms,
-        IAuthorizationService authorization, BackupCoordinator backups, CancellationToken ct)
+    /// <summary>
+    /// Opens an import session for a backup saved on a device, under the id it was made with: its key is wrapped for that
+    /// id, so it opens again only under it. The owner or an admin; the same space and quota checks as a host-requested
+    /// backup. An id the host still has is refused (<c>backup-exists</c>): that backup restores as it is.
+    /// </summary>
+    private static async Task<IResult> ImportAsync(string name, BackupImportRequest? request, HttpContext http, IVmRepository vms,
+        IAuthorizationService authorization, BackupCoordinator backups, IMaintenanceGate maintenance, IClock clock, CancellationToken ct)
     {
-        var (vm, failure) = await VmAsync(name, Policies.VmSelfOrOwnerOrAdmin, http, vms, authorization, ct);
+        var (vm, failure) = await VmAsync(name, Policies.VmOwnerOrAdmin, http, vms, authorization, ct);
+        if (vm is null) return failure!;
+        if (ApiHelpers.FenceDeleting(vm) is { } fenced) return fenced;
+        using var activity = maintenance.TryEnter("backup-import", http.TraceIdentifier, vm.Name);
+        if (activity is null) return await MaintenanceFilter.RefusedAsync(http);
+        if (request?.BackupId is not { } id || !BackupScript.IsBackupId(id)) return CodedProblems.Validation("backupId", "Expected 32 lowercase hex digits.");
+        if (request.EstimatedBytes is not long estimate || estimate < 0) return CodedProblems.Validation("estimatedBytes", "Expected a non-negative number of bytes.");
+        var host = await backups.ConfigAsync(ct);
+        if (!host.Enabled) return Fail(http, 403, "backups-disabled", "Config backups are disabled on this host.");
+
+        var store = backups.Store;
+        await using var held = await backups.LockAsync(vm.Owner, vm.Name, ct);
+        var now = clock.UtcNow;
+        foreach (var stale in (await store.ListAsync(vm.Owner, vm.Name, ct)).Where(b => backups.IsStale(b, now)).ToList())
+            await backups.DeleteLockedAsync(stale, ct);
+        if (await store.GetAsync(id, ct) is { } known)
+            return BackupCoordinator.Belongs(known, vm) && known.IsComplete
+                ? Fail(http, 409, "backup-exists", "This backup is still on the host; restore it from the list.")
+                : Fail(http, 409, "backup-id-taken", "Another backup on the host has this id.");
+        var existing = await store.ListAsync(vm.Owner, vm.Name, ct);
+        if (existing.Any(b => !b.IsSlot && (b.IsOpen || backups.IsUploading(b.Id))))
+            return Fail(http, 409, "backup-in-progress", "Another backup of this VM is in progress.");
+        var stored = BackupCoordinator.StoredBytes(existing, slot: false);
+        var free = backups.Files.FreeBytes();
+        var need = (long)Math.Min(long.MaxValue, Math.Ceiling(estimate * 1.2m));
+        if (free - (decimal)need < host.MinFreeBytes)
+            return Fail(http, 507, "host-disk-space", "The host does not have enough free space for this backup.",
+                new() { ["freeBytes"] = free, ["needBytes"] = need, ["minFreeBytes"] = host.MinFreeBytes });
+        if (stored + (decimal)estimate > BackupSchedule.Quota(host))
+            return Fail(http, 507, "backup-quota", "This backup would exceed the VM's backup quota on the host.",
+                new() { ["storedBytes"] = stored, ["estimatedBytes"] = estimate, ["maxBytesPerVm"] = BackupSchedule.Quota(host) });
+
+        var backup = new ConfigBackup(id, vm.Owner, vm.Name, BackupTriggers.Manual, BackupStates.Open, now, Origin: BackupOrigins.Import);
+        await store.InsertAsync(backup, ct);
+        var maxBytes = backups.MaxBytes(host, false, free, stored);
+        CodedProblems.Audit(http, "backup.import", vm.Owner, target: id, extra: $"estimatedBytes={estimate}, maxBytes={maxBytes}");
+        return TypedResults.Created((string?)null, new BackupCreatedResponse(id, maxBytes, Kind(backup)));
+    }
+
+    /// <summary>A session the route may feed: an import only through the import routes, any other only through the guest's.</summary>
+    private static bool Feeds(ConfigBackup backup, bool imported) => (backup.Origin == BackupOrigins.Import) == imported;
+
+    private static async Task<IResult> PutKeysAsync(string name, string id, HttpContext http, IVmRepository vms,
+        IAuthorizationService authorization, BackupCoordinator backups, CancellationToken ct) =>
+        await PutKeysCoreAsync(name, id, http, vms, authorization, backups, ct, imported: false);
+
+    private static async Task<IResult> PutKeysCoreAsync(string name, string id, HttpContext http, IVmRepository vms,
+        IAuthorizationService authorization, BackupCoordinator backups, CancellationToken ct, bool imported)
+    {
+        var (vm, failure) = await VmAsync(name, imported ? Policies.VmOwnerOrAdmin : Policies.VmSelfOrOwnerOrAdmin, http, vms, authorization, ct);
         if (vm is null) return failure!;
         var body = await ReadLimitedAsync(http.Request, BackupKeysRules.MaxBytes, ct);
         if (body is null) return CodedProblems.Validation("keys", $"The keys file is larger than {BackupKeysRules.MaxBytes} bytes.");
@@ -208,7 +275,7 @@ public static partial class BackupEndpoints
 
         await using var held = await backups.LockAsync(vm.Owner, vm.Name, ct);
         var backup = await backups.Store.GetAsync(id, ct);
-        if (backup is null || !BackupCoordinator.Belongs(backup, vm) || !backup.IsOpen || backups.IsUploading(id)) return NotOpen(http);
+        if (backup is null || !BackupCoordinator.Belongs(backup, vm) || !backup.IsOpen || !Feeds(backup, imported) || backups.IsUploading(id)) return NotOpen(http);
         if (!await backups.Store.SetKeysAsync(id, Encoding.UTF8.GetString(body).Trim(), ct)) return NotOpen(http);
         CodedProblems.Audit(http, "backup.keys", vm.Owner, target: id, extra: $"bytes={body.Length}");
         return Results.NoContent();
@@ -219,11 +286,15 @@ public static partial class BackupEndpoints
     /// and completes the session (<see cref="BackupUpload"/>). Any failure removes the partial file and
     /// closes the session as failed.
     /// </summary>
-    private static async Task<IResult> UploadAsync(string name, string id, HttpContext http, IVmRepository vms,
-        IAuthorizationService authorization, BackupCoordinator backups, IMaintenanceGate maintenance, IClock clock)
+    private static Task<IResult> UploadAsync(string name, string id, HttpContext http, IVmRepository vms,
+        IAuthorizationService authorization, BackupCoordinator backups, IMaintenanceGate maintenance, IClock clock) =>
+        UploadCoreAsync(name, id, http, vms, authorization, backups, maintenance, clock, imported: false);
+
+    private static async Task<IResult> UploadCoreAsync(string name, string id, HttpContext http, IVmRepository vms,
+        IAuthorizationService authorization, BackupCoordinator backups, IMaintenanceGate maintenance, IClock clock, bool imported)
     {
         var ct = http.RequestAborted;
-        var (vm, failure) = await VmAsync(name, Policies.VmSelfOrOwnerOrAdmin, http, vms, authorization, ct);
+        var (vm, failure) = await VmAsync(name, imported ? Policies.VmOwnerOrAdmin : Policies.VmSelfOrOwnerOrAdmin, http, vms, authorization, ct);
         if (vm is null) return failure!;
         // A long upload holds the host out of maintenance; while maintenance runs, none starts.
         using var activity = maintenance.TryEnter("backup-upload", id + ":" + http.TraceIdentifier, vm.Name);
@@ -234,7 +305,7 @@ public static partial class BackupEndpoints
         await using (await backups.LockAsync(vm.Owner, vm.Name, ct))
         {
             var found = await backups.Store.GetAsync(id, ct);
-            if (found is null || !BackupCoordinator.Belongs(found, vm) || !found.IsOpen) return NotOpen(http);
+            if (found is null || !BackupCoordinator.Belongs(found, vm) || !found.IsOpen || !Feeds(found, imported)) return NotOpen(http);
             if (backups.BeginUpload(id, ct) is not { } registered) return NotOpen(http);
             backup = found;
             upload = registered;
