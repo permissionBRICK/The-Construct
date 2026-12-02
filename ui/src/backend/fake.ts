@@ -731,13 +731,18 @@ export class FakeBackend implements Backend {
     });
   }
 
-  async resolveConflict(id: string, profile: Record<string, unknown>): Promise<ProfileSave> {
+  async resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave> {
     const c = this.s.conflicts?.find(x => x.id === id);
     if (!c) return { ok: true, text: 'Already resolved elsewhere' };
     this.set(d => {
       d.conflicts = (d.conflicts ?? []).filter(x => x.id !== id);
-      const p = d.projects.find(x => x.name === c.profile);
-      if (p) {
+      if (profile === null) {
+        // In favour of the deletion: the profile is gone, and so is its place on the VMs.
+        d.projects = d.projects.filter(x => x.name !== c.profile);
+        for (const v of d.vms) v.projectsOn = v.projectsOn.filter(x => x !== c.profile);
+      }
+      const p = profile === null ? undefined : d.projects.find(x => x.name === c.profile);
+      if (p && profile) {
         p.conflict = false;
         p.revision = (p.revision ?? 0) + 1;
         p.doc = structuredClone(profile);
@@ -747,7 +752,7 @@ export class FakeBackend implements Backend {
       for (const r of d.upstream?.repos ?? []) for (const f of r.files) if (f.profile === c.profile && (f.state === 'conflict' || f.state === 'waiting')) { f.state = 'merged'; f.message = null; }
       if (d.upstream) d.upstream.problem = null;
     });
-    return { ok: true, text: 'Resolved' };
+    return { ok: true, text: profile === null ? `Resolved: ${c.profile} is deleted` : 'Resolved' };
   }
   refreshUpstream() { this.set(d => { if (d.upstream) d.upstream.when = 'just now'; }, 'Checked the upstream repos'); }
 

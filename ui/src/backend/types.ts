@@ -490,6 +490,8 @@ export interface State {
   projects: Profile[];
   /** The open profile conflicts with both sides, and what an agent started on each did; undefined before the first read. */
   conflicts?: ProfileConflict[];
+  /** True while a profile sync pass (the Sync button) runs. */
+  syncing?: boolean;
   sync: { when: string; remote: string; rev: string };
   jobs: Job[];
   vaultRequests: VaultRequest[];
@@ -504,7 +506,7 @@ export interface State {
   /** The vault mode of each host; empty where the backend has none. */
   vaultModes: VaultMode[];
   /** Parts of the vault and projects whose route failed, with the error; each shows on its own page. */
-  problems: Partial<Record<'secrets' | 'requests' | 'history' | 'projects', string>>;
+  problems: Partial<Record<'secrets' | 'requests' | 'history' | 'projects' | 'conflicts', string>>;
   pairing: Pairing | null;
   revocation: Revocation | null;
   handout: NewUserHandout | null;
@@ -712,8 +714,9 @@ export interface Backend {
   syncProjects(): void;
   /** Starts the agent of a running primary VM on an open conflict: the one given, else the device picks one. */
   dispatchConflict(id: string, vmId?: string): void;
-  /** Resolves an open conflict with this profile (keep local, take remote, or an edited one). */
-  resolveConflict(id: string, profile: Record<string, unknown>): Promise<ProfileSave>;
+  /** Resolves an open conflict with this profile (keep local, take remote, or an edited one), or with null in favour of
+      the deletion (keep a local deletion, take a remote one). */
+  resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave>;
   /** Fetches the upstream config repos now; their changes are merged into the shared profiles. */
   refreshUpstream(): void;
   /** Links an upstream config repo by URL (optional branch/ref) and returns the profile files found in it. */

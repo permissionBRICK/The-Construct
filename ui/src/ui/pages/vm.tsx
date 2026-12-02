@@ -178,12 +178,13 @@ export function Projects({ vm }: { vm: Vm }) {
   if (na(s, 'projects')) return <Page><Head title="Projects" back={useBack()} /><NotYet /></Page>;
   return (
     <Page>
-      <Head title="Projects" back={useBack()} acts={<><Btn sm icon="repro" onClick={() => be.syncProjects()}>Sync</Btn><Btn sm icon="plus" onClick={() => setAdding(!adding)}>Add</Btn></>} />
+      <Head title="Projects" back={useBack()} acts={<><Btn sm icon="repro" disabled={!!s.syncing} onClick={() => be.syncProjects()}>{s.syncing ? 'Syncing…' : 'Sync'}</Btn><Btn sm icon="plus" onClick={() => setAdding(!adding)}>Add</Btn></>} />
       {adding && (
         <div class="line"><Field value={name} onInput={setName} label="Project name" placeholder="name" mono onEnter={add} /><Btn sm onClick={() => setAdding(false)}>Cancel</Btn><Btn sm kind="pri" onClick={add} disabled={!name.trim()}>Add</Btn></div>
       )}
       <div class="line"><span>Synced {s.sync.when}</span><code>{s.sync.remote}</code>{s.sync.rev && <code>{s.sync.rev}</code>}</div>
       {s.problems.projects && <div class="line badc">{s.problems.projects}</div>}
+      {s.problems.conflicts && <div class="line badc" role="alert">{s.problems.conflicts}</div>}
       {(s.conflicts?.length ?? 0) > 0 && (
         <Sec title="Conflicts">{s.conflicts!.map(c => <ConflictPanel key={c.id} c={c} vm={vm} compact />)}</Sec>
       )}
@@ -475,7 +476,7 @@ function ConflictPanel({ c, vm, compact }: { c: ProfileConflict; vm?: Vm; compac
   const [pick, setPick] = useState<string | null>(vm && running(vm) ? vm.id : null);
   const d = c.dispatch;
   const resolving = d?.state === 'running';
-  const resolve = (profile: Record<string, unknown>) => {
+  const resolve = (profile: Record<string, unknown> | null) => {
     if (busy) return;
     setBusy(true);
     void be.resolveConflict(c.id, profile).then(r => {
@@ -529,8 +530,9 @@ function ConflictPanel({ c, vm, compact }: { c: ProfileConflict; vm?: Vm; compac
             onClick={() => be.dispatchConflict(c.id, pick ?? undefined)}>
             {resolving ? `Resolving in ${d!.vm}…` : d?.state === 'failed' ? 'Retry with agent' : 'Resolve with agent'}
           </Btn>
-          <Btn sm disabled={!c.ours || busy || resolving} onClick={() => c.ours && resolve(c.ours)}>Keep local</Btn>
-          <Btn sm disabled={!c.theirs || busy || resolving} onClick={() => c.theirs && resolve(c.theirs)}>Take remote</Btn>
+          {/* A side that deleted the profile resolves the conflict in favour of the deletion. */}
+          <Btn sm disabled={busy || resolving} onClick={() => resolve(c.ours)}>{c.ours ? 'Keep local' : 'Keep local (delete)'}</Btn>
+          <Btn sm disabled={busy || resolving} onClick={() => resolve(c.theirs)}>{c.theirs ? 'Take remote' : 'Take remote (delete)'}</Btn>
           <Btn sm icon="edit" disabled={busy || resolving} onClick={() => { setErr(''); setEdit(json(c.merged ?? c.ours ?? c.theirs ?? { name: c.profile })); }}>Edit &amp; resolve</Btn>
         </div>
       )}

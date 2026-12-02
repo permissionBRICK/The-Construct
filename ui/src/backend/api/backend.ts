@@ -643,9 +643,13 @@ export class ApiBackend implements Backend {
     if (!engine || !this.registered) return;
     const c = this.engine(engine);
     try {
-      const [list, conflicts] = await Promise.all([ok(c.GET('/api/v1/profiles')), ok(c.GET('/api/v1/profile-conflicts')).catch(() => [])]);
-      const open = new Set(conflicts.map(x => x.profile));
-      this.openConflicts = conflicts;
+      // A failed read of the conflicts keeps the last list (the page never looks healthy because of it) and says so.
+      let conflictsFailed: string | null = null;
+      const [list, conflicts] = await Promise.all([ok(c.GET('/api/v1/profiles')),
+        ok(c.GET('/api/v1/profile-conflicts')).catch((e: unknown) => { conflictsFailed = errText(e); return null; })]);
+      if (conflicts) this.openConflicts = conflicts;
+      const open = new Set(this.openConflicts.map(x => x.profile));
+      this.problem('conflicts', conflictsFailed ? `Open conflicts could not be read: ${conflictsFailed}` : null);
       const docs = await Promise.all(list.map(async p => {
         try { return await ok(c.GET('/api/v1/profiles/{profile}', { params: { path: { profile: p.name } } })); } catch { return null; }
       }));
@@ -2049,6 +2053,8 @@ export class ApiBackend implements Backend {
   /** Through the agent: every host in the store syncs at once, VMs on other hosts are synced by this device, the
       upstream config repos are refreshed. Profiles, conflicts and the upstream view are read again either way. */
   syncProjects() {
+    if (this.s.syncing) return;
+    this.emit({ syncing: true });
     void this.run(async () => {
       try {
         const r = await ok(this.agent.POST('/api/profiles/sync'));
@@ -2058,7 +2064,11 @@ export class ApiBackend implements Backend {
       } catch (e) {
         throw new Error(`Sync failed: ${errText(e)}`);
       } finally {
-        await Promise.all([this.loadProfiles(), this.loadUpstream(), this.loadDispatches()]);
+        try {
+          await Promise.all([this.loadProfiles(), this.loadUpstream(), this.loadDispatches()]);
+        } finally {
+          this.emit({ syncing: false });
+        }
       }
     });
   }
@@ -2075,17 +2085,19 @@ export class ApiBackend implements Backend {
     }, undefined);
   }
 
-  /** Resolves at the store's engine; profiles and the upstream view are read again, a tracked file in conflict is checked again. */
-  async resolveConflict(id: string, profile: Record<string, unknown>): Promise<ProfileSave> {
+  /** Resolves at the store's engine with the profile, or (null) in favour of the deletion; profiles and the upstream view
+      are read again, a tracked file in conflict is checked again. */
+  async resolveConflict(id: string, profile: Record<string, unknown> | null): Promise<ProfileSave> {
     const engine = this.profileEngine();
     if (!engine) return { ok: false, changed: false, text: 'No host to resolve it on' };
     const name = this.openConflicts.find(c => c.id === id)?.profile;
     try {
-      const r = await ok(this.engine(engine).POST('/api/v1/profile-conflicts/{id}/resolve', { params: { path: { id } }, body: { profile: profile as never } }));
+      const body = profile === null ? { profile: null, delete: true } : { profile: profile as never };
+      const r = await ok(this.engine(engine).POST('/api/v1/profile-conflicts/{id}/resolve', { params: { path: { id } }, body }));
       await Promise.all([this.loadProfiles(), this.loadUpstream()]);
       if (name && this.s.upstream?.repos.some(repo => repo.files.some(f => f.profile === name && (f.state === 'conflict' || f.state === 'waiting')))) this.refreshUpstream();
       if (r.status === 'recomputed') return { ok: false, changed: true, text: `${name ?? 'The profile'} changed meanwhile; it is in conflict again` };
-      return { ok: true, text: r.status === 'closed' ? 'Already resolved elsewhere' : 'Resolved' };
+      return { ok: true, text: r.status === 'closed' ? 'Already resolved elsewhere' : profile === null ? `Resolved: ${name ?? 'the profile'} is deleted` : 'Resolved' };
     } catch (e) {
       return { ok: false, changed: false, text: errText(e) };
     }

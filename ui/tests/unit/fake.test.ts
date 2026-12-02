@@ -27,6 +27,15 @@ describe('FakeBackend', () => {
     expect(await other.resolveConflict(open.id, open.theirs!)).toEqual({ ok: true, text: 'Already resolved elsewhere' });
   });
 
+  it('resolves a profile conflict in favour of the deletion', async () => {
+    const be = new FakeBackend({ scene: 'upstream', timers: false });
+    const c = be.snapshot().conflicts![0];
+    expect(await be.resolveConflict(c.id, null)).toEqual({ ok: true, text: `Resolved: ${c.profile} is deleted` });
+    expect(be.snapshot().conflicts).toEqual([]);
+    expect(be.snapshot().projects.some(p => p.name === c.profile)).toBe(false);
+    expect(be.snapshot().vms.some(v => v.projectsOn.includes(c.profile))).toBe(false);
+  });
+
   it('builds every scene without throwing', () => {
     for (const scene of SCENES) expect(() => new FakeBackend({ scene, timers: false }).snapshot()).not.toThrow();
   });

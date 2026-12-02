@@ -1364,6 +1364,64 @@ describe('ApiBackend profiles', () => {
     expect(await be.resolveConflict('c1', doc('tools'))).toEqual({ ok: false, changed: false, text: 'repos[0].url is missing' });
   });
 
+  it('resolves a conflict in favour of the deletion with delete: true', async () => {
+    const { be, calls, on, p, settle } = profileWorld();
+    await be.start();
+    await settle();
+    on('POST', `${p}/profile-conflicts/c1/resolve`, { json: { status: 'written', revision: 7, file: null, conflictId: null, fields: null } });
+    on('GET', `${p}/profiles`, { json: [{ name: 'web', revision: 4 }] });
+    on('GET', `${p}/profile-conflicts`, { json: [] });
+    expect(await be.resolveConflict('c1', null)).toEqual({ ok: true, text: 'Resolved: tools is deleted' });
+    expect(posts(calls).at(-1)).toMatchObject({ path: `${p}/profile-conflicts/c1/resolve`, body: { profile: null, delete: true } });
+    expect(be.snapshot().projects.map(x => x.name)).toEqual(['web']);
+    expect(be.snapshot().conflicts).toEqual([]);
+  });
+
+  it('keeps the last open conflicts when they cannot be read, and says so', async () => {
+    const { be, on, p, settle } = profileWorld();
+    await be.start();
+    await settle();
+    expect(be.snapshot().conflicts!.map(c => c.id)).toEqual(['c1']);
+    on('GET', `${p}/profile-conflicts`, { status: 503, json: { title: 'store-unavailable', status: 503, code: 'store-unavailable' } });
+    be.syncProjects();
+    await settle();
+    expect(be.snapshot().conflicts!.map(c => c.id)).toEqual(['c1']);
+    expect(be.snapshot().projects.find(x => x.name === 'tools')!.conflict).toBe(true);
+    expect(be.snapshot().problems.conflicts).toMatch(/^Open conflicts could not be read: /);
+
+    // Read again: the problem goes, the list is the engine's.
+    on('GET', `${p}/profile-conflicts`, { json: [] });
+    be.syncProjects();
+    await settle();
+    expect(be.snapshot().conflicts).toEqual([]);
+    expect(be.snapshot().problems.conflicts).toBeUndefined();
+  });
+
+  it('marks a sync pass as running and starts no second one meanwhile', async () => {
+    const { be, calls, on, settle } = profileWorld();
+    await be.start();
+    await settle();
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    on('POST', '/api/profiles/sync', async () => { await gate; return { json: { syncedVms: 0, updated: 0, conflicts: 0, errors: [] } }; });
+    be.syncProjects();
+    await settle();
+    expect(be.snapshot().syncing).toBe(true);
+    be.syncProjects();
+    await settle();
+    expect(posts(calls).filter(c => c.path === '/api/profiles/sync')).toHaveLength(1);
+    release();
+    await settle();
+    expect(be.snapshot().syncing).toBe(false);
+    expect(be.snapshot().notice?.text).toBe('Synced profiles');
+
+    // A failed pass ends the running state too.
+    on('POST', '/api/profiles/sync', { status: 409, json: { title: 'No store', status: 409, code: 'no-store' } });
+    be.syncProjects();
+    await settle();
+    expect(be.snapshot().syncing).toBe(false);
+  });
+
   it('keeps a failing profile route to the projects page', async () => {
     const { be, on, p } = profileWorld();
     on('GET', `${p}/profiles`, { status: 403, json: { title: 'devices-only', status: 403, code: 'devices-only' } });
