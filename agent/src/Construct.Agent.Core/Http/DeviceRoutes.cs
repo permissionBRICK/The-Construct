@@ -50,7 +50,10 @@ public static class DeviceRoutes
             }
 
             var before = device.Settings.Read().Channel;
-            device.Settings.Update(s => s with { Channel = request.Channel ?? s.Channel, AutoUpdate = request.AutoUpdate ?? s.AutoUpdate });
+            device.Settings.Update(s => s with
+            {
+                Channel = request.Channel ?? s.Channel, AutoUpdate = request.AutoUpdate ?? s.AutoUpdate, Notifications = request.Notifications ?? s.Notifications,
+            });
             // This PC's engine follows the device's channel, so one update moves both (F17).
             if (request.Channel is { } changed && changed != before)
             {
@@ -63,7 +66,14 @@ public static class DeviceRoutes
                 if (device.T3Desktop.Supported) _ = Task.Run(() => device.T3Desktop.CheckAndAutoApplyAsync(allowFreshInstallWithoutAutoUpdate: false, CancellationToken.None));
             }
             return TypedResults.Ok(Settings(device));
-        }).WithName("SetDeviceSettings").WithDescription("Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS.");
+        }).WithName("SetDeviceSettings").WithDescription("Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS, desktop notifications from the VMs.");
+
+        api.MapPost("/device/log", async (CancellationToken ct) =>
+        {
+            if (device.LogPath is not { } log) throw NotAvailable.Feature("Opening the log");
+            await device.Platform.OpenFolderAsync(log, ct);
+            return TypedResults.NoContent();
+        }).WithName("OpenDeviceLog").WithDescription("Shows the agent's log file in the file manager of this device (selected in its folder where the platform can); 501 not-available where it has none.");
 
         api.MapGet("/device/ssh-key", async (CancellationToken ct) =>
             TypedResults.Ok(new SshKeyView(await device.Ssh.EnsureDeviceKeyAsync("construct-agent", ct), device.Ssh.DeviceKeyPath))).WithName("GetDeviceSshKey")
@@ -119,6 +129,11 @@ public static class DeviceRoutes
             TypedResults.Ok(await device.Actions.OpenAsync(engine, vm, request.What, request.EnvironmentId, request.ThreadId, ct))).WithName("OpenVm")
             .WithDescription("Opens the VM: `t3` (the patched T3 Code desktop app Construct installed here, else T3 Code's pairing link in the browser), `vscode` (Remote-SSH), `ssh` (a terminal). " +
                 "With `threadId` (and `environmentId`, the VM's T3 environment) T3 Desktop opens on that thread (`threadOpened`); the web UI opens without it.");
+
+        vm.MapPost("/console", async (string engine, string vm, [FromBody] ConsoleOpenRequest request, CancellationToken ct) =>
+            TypedResults.Ok(await device.Actions.OpenConsoleAsync(engine, vm, request.Child, ct))).WithName("OpenVmConsole")
+            .WithDescription("Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. " +
+                "409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links.");
 
         vm.MapPost("/t3-pairing", async (string engine, string vm, CancellationToken ct) =>
             TypedResults.Ok(await device.Actions.T3PairingAsync(engine, vm, ct))).WithName("CreateT3PairingLink")
@@ -189,7 +204,7 @@ public static class DeviceRoutes
     private static DeviceSettingsView Settings(DeviceServices device)
     {
         var value = device.Settings.Read();
-        return new(value.Channel, value.AutoUpdate, device.Platform.StartWithOs);
+        return new(value.Channel, value.AutoUpdate, device.Platform.StartWithOs, value.Notifications);
     }
 }
 
@@ -197,9 +212,13 @@ public static class DeviceRoutes
 public sealed record DeviceFeatures(string Platform, bool Notifications, bool Microphone, bool Share, bool StartWithOs, bool Shell, bool EngineHost);
 
 /// <param name="StartWithOs">Null where the platform cannot start the agent with the session.</param>
-public sealed record DeviceSettingsView(string Channel, bool AutoUpdate, bool? StartWithOs);
+/// <param name="Notifications">Desktop notifications from the VMs are shown (on by default).</param>
+public sealed record DeviceSettingsView(string Channel, bool AutoUpdate, bool? StartWithOs, bool Notifications);
 
-public sealed record DeviceSettingsRequest(string? Channel = null, bool? AutoUpdate = null, bool? StartWithOs = null);
+public sealed record DeviceSettingsRequest(string? Channel = null, bool? AutoUpdate = null, bool? StartWithOs = null, bool? Notifications = null);
+
+/// <summary>Whose console to open: null the primary VM itself, else one of its child VMs by name.</summary>
+public sealed record ConsoleOpenRequest(string? Child = null);
 
 public sealed record SshKeyView(string PublicKey, string Path);
 

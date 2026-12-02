@@ -63,6 +63,23 @@ internal sealed partial class WindowsPlatform : IDevicePlatform, IAgentLauncher
         return Task.CompletedTask;
     }
 
+    /// <summary>Explorer on the file, selected in its folder; on the folder alone when the file is not there yet.</summary>
+    public Task OpenFolderAsync(string path, CancellationToken ct)
+    {
+        var full = Path.GetFullPath(path);
+        var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")) { UseShellExecute = false };
+        // Explorer parses its own command line: the path is quoted after the switch, as it expects.
+        if (File.Exists(full)) start.Arguments = "/select,\"" + full + "\"";
+        else
+        {
+            var folder = Directory.Exists(full) ? full : Path.GetDirectoryName(full)!;
+            Directory.CreateDirectory(folder);
+            start.ArgumentList.Add(folder);
+        }
+        using var _ = Process.Start(start);
+        return Task.CompletedTask;
+    }
+
     public Task OpenTerminalAsync(string alias, CancellationToken ct)
     {
         // A console window running ssh with the alias from ~/.ssh/config.

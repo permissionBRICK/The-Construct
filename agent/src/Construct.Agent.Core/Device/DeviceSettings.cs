@@ -11,6 +11,9 @@ public sealed record DeviceSettingsValue
     /// <summary>Installs a release by itself when idle (12.1, off by default).</summary>
     public bool AutoUpdate { get; init; }
 
+    /// <summary>Desktop notifications from the VMs (<c>construct notify</c>); on by default. Off: they are read and dropped.</summary>
+    public bool Notifications { get; init; } = true;
+
     /// <summary>The VMs (<c>engine/vm</c>) whose microphone passthrough is on.</summary>
     public IReadOnlyList<string> Mic { get; init; } = [];
 

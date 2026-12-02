@@ -51,6 +51,16 @@ public sealed class FakePlatform : IDevicePlatform, IAgentLauncher, IDisposable
         return Task.CompletedTask;
     }
 
+    /// <summary>The platform has a file manager; the paths it was asked to show go to <see cref="Opened"/> as <c>folder:&lt;path&gt;</c>.</summary>
+    public bool FileManager { get; set; }
+
+    public Task OpenFolderAsync(string path, CancellationToken ct)
+    {
+        if (!FileManager) return Task.FromException(NotAvailable.Feature("Opening the log"));
+        Opened.Enqueue("folder:" + path);
+        return Task.CompletedTask;
+    }
+
     /// <summary>Construct's patched T3 Code desktop app is installed here.</summary>
     public bool T3Desktop { get; set; }
 

@@ -55,6 +55,17 @@ public sealed class LinuxPlatform : IDevicePlatform, IAgentLauncher
         return Task.CompletedTask;
     }
 
+    /// <summary>The folder of <paramref name="path"/> in the file manager: <c>open</c> on macOS, else <c>xdg-open</c>.</summary>
+    public Task OpenFolderAsync(string path, CancellationToken ct)
+    {
+        var folder = Directory.Exists(path) ? path : Path.GetDirectoryName(Path.GetFullPath(path))!;
+        Directory.CreateDirectory(folder);
+        var opener = OperatingSystem.IsMacOS() ? Find("open") : Find("xdg-open");
+        if (opener is null) throw NotAvailable.Feature("Opening the log (xdg-open)");
+        Detached(opener, folder);
+        return Task.CompletedTask;
+    }
+
     public bool? StartWithOs => Find("systemctl") is null ? null : File.Exists(UnitPath);
 
     public void SetStartWithOs(bool on, string executable)

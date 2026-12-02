@@ -2022,7 +2022,7 @@
         "tags": [
           "device"
         ],
-        "description": "Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS.",
+        "description": "Changes what is given: the release channel (this PC's engine follows it), automatic updates, start with the OS, desktop notifications from the VMs.",
         "operationId": "SetDeviceSettings",
         "requestBody": {
           "content": {
@@ -2044,6 +2044,30 @@
                 }
               }
             }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/device/log": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "description": "Shows the agent's log file in the file manager of this device (selected in its folder where the platform can); 501 not-available where it has none.",
+        "operationId": "OpenDeviceLog",
+        "responses": {
+          "204": {
+            "description": "No Content"
           },
           "default": {
             "description": "An error.",
@@ -2868,6 +2892,65 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OpenResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/connections/{engine}/{vm}/console": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "description": "Opens the browser console of one of the user's own running primary VMs (`child` null) or of one of its child VMs: the VM's console gateway is checked (installed on first use), a fresh viewer link is minted on the VM, its forward to this device is waited for and the link opens in the default browser. 409 `console-gateway` (the gateway cannot run or install), `console-link` (no link minted), `console-forward` (the forward did not open); 501 when this device cannot open links.",
+        "operationId": "OpenVmConsole",
+        "parameters": [
+          {
+            "name": "engine",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "vm",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConsoleOpenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleOpenResult"
                 }
               }
             }
@@ -3840,6 +3923,28 @@
           }
         }
       },
+      "ConsoleOpenRequest": {
+        "type": "object",
+        "properties": {
+          "child": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "ConsoleOpenResult": {
+        "required": [
+          "url"
+        ],
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        }
+      },
       "ConvertRequest": {
         "type": "object",
         "properties": {
@@ -3941,6 +4046,12 @@
               "null",
               "boolean"
             ]
+          },
+          "notifications": {
+            "type": [
+              "null",
+              "boolean"
+            ]
           }
         }
       },
@@ -3948,7 +4059,8 @@
         "required": [
           "channel",
           "autoUpdate",
-          "startWithOs"
+          "startWithOs",
+          "notifications"
         ],
         "type": "object",
         "properties": {
@@ -3963,6 +4075,9 @@
               "null",
               "boolean"
             ]
+          },
+          "notifications": {
+            "type": "boolean"
           }
         }
       },
