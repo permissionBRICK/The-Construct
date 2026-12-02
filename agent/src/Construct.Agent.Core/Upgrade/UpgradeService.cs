@@ -116,6 +116,12 @@ public sealed class UpgradeService
     }
 
     /// <summary>
+    /// True while the one-time upgrade has started and is not finished: its dialog, not the normal screens, is what the
+    /// windows show (cheap: reads bridge.json only).
+    /// </summary>
+    public bool InProgress => Bridge.Read() is { HasStarted: true } bridge && bridge.Stage is not (BridgeState.Converted or BridgeState.Fresh);
+
+    /// <summary>
     /// True when this device was installed fresh on the new Construct rather than upgrading from an old client:
     /// either explicitly marked <see cref="BridgeState.Fresh"/> (by fresh setup or first registration), or already
     /// registered while <c>bridge.json</c> has never started an upgrade. In the real upgrade wizard the engine step
@@ -571,9 +577,18 @@ public sealed class UpgradeService
                 {
                     lock (_gate) _error = failure.Message;
                 }
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    lock (_gate) _error = $"The step '{step}' failed (Windows error {ex.NativeErrorCode}: {OneLine(ex.Message)}); retry.";
+                }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or InvalidDataException or UnauthorizedAccessException or TaskCanceledException)
                 {
                     lock (_gate) _error = $"The step '{step}' failed ({ex.GetType().Name}); retry.";
+                }
+                catch (Exception ex)
+                {
+                    // Anything else (InvalidOperationException, a bug): still shown, never a silent way back to Continue.
+                    lock (_gate) _error = $"The step '{step}' failed ({ex.GetType().Name}: {OneLine(ex.Message)}); retry.";
                 }
                 finally
                 {
@@ -586,4 +601,6 @@ public sealed class UpgradeService
         _agent.Events.Publish("upgrade");
         return View();
     }
+
+    private static string OneLine(string text) => text.Split('\n', 2)[0].Trim();
 }

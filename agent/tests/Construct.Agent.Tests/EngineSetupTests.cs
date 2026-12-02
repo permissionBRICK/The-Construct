@@ -3,7 +3,6 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json.Nodes;
 using Construct.Agent.Engines;
 using Construct.Agent.Tests.Support;
@@ -27,8 +26,7 @@ public sealed class EngineSetupTests : IAsyncLifetime
     private TestAgent _agent = null!;
     private string _token = "";
     private string? _sha;
-    private JsonNode? _payload;
-    private string _script = "";
+    private EngineInstallArgs? _install;
 
     public EngineSetupTests() => _platform = new FakeUpgradePlatform(_fixture);
 
@@ -66,30 +64,22 @@ public sealed class EngineSetupTests : IAsyncLifetime
     /// <summary>The installer's stand-in: checks how it was started, then writes what the real one writes for <paramref name="result"/>.</summary>
     private void Installer(string result, string message = "", int exit = 0, bool token = true) => _platform.Elevated = (program, arguments) =>
     {
-        Assert.Equal("powershell.exe", program);
-        Assert.Contains("-NonInteractive", arguments);
-        Assert.Equal("Hidden", arguments[arguments.ToList().IndexOf("-WindowStyle") + 1]);
-        Assert.DoesNotContain("-File", arguments);
-        var script = Encoding.Unicode.GetString(Convert.FromBase64String(arguments[^1]));
-        Assert.Contains("ResultFile = $p.resultFile", script, StringComparison.Ordinal);
-        Assert.Contains("is a link; remove it", script, StringComparison.Ordinal);
-        Assert.Contains("Stop-Service -Name 'constructd' -Force", script, StringComparison.Ordinal);
-        Assert.True(script.IndexOf("Stop-Service -Name 'constructd' -Force", StringComparison.Ordinal) < script.IndexOf("Remove-Item -LiteralPath $dir -Recurse -Force", StringComparison.Ordinal),
-            "An already-running constructd must be stopped before replacing its directory.");
-        Assert.True(script.IndexOf("if ($hash -ne $p.sha256)", StringComparison.Ordinal) < script.IndexOf("Stop-Service -Name 'constructd' -Force", StringComparison.Ordinal),
-            "The package hash must be verified before stopping an existing service.");
-        Assert.DoesNotContain("Read-Host", script, StringComparison.Ordinal);
-        var payload = JsonNode.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(
-            System.Text.RegularExpressions.Regex.Match(script, @"FromBase64String\('([A-Za-z0-9+/=]+)'\)").Groups[1].Value)))!;
-        Assert.Equal(File_(LocalEngineSetup.ResultFileName), payload["resultFile"]!.GetValue<string>());
-        Assert.Equal(File_(LocalEngineSetup.LogFileName), payload["log"]!.GetValue<string>());
-        Assert.True(File.Exists(payload["zip"]!.GetValue<string>()), "The checked package is there for the elevated part");
-        _payload = payload;
-        _script = script;
+        // The agent itself, elevated, with short explicit arguments: no PowerShell command line, no encoded script.
+        Assert.Equal(_agent.Host.EngineSetup.AgentExecutable, program);
+        Assert.Equal(EngineInstallArgs.Command, arguments[0]);
+        Assert.DoesNotContain("-EncodedCommand", arguments);
+        Assert.True(WindowsCommandLine.Join(arguments).Length < 1024, "the elevated command line stays short");
+        var parsed = EngineInstallArgs.Parse(arguments, out var error);
+        Assert.True(parsed is not null, error);
+        Assert.Equal(File_(LocalEngineSetup.ResultFileName), parsed!.ResultFile);
+        Assert.Equal(File_(LocalEngineSetup.LogFileName), parsed.Log);
+        Assert.True(File.Exists(parsed.Zip), "The checked package is there for the elevated part");
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(parsed.Zip))), parsed.Sha256);
+        _install = parsed;
         if (token)
-            File.WriteAllText(payload["tokenFile"]!.GetValue<string>(),
+            File.WriteAllText(parsed.TokenFile,
                 new JsonObject { ["url"] = _engine.Url, ["user"] = "alice", ["token"] = _token, ["certificateSha256"] = _engine.Pin }.ToJsonString());
-        File.WriteAllText(payload["resultFile"]!.GetValue<string>(), new JsonObject { ["result"] = result, ["message"] = message }.ToJsonString());
+        File.WriteAllText(parsed.ResultFile, new JsonObject { ["result"] = result, ["message"] = message }.ToJsonString());
         return exit;
     };
 
@@ -141,8 +131,7 @@ public sealed class EngineSetupTests : IAsyncLifetime
         await SetupAsync();
 
         // The installer gets the device's channel, when it takes one (F17).
-        Assert.Equal(Manifest, _payload!["channel"]!.GetValue<string>());
-        Assert.Contains("Parameters.ContainsKey('Channel')) { $arguments.Channel = $p.channel }", _script, StringComparison.Ordinal);
+        Assert.Equal(Manifest, _install!.Channel);
 
         // A later change of the device's channel follows to this PC's engine.
         var config = _engine.Services.GetRequiredService<Constructd.Core.Abstractions.IHostConfigStore>();

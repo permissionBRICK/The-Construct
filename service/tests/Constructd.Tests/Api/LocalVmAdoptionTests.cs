@@ -240,6 +240,17 @@ public sealed class LocalVmAdoptionTests : IDisposable
 
         Assert.Equal(AdminExitCode.Failed, adopted.Exit);
         Assert.Contains("guest: Guest enrollment failed: host refused", adopted.Error);
+        // The job's own error names the guest's reason, not only its exit code.
+        Assert.Contains("The guest could not be switched to the engine: host refused (exit 1)", adopted.Error);
+    }
+
+    [Fact]
+    public void The_guest_failure_names_adopt_hosts_diagnostic_and_falls_back_to_the_exit_code()
+    {
+        Assert.Equal("The guest could not be switched to the engine: The guest cannot resolve the host address (exit 1); it restored its files.",
+            LocalVmAdoption.GuestFailure(["some output", "Guest enrollment failed: The guest cannot resolve the host address."], 1));
+        Assert.Equal("The guest could not be switched to the engine (exit 255); it restored its files.", LocalVmAdoption.GuestFailure(["ssh: connect failed"], 255));
+        Assert.Contains("construct-solo-host.sh", LocalVmAdoption.GuestHelpers);
     }
 
     [Theory]

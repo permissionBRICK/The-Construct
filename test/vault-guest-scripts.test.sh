@@ -457,8 +457,9 @@ ok "DONE comes last, one R line per request" \
 ok "the clean's work dir is gone" test -z "$(find "${cvd}" -maxdepth 1 -name 'clean.*')"
 ok "clean prints no errors" test ! -s "${tmp}/clean.err"
 
-# notes: body x2 + data x1, the odd table x1, mixed: t + j + c, docs (FTS5) x1.
-if [[ "${fts5}" == yes ]]; then db_changed=8; else db_changed=7; fi
+# Rows, each updated once for all its columns: notes x2, the odd table x1, mixed x1,
+# docs (FTS5) x1.
+if [[ "${fts5}" == yes ]]; then db_changed=5; else db_changed=4; fi
 ok "sqlite: reported ok with every changed row counted" test "$(result "${db}")" = "ok ${db_changed}"
 python3 - "${db}" "${fts5}" >"${tmp}/db.check" 2>&1 <<'PY'
 import os, sqlite3, sys
@@ -545,6 +546,130 @@ ok "busy checkpoint: the row itself is scrubbed" \
   test "$(python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT v FROM t").fetchone()[0])' "${busy}")" = "k=$(printf '%*s' "${#S1}" '' | tr ' ' '*')"
 ok "no secret shows up in ps while clean works" sh -c "! grep -qF -f '${tmp}/needles' '${tmp}/ps2.samples'"
 ok "ps was sampled while clean's python3 ran" grep -q '^python3 -c' "${tmp}/ps2.samples"
+
+# A live app keeps writing while the clean works: a multi-MB WAL database with a writer
+# committing every few ms and only waiting 500 ms for its lock (an app's usual busy
+# timeout). The scrub must never hold the write lock long enough to fail one of its
+# transactions, must still reach every row and leave no secret in the file or the -wal,
+# and must report ok: newer frames the app adds to the -wal meanwhile are not a reason
+# for "partial".
+conc="${cd_}/live.db"
+python3 - "${conc}" <<'PY'
+import os, sqlite3, sys
+S1, S2, S2J = os.environ['S1'], os.environ['S2'], os.environ['S2J']
+con = sqlite3.connect(sys.argv[1], isolation_level=None)
+con.execute('PRAGMA journal_mode=WAL')
+# A wide table: the old scrub ran one full-table UPDATE per text column, all inside one
+# write transaction, and that alone outlasted the writer's 500 ms busy timeout.
+cols = ['c%d' % i for i in range(12)]
+con.execute('CREATE TABLE filler(id INTEGER PRIMARY KEY, %s)' % ', '.join(c + ' TEXT' for c in cols))
+con.execute('BEGIN')
+con.execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)'
+            ' INSERT INTO filler SELECT i, %s FROM n' % ', '.join(['hex(randomblob(200))'] * len(cols)))
+con.execute('COMMIT')
+# The big table itself holds secrets too: 200 of its rows in two columns each.
+con.execute('UPDATE filler SET c5 = c5 || ?, c9 = ? || c9 WHERE id % 50 = 0', (S1, S2))
+# No usable rowid name (all three are columns) and no key: rows are addressed by their
+# whole content, a bounded batch at a time, never by one full-table UPDATE.
+con.execute('CREATE TABLE shadow(rowid TEXT, _rowid_ TEXT, oid TEXT, body TEXT)')
+con.execute('BEGIN')
+con.execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)'
+            ' INSERT INTO shadow SELECT i, hex(randomblob(8)), NULL, hex(randomblob(300)) FROM n')
+con.execute("UPDATE shadow SET body = 'pw ' || ? || body WHERE CAST(rowid AS INTEGER) % 100 = 0", (S1,))
+con.execute('COMMIT')
+# A composite primary key with the secret in four of its columns: all of them must be
+# masked, although masking the first one changes the key the others are addressed by.
+con.execute('CREATE TABLE ck(a TEXT, b TEXT, c TEXT, d TEXT, v TEXT, PRIMARY KEY(a, b, c, d)) WITHOUT ROWID')
+con.execute('INSERT INTO ck VALUES (?, ?, ?, ?, ?)', ('a' + S1, 'b' + S1, S2 + 'c', 'd' + S1, 'v ' + S1))
+con.execute('INSERT INTO ck VALUES (?, ?, ?, ?, ?)', ('a', 'b', 'c', 'd', 'clean'))
+con.execute('CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)')
+con.executemany('INSERT INTO notes(body) VALUES (?)', [('note %d %s' % (i, S1),) for i in range(60)])
+con.execute('CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID')
+con.execute('INSERT INTO kv VALUES (?, ?)', ('a', 'token=' + S1))
+con.execute('INSERT INTO kv VALUES (?, ?)', ('b', 'pw=' + S2))
+con.execute('INSERT INTO kv VALUES (?, ?)', ('c', 'harmless'))
+con.execute('CREATE TABLE events(id INTEGER PRIMARY KEY, j JSON)')
+con.execute('INSERT INTO events(j) VALUES (?)', ('{"secret":"' + S2J + '"}',))
+con.close()
+PY
+ok "live db: precondition, at least 40 MB of rows" test "$(size_of "${conc}")" -gt 40000000
+python3 - "${conc}" "${tmp}/writer.stop" >"${tmp}/writer.out" 2>&1 <<'PY' &
+import os, random, sqlite3, sys, time
+db, stop = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(db, isolation_level=None, timeout=0.5)
+con.execute('PRAGMA busy_timeout=500')
+con.execute('CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at REAL, msg TEXT)')
+writes = busy = 0
+while not os.path.exists(stop):
+    try:
+        con.execute('BEGIN IMMEDIATE')
+        con.execute('INSERT INTO log(at, msg) VALUES (?, ?)', (time.time(), 'tick %d' % writes))
+        con.execute('UPDATE filler SET c0 = hex(randomblob(200)) WHERE id = ?', (random.randint(1, 10000),))
+        con.execute('COMMIT')
+        writes += 1
+        if writes == 1:
+            print('ready', flush=True)
+    except sqlite3.OperationalError as e:
+        busy += 1
+        print('error: %s' % e, flush=True)
+        if con.in_transaction:
+            con.execute('ROLLBACK')
+    time.sleep(random.uniform(0.005, 0.01))
+print('writes=%d busy=%d' % (writes, busy), flush=True)
+PY
+writer=$!
+bg+=("${writer}")
+wait_for grep -qx ready "${tmp}/writer.out"
+printf 'redact\t%s\t%s\t%s\t%s\n' "$(b64 "${conc}")" "$(b64 "${S1}")" "$(b64 "${S2}")" "$(b64 "${S2J}")" >"${tmp}/live.in"
+bash "${clean}" <"${tmp}/live.in" >"${tmp}/live.out" 2>"${tmp}/live.err"
+# Raw bytes while the app is still running and still holds its -wal open.
+python3 - "${conc}" >"${tmp}/live.check" 2>&1 <<'PY'
+import os, sys
+db = sys.argv[1]
+raw = open(db, 'rb').read()
+wal = open(db + '-wal', 'rb').read() if os.path.exists(db + '-wal') else b''
+for name in ('S1', 'S2', 'S2J'):
+    s = os.environ[name].encode()
+    print(('ok   ' if s not in raw and s not in wal else 'FAIL ') + 'no %s bytes in the database file or its -wal' % name)
+PY
+sleep 0.3
+: >"${tmp}/writer.stop"
+wait "${writer}" 2>/dev/null
+# filler 200 rows, shadow 30, ck 1, notes 60, kv 2 (WITHOUT ROWID tables), events 1.
+ok "live db: reported ok (done) with every changed row counted" \
+  grep -qx "R${tab}ok${tab}$(b64 "${conc}")${tab}294" "${tmp}/live.out"
+ok "live db: the app's writer kept committing during the clean" grep -qE '^writes=[1-9][0-9]* busy=0$' "${tmp}/writer.out"
+ok "live db: zero SQLITE_BUSY / locked errors in the app's writer" sh -c "! grep -q '^error:' '${tmp}/writer.out'"
+ok "live db: clean prints no errors" test ! -s "${tmp}/live.err"
+while IFS= read -r line; do
+  ok "live db: ${line#* }" test "${line%% *}" = ok
+done <"${tmp}/live.check"
+python3 - "${conc}" >"${tmp}/live.rows" 2>&1 <<'PY'
+import os, sqlite3, sys
+S1, S2, S2J = os.environ['S1'], os.environ['S2'], os.environ['S2J']
+con = sqlite3.connect(sys.argv[1])
+def check(name, cond):
+    print(('ok   ' if cond else 'FAIL ') + name)
+notes = [r[0] for r in con.execute('SELECT body FROM notes ORDER BY id')]
+check('every rowid-table row masked', notes == ['note %d %s' % (i, '*' * len(S1)) for i in range(60)])
+kv = con.execute('SELECT k, v FROM kv ORDER BY k').fetchall()
+check('WITHOUT ROWID table masked', kv == [('a', 'token=' + '*' * len(S1)), ('b', 'pw=' + '*' * len(S2)), ('c', 'harmless')])
+check('JSON column masked', con.execute('SELECT j FROM events').fetchone()[0] == '{"secret":"' + '*' * len(S2J) + '"}')
+check('filler rows intact', con.execute('SELECT count(*) FROM filler').fetchone()[0] == 10000)
+check('filler secrets masked in both columns', con.execute(
+    'SELECT count(*) FROM filler WHERE substr(c5, -?) = ? AND substr(c9, 1, ?) = ?',
+    (len(S1), '*' * len(S1), len(S2), '*' * len(S2))).fetchone()[0] == 200)
+check('shadowed-rowid table masked', con.execute(
+    "SELECT count(*) FROM shadow WHERE body LIKE 'pw ' || ? || '%'", ('*' * len(S1),)).fetchone()[0] == 30
+    and con.execute('SELECT count(*) FROM shadow').fetchone()[0] == 3000)
+check('composite key masked in every key column', con.execute('SELECT a, b, c, d, v FROM ck ORDER BY v').fetchall() == [
+    ('a', 'b', 'c', 'd', 'clean'),
+    ('a' + '*' * len(S1), 'b' + '*' * len(S1), '*' * len(S2) + 'c', 'd' + '*' * len(S1), 'v ' + '*' * len(S1))])
+check('integrity_check ok', con.execute('PRAGMA integrity_check').fetchone()[0] == 'ok')
+PY
+while IFS= read -r line; do
+  ok "live db: ${line#* }" test "${line%% *}" = ok
+done <"${tmp}/live.rows"
 
 # python3 dying on one file (SIGBUS when another process truncates a file it has mapped,
 # the OOM killer, ...) must cost that one file, not the rest of the batch.

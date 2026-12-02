@@ -37,6 +37,7 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
     private readonly string _token;
     private readonly WebViewRuntime _runtime;
     private readonly Action<Exception> _log;
+    private readonly Func<bool> _settled;
     private Rectangle? _trayHitArea;
     private int _iconDpi = 96;
     private bool _showOnClick;
@@ -44,8 +45,14 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
     private bool _polling;
     private bool _exiting;
 
-    public TrayShell(DeviceAgent agent, DeviceServices device, Uri origin, string token, string profile, Action<Exception> log)
+    /// <param name="settled">
+    /// Whether the device is set up and no setup or upgrade dialog runs: only then is the pop-out pre-warmed. A hidden page
+    /// during the setup would follow its events and could ask for a new recovery code, silently replacing the one the
+    /// window shows.
+    /// </param>
+    public TrayShell(DeviceAgent agent, DeviceServices device, Uri origin, string token, string profile, Action<Exception> log, Func<bool> settled)
     {
+        _settled = settled;
         _agent = agent;
         _device = device;
         _origin = origin;
@@ -95,7 +102,10 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
         _warmTimer.Tick += (_, _) =>
         {
             _warmTimer.Stop();
-            WarmPopOut();
+            if (WarmPopOut()) return;
+            // Not yet: asked again until the setup is done.
+            _warmTimer.Interval = 5_000;
+            _warmTimer.Start();
         };
         _warmTimer.Start();
         DrawIcon();
@@ -138,16 +148,22 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
 
     /// <summary>
     /// Pre-warms the pop-out's WebView2 and page in the background after startup or an automatic update,
-    /// so the user's first tray click opens immediately with the VMs already loaded.
+    /// so the user's first tray click opens immediately with the VMs already loaded. Never while the device is not
+    /// set up yet (first run, one-time upgrade): false then, to be tried again later.
     /// </summary>
-    private void WarmPopOut()
+    private bool WarmPopOut()
     {
-        if (_windows.ContainsKey("pop")) return;
+        if (_windows.ContainsKey("pop")) return true;
+        bool settled;
+        try { settled = _settled(); }
+        catch (Exception ex) { _log(ex); settled = false; }
+        if (!settled) return false;
         var window = GetOrCreate("pop");
         var (width, height) = TrayModel.PopupSize(_iconDpi);
         if (_contentHeight.TryGetValue("pop", out var css)) height = TrayModel.FittedHeight(css, _iconDpi, window.Zoom);
         window.Bounds = PopupBounds(width, height);
         window.WarmUp();
+        return true;
     }
 
     private void Show(string surface, string? route)
@@ -165,8 +181,7 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
         }
 
         if (surface != "alone") Hide("alone");
-        _attention = false;
-        DrawIcon();
+        SetAttention(false);
         window.Present(route);
         // Check after presenting so Visible("pop") is already true and an automatic update stages silently without closing the pop-out.
         if (surface == "pop") _device.Updater.CheckIfStale();
@@ -263,21 +278,22 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
             // A lost sign-in pops once: its id carries the time of the loss, so only a new loss pops again.
             var notices = noticesTask.Result.Notices
                 .Select(n => "n:" + n.Engine + "/" + n.Vm + "/" + n.Agent + "@" + n.At).Where(_seenNotices.Add).ToArray();
+            var pending = new TrayPending(approvals.Result.Approvals.Count, entries.Result.Requests.Count, files.Result.Files.Count, noticesTask.Result.Notices.Count,
+                unreachable.Concat(files.Result.Unreachable).Concat(noticesTask.Result.Unreachable).Distinct().Count());
             // The open window shows the card on every page, but only to someone looking at it: behind other windows or
             // minimized, the card pops alone all the same (finding 43).
             if (Visible("pop") || InFront("win"))
             {
                 if (evaluation.NewlyEligible.Count > 0) _agent.VaultDisplay.MarkPopped(evaluation.NewlyEligible);
+                SetAttention(TrayAttention.AfterPoll(_attention, false, pending));
                 return;
             }
 
             var poppedApprovals = evaluation.NewlyEligible.Count > 0 ? _agent.VaultDisplay.MarkPopped(evaluation.NewlyEligible) : [];
-            if (poppedApprovals.Count > 0 || freshFiles.Length > 0 || notices.Length > 0)
-            {
-                Show("alone", null);
-                _attention = true;
-                DrawIcon();
-            }
+            var popped = poppedApprovals.Count > 0 || freshFiles.Length > 0 || notices.Length > 0;
+            if (popped) Show("alone", null);
+            // Everything answered meanwhile (elsewhere, or gone with an update): the dot goes without a click.
+            SetAttention(TrayAttention.AfterPoll(_attention, popped, pending));
         }
         catch (Exception ex) when (ex is AgentFailure or HttpRequestException or OperationCanceledException)
         {
@@ -304,9 +320,16 @@ internal sealed class TrayShell : ApplicationContext, IAgentShell
         if (_agent.VaultDisplay.MarkPopped(evaluation.NewlyEligible).Count > 0)
         {
             Show("alone", null);
-            _attention = true;
-            DrawIcon();
+            SetAttention(true);
         }
+    }
+
+    /// <summary>The dot, redrawn only when it changes.</summary>
+    private void SetAttention(bool attention)
+    {
+        if (_attention == attention) return;
+        _attention = attention;
+        DrawIcon();
     }
 
     private void BuildMenu()

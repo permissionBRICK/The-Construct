@@ -852,6 +852,48 @@ write_configuration() {
 }
 run_step critical "Writing configuration to ${CONFIG_FILE}" write_configuration
 
+# 2. Solo host name (Hyper-V Default Switch with WSL2 on the PC): Windows' DNS can answer
+#    <host>.mshome.net with the unreachable WSL address; the VM's default gateway is the
+#    host. Pinned in /etc/hosts before anything below talks to the engine, and refreshed
+#    at boot and whenever a link becomes routable (the gateway changes with a Windows
+#    restart). See bin/construct-solo-host.sh. Installed only for a *.mshome.net service
+#    URL; with any other URL (or none) a unit, hook or pin left earlier is removed.
+setup_solo_host() {
+  local unit_dir="${CONSTRUCT_SYSTEMD_DIR:-/etc/systemd/system}"
+  local bin_dir="${CONSTRUCT_BIN_DIR:-/usr/local/bin}"
+  local dispatcher_dir="${CONSTRUCT_NETWORKD_DISPATCHER_DIR:-/etc/networkd-dispatcher/routable.d}"
+  local systemctl_bin="${CONSTRUCT_SYSTEMCTL:-systemctl}"
+  install -d -m 0755 "${bin_dir}" "${unit_dir}" || return 1
+  install -m 0755 "${REPO_DIR}/bin/construct-solo-host.sh" "${bin_dir}/construct-solo-host.sh" || return 1
+  install -m 0644 "${REPO_DIR}/systemd/construct-solo-host.service" "${unit_dir}/construct-solo-host.service" || return 1
+  if [[ -d "$(dirname "${dispatcher_dir}")" ]]; then
+    install -d -m 0755 "${dispatcher_dir}" || return 1
+    install -m 0755 "${REPO_DIR}/systemd/networkd-dispatcher/50-construct-solo-host" "${dispatcher_dir}/50-construct-solo-host" || return 1
+  fi
+  "${systemctl_bin}" daemon-reload || return 1
+  "${systemctl_bin}" enable construct-solo-host.service || return 1
+  CONFIG_FILE="${CONFIG_FILE}" CONSTRUCT_SERVICE_URL="${CONSTRUCT_SERVICE_URL}" "${bin_dir}/construct-solo-host.sh"
+}
+retire_solo_host() {
+  local unit_dir="${CONSTRUCT_SYSTEMD_DIR:-/etc/systemd/system}"
+  local dispatcher_dir="${CONSTRUCT_NETWORKD_DISPATCHER_DIR:-/etc/networkd-dispatcher/routable.d}"
+  local systemctl_bin="${CONSTRUCT_SYSTEMCTL:-systemctl}"
+  if [[ -e "${unit_dir}/construct-solo-host.service" ]]; then
+    "${systemctl_bin}" disable construct-solo-host.service || return 1
+    rm -f -- "${unit_dir}/construct-solo-host.service" || return 1
+    "${systemctl_bin}" daemon-reload || return 1
+  fi
+  rm -f -- "${dispatcher_dir}/50-construct-solo-host" || return 1
+  # Not an mshome.net URL: the script only removes a "# construct-solo-host" pin.
+  CONFIG_FILE="${CONFIG_FILE}" CONSTRUCT_SERVICE_URL="${CONSTRUCT_SERVICE_URL:-none}" bash "${REPO_DIR}/bin/construct-solo-host.sh"
+}
+solo_url_re='^https://[A-Za-z0-9-]+\.mshome\.net(:[0-9]{1,5})?(/.*)?$'
+if [[ "${CONSTRUCT_SERVICE_URL}" =~ ${solo_url_re} ]]; then
+  run_step optional "Checking the Solo host's name" setup_solo_host
+else
+  run_step optional "Removing the Solo host check" retire_solo_host
+fi
+
 # Swap file (/swap.img) and zswap, early so the installs below already have it.
 # See bin/setup-swap.sh and docs/provisioning.md#swap-file.
 run_step optional "Setting up the swap file" bash "${REPO_DIR}/bin/setup-swap.sh" "${SWAP_SIZE_GB}"

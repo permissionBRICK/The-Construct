@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security.Principal;
 using Construct.Agent.Upgrade;
 
 namespace Construct.Agent.Windows;
@@ -62,21 +63,56 @@ internal sealed class WindowsUpgradePlatform(string knownHostsFile) : DefaultUpg
         return found;
     }
 
+    /// <summary>Where launches of the elevated program are noted (shell.log); null notes nothing.</summary>
+    public Action<string>? Log { get; set; }
+
+    /// <summary>Whether this process already runs with an administrator token.</summary>
+    public static bool IsElevated()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
     public override async Task<int> RunElevatedAsync(string program, IReadOnlyList<string> arguments, CancellationToken ct)
     {
-        // runas needs the shell: the arguments are quoted here (paths and fixed switches, no secret). No window: the
-        // installer asks nothing and writes its output to a log.
-        var info = new ProcessStartInfo(program, string.Join(' ', arguments.Select(Quote))) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
+        var elevated = IsElevated();
+        var info = ElevatedStart(program, arguments, elevated);
+        Log?.Invoke($"elevated run: {Path.GetFileName(program)} {arguments.FirstOrDefault()} ({(elevated ? "already elevated, no prompt" : "runas")})");
         try
         {
             using var process = Process.Start(info) ?? throw new AgentFailure(502, "engine-install-failed", "The installer did not start.");
+            Log?.Invoke($"elevated run: pid {process.Id}");
             await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            Log?.Invoke($"elevated run: pid {process.Id} exited with {process.ExitCode}");
             return process.ExitCode;
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
+            Log?.Invoke("elevated run: the administrator prompt was declined");
             throw new AgentFailure(409, "elevation-declined", "The administrator prompt was declined; the engine was not installed.");
         }
+        catch (Exception ex) when (ex is not AgentFailure and not OperationCanceledException)
+        {
+            Log?.Invoke($"elevated run failed: {ex.GetType().Name} 0x{ex.HResult:X8}{(ex is Win32Exception w ? $" (Windows error {w.NativeErrorCode})" : "")}: {ex.Message}");
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// How the elevated program starts. Already elevated: directly, no prompt. Otherwise through the shell's runas
+    /// with a normal window style: the agent is a windowless WinExe, so nothing shows, and a hidden-window runas is
+    /// what some elevation tools (Admin By Request) failed on. The arguments are paths and fixed switches, no secret.
+    /// </summary>
+    internal static ProcessStartInfo ElevatedStart(string program, IReadOnlyList<string> arguments, bool elevated)
+    {
+        if (elevated)
+        {
+            var direct = new ProcessStartInfo(program) { UseShellExecute = false, CreateNoWindow = true };
+            foreach (var a in arguments) direct.ArgumentList.Add(a);
+            return direct;
+        }
+
+        return new ProcessStartInfo(program, Construct.Agent.Engines.WindowsCommandLine.Join(arguments)) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Normal };
     }
 
     public override bool CanHostEngine => Environment.Is64BitOperatingSystem;
@@ -93,6 +129,4 @@ internal sealed class WindowsUpgradePlatform(string knownHostsFile) : DefaultUpg
         if (process.ExitCode != 0)
             throw new AgentFailure(502, "restart-failed", error.Trim() is { Length: > 0 } said ? "Windows could not be restarted: " + said.Split('\n')[0].Trim() : "Windows could not be restarted.");
     }
-
-    private static string Quote(string value) => value.Length > 0 && !value.Any(c => c is ' ' or '"' or '\t') ? value : "\"" + value.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
 }

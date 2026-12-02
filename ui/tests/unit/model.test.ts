@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { sampleState } from '../../src/backend/sample';
-import { activeJob, cmpVersion, mainAction, running, vmDot, vmUpdateTarget, vmWord, warnedJob } from '../../src/model/vm';
+import { activeJob, cmpVersion, healthy, mainAction, running, vmDot, vmUpdateTarget, vmWord, warnedJob } from '../../src/model/vm';
 import { shortVersion, updateDue, updateParts, updatePlan } from '../../src/model/update';
 import { convertRows } from '../../src/model/upgrade';
 import { agentList, agentSwitches, applies, applyPatch, DEFAULT_AGENTS, hwChange, swapSize } from '../../src/model/settings';
@@ -334,5 +334,12 @@ describe('phone pairing URL and QR encoder', () => {
     expect(digest('pässwörd ✓ '.repeat(10))).toBe('d8b9213f05e7dcf20cacc0bfcae565ffb0656dc7d2727af34b4ff9f4be97f8d1');
     expect(digest(filler(600))).toBe('38471329713d500c4349e9e12cf85c5c3b2e7cbe0d15ff79ade8ca323f4ebcf5');
     expect(digest(filler(2331))).toBe('fd90c54fa7f977ffdeec696ce9ea4c853dc39575d9301003b65a7fe536be49cd');
+  });
+});
+
+describe('host health', () => {
+  it('shows ok and a complete inventory as healthy, everything else as a problem', () => {
+    expect(['ok', 'complete'].map(healthy)).toEqual([true, true]);
+    expect(['unreachable', 'missing-root', 'incomplete', ''].map(healthy)).toEqual([false, false, false, false]);
   });
 });

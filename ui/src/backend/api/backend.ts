@@ -212,6 +212,10 @@ export class ApiBackend implements Backend {
   private upgradeItems: Map<string, Upgrade['items'][number]> | null = null;
   /** A new recovery code is being asked for (a reload before the user confirmed the last one); one at a time. */
   private issuing = false;
+  /** A code reissue held back while this page was hidden (see deferWhileHidden); run once it shows. */
+  private hiddenReissue: (() => void) | null = null;
+  /** Removes the visibilitychange listener that runs hiddenReissue; dispose() calls it too. */
+  private stopHiddenReissue: (() => void) | null = null;
   /** The issue of the code on screen; the confirm names it, so a code replaced since is never confirmed. */
   private codeIssue = 0;
   private writersTimer: ReturnType<typeof setTimeout> | null = null;
@@ -276,6 +280,7 @@ export class ApiBackend implements Backend {
     this.stopEvents?.();
     this.stopFocusRefresh?.();
     this.stopFocusRefresh = null;
+    this.stopHiddenReissue?.();
     if (this.timer) clearTimeout(this.timer);
     if (this.writersTimer) clearTimeout(this.writersTimer);
     if (this.requestsTimer) clearTimeout(this.requestsTimer);
@@ -1014,14 +1019,54 @@ export class ApiBackend implements Backend {
     return true;
   }
 
+  /** True while this page is hidden: a pre-warmed tray pop-out, or a window in the background. A new code would
+      silently replace the one another (visible) window shows, so the reissue waits until this page shows, and then
+      runs only if a code is still needed. */
+  private deferWhileHidden(again: () => void): boolean {
+    if (this.disposed) return true;
+    if (typeof document === 'undefined' || !document.hidden) return false;
+    if (!this.stopHiddenReissue) {
+      const onVisible = () => {
+        if (document.hidden) return;
+        const run = this.hiddenReissue;
+        this.stopHiddenReissue?.();
+        if (!this.disposed) run?.();
+      };
+      document.addEventListener('visibilitychange', onVisible);
+      this.stopHiddenReissue = () => {
+        document.removeEventListener('visibilitychange', onVisible);
+        this.stopHiddenReissue = null;
+        this.hiddenReissue = null;
+      };
+    }
+    this.hiddenReissue = again;
+    return true;
+  }
+
+  /** The first run's reissue once a hidden page shows: only while the setup is still unconfirmed and no code is on screen. */
+  private async reissueFirstRunIfNeeded() {
+    const fr = this.s.firstRun;
+    if (fr && (fr.busy || (fr.step === 'code' && fr.code))) return;
+    try {
+      const st = await ok(this.agent.GET('/api/state'));
+      if (!st.device.registered || !st.device.recoveryUnconfirmed) return;
+      await this.reissueFirstRunCode(st.device.account ?? null);
+    } catch (e) {
+      if (this.s.firstRun) this.emit({ firstRun: { ...this.s.firstRun, problem: errText(e) } });
+    }
+  }
+
   /** The recovery step after a reload: set up already but the code never confirmed. A new code replaces it; the old one
       stops working. Nothing happens before the setup (the device-name form runs it). */
   private async reissueUpgradeCode() {
     if (this.issuing) return;
+    if (this.deferWhileHidden(() => void this.reissueUpgradeCode())) return;
     this.issuing = true;
     try {
       const st = await ok(this.agent.GET('/api/state'));
       if (!st.device.registered || !st.device.recoveryUnconfirmed || this.upgradeCode) return;
+      // The page may have been hidden while the state was read.
+      if (this.deferWhileHidden(() => void this.reissueUpgradeCode())) return;
       const r = await ok(this.agent.POST('/api/device/recovery-code/again'));
       this.upgradeCode = codeGroups(r.recoveryCode);
       this.codeIssue = r.issue;
@@ -1038,6 +1083,13 @@ export class ApiBackend implements Backend {
   /** The first run's code after a reload, as above. */
   private async reissueFirstRunCode(account: string | null) {
     if (this.issuing) return;
+    if (this.deferWhileHidden(() => void this.reissueFirstRunIfNeeded())) {
+      // A code on screen is the one being replaced (code-replaced), and a busy step blocks the retry: clear both so
+      // the retry runs once the page shows.
+      const fr = this.s.firstRun;
+      if (fr && (fr.busy || fr.code)) this.emit({ firstRun: { ...fr, busy: false, code: null } });
+      return;
+    }
     this.issuing = true;
     const base = { step: 'code' as const, localAddress: null, thisPc: null, restart: null, pairing: null, account };
     this.emit({ firstRun: { ...base, busy: true, problem: null, code: null } });

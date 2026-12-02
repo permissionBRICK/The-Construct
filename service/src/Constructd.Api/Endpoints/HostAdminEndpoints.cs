@@ -129,8 +129,13 @@ public static class HostAdminEndpoints
             c.SwapTotalBytes is long total && c.SwapUsedBytes is long swapUsed ? new HostSwapSummary(total, swapUsed) : null),
         new HostCpuSummary(c.CpuLogical, c.CpuBudget, c.CpuActive, c.CpuAvailable),
         c.Volumes);
+    /// <summary>
+    /// The media folder the host actually uses (<see cref="IMediaFiles.Root"/>, with its default when
+    /// HostAdmin:Media:RootDir is not set), not the raw setting: that is null on a default install.
+    /// </summary>
+    public static string MediaHealth(IMediaFiles media) => media.RootHealth();
     private static async Task<IResult> StatusAsync(IReleaseInfo release, ICapacityLedger capacity, IHostConfigStore config, IMaintenanceGate maintenance,
-        IJobQueryStore jobs, IVmRepository vms, ConstructdOptions options, MemoryPressureState pressure, CancellationToken ct)
+        IJobQueryStore jobs, IVmRepository vms, ConstructdOptions options, MemoryPressureState pressure, IMediaFiles media, CancellationToken ct)
     {
         var snapshot = await capacity.SnapshotAsync(false, ct); var all = await vms.ListAsync(null, ct);
         var mode = (await CapacityConfigAsync(config, options, ct)).Mode;
@@ -141,7 +146,7 @@ public static class HostAdminEndpoints
         var pressureStatus = pressure.Status;
         return Results.Ok(new HostStatusResponse(
             release.Installed,
-            new HostHealthResponse(hypervisor, "ok", Directory.Exists(options.HostAdmin.Media.RootDir) ? "ok" : "missing-root", snapshot.Complete ? "complete" : "incomplete"),
+            new HostHealthResponse(hypervisor, "ok", MediaHealth(media), snapshot.Complete ? "complete" : "incomplete"),
             CapacitySummary(snapshot, mode),
             mode,
             pressureStatus with { Enabled = pressureEnabled,

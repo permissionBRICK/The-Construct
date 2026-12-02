@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiBackend } from '../../src/backend/api/backend';
 import { SseParser } from '../../src/backend/api/events';
 import { codingAgents, spanText } from '../../src/backend/api/map';
@@ -1950,6 +1950,123 @@ describe('ApiBackend one-time upgrade', () => {
     expect(be.snapshot().upgrade).toMatchObject({ step: 'convert', code: null, oldHosts: ['old.example'] });
     expect(JSON.stringify(be.snapshot())).not.toContain('QRST');
     expect(posts(calls).map(c => [c.path, c.body])).toEqual([['/api/device/recovery-code/again', undefined], ['/api/device/recovery-code/kept', { issue: 2 }], ['/api/device/recovery-code/kept', { issue: 2 }]]);
+  });
+
+  // A page that is not shown (the tray's pre-warmed pop-out) must not replace the code another window shows.
+  const hiddenDocument = () => {
+    const doc = Object.assign(new EventTarget(), { hidden: true });
+    vi.stubGlobal('document', doc);
+    return {
+      show: () => { doc.hidden = false; doc.dispatchEvent(new Event('visibilitychange')); },
+      hide: () => { doc.hidden = true; doc.dispatchEvent(new Event('visibilitychange')); },
+    };
+  };
+  const unconfirmedState = { json: { device: { id: 'd1', name: 'laptop', account: 'acct1', registered: true, storeEngine: E1, protection: 'file', protectionWeak: true, recoveryUnconfirmed: true }, engines: [], pairing: null } };
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('a hidden page issues no new code; once it shows, it issues one if the code is still unconfirmed', async () => {
+    const page = hiddenDocument();
+    const { be, calls, on, settle } = world({ unconfirmed: true });
+    on('GET', '/api/upgrade', { json: view({ engine: 'done' }) });
+    on('POST', '/api/device/recovery-code/again', { json: { recoveryCode: 'WXYZ-QRST', issue: 2 } });
+    await be.start();
+    await settle();
+    // The setup in the visible window broadcasts an "agent" event: the hidden page reloads but asks for nothing.
+    be.onEvent('agent', { seq: 1, type: 'agent', engine: null, data: null });
+    be.onEvent('upgrade', { seq: 2, type: 'upgrade', engine: null, data: null });
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual([]);
+    expect(be.snapshot().upgrade?.code ?? null).toBeNull();
+    page.show();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual(['/api/device/recovery-code/again']);
+    expect(be.snapshot().upgrade).toMatchObject({ step: 'recovery', code: ['WXYZ', 'QRST'] });
+  });
+
+  it('a hidden page that shows after the code was confirmed elsewhere issues nothing', async () => {
+    const page = hiddenDocument();
+    const { be, calls, on, settle } = world({ unconfirmed: true });
+    on('POST', '/api/device/recovery-code/again', { json: { recoveryCode: 'WXYZ-QRST', issue: 2 } });
+    await be.start();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual([]);
+    // The visible window's user confirmed the code meanwhile.
+    on('GET', '/api/state', { json: { device: { id: 'd1', name: 'laptop', account: 'acct1', registered: true, storeEngine: E1, protection: 'file', protectionWeak: true, recoveryUnconfirmed: false }, engines: [], pairing: null } });
+    page.show();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual([]);
+  });
+
+  it('a hidden first-run page issues its code only once it shows', async () => {
+    const page = hiddenDocument();
+    const { be, calls, on, settle } = world({ unconfirmed: true });
+    on('POST', '/api/device/recovery-code/again', { json: { recoveryCode: 'WXYZ-QRST', issue: 2 } });
+    await be.start();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual([]);
+    page.show();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual(['/api/device/recovery-code/again']);
+    expect(be.snapshot().firstRun).toMatchObject({ step: 'code', code: ['WXYZ', 'QRST'] });
+  });
+
+  it('a first-run code replaced while the page is hidden is cleared, and the new one is issued once it shows', async () => {
+    const page = hiddenDocument();
+    page.show();
+    const { be, calls, on, settle } = world({ unconfirmed: true });
+    on('POST', '/api/device/recovery-code/again', { json: { recoveryCode: 'WXYZ-QRST', issue: 2 } });
+    await be.start();
+    await settle();
+    expect(be.snapshot().firstRun).toMatchObject({ step: 'code', code: ['WXYZ', 'QRST'] });
+    // Another window asked for a newer code; this page is put away before its user confirms the old one.
+    on('POST', '/api/device/recovery-code/kept', { status: 409, json: { title: 'A newer recovery code was issued since; this one no longer works.', code: 'code-replaced' } });
+    on('POST', '/api/device/recovery-code/again', { json: { recoveryCode: 'MNPQ-RSTV', issue: 4 } });
+    page.hide();
+    be.firstRunNext();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual(['/api/device/recovery-code/again', '/api/device/recovery-code/kept']);
+    // The replaced code is gone and the step is not stuck busy.
+    expect(be.snapshot().firstRun).toMatchObject({ step: 'code', code: null, busy: false });
+    page.show();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual(['/api/device/recovery-code/again', '/api/device/recovery-code/kept', '/api/device/recovery-code/again']);
+    expect(be.snapshot().firstRun).toMatchObject({ step: 'code', code: ['MNPQ', 'RSTV'], busy: false });
+  });
+
+  it('a disposed page issues nothing when it shows', async () => {
+    const page = hiddenDocument();
+    const { be, calls, on, settle } = world({ unconfirmed: true });
+    on('POST', '/api/device/recovery-code/again', { json: { recoveryCode: 'WXYZ-QRST', issue: 2 } });
+    await be.start();
+    await settle();
+    be.dispose();
+    page.show();
+    await settle();
+    expect(posts(calls)).toEqual([]);
+    expect(calls.filter(c => c.path === '/api/state')).toHaveLength(1);
+  });
+
+  it('an upgrade page hidden while it reads the state defers the reissue instead of posting', async () => {
+    const page = hiddenDocument();
+    const { be, calls, on, settle } = world({ unconfirmed: true });
+    on('GET', '/api/upgrade', { json: view({ engine: 'done' }) });
+    on('POST', '/api/device/recovery-code/again', { json: { recoveryCode: 'WXYZ-QRST', issue: 2 } });
+    await be.start();
+    await settle();
+    // The page shows; while the reissue reads the state, it is put away again.
+    let hideOnRead = true;
+    on('GET', '/api/state', () => {
+      if (hideOnRead) { hideOnRead = false; page.hide(); }
+      return unconfirmedState;
+    });
+    page.show();
+    await settle();
+    expect(posts(calls)).toEqual([]);
+    expect(be.snapshot().upgrade?.code ?? null).toBeNull();
+    page.show();
+    await settle();
+    expect(posts(calls).map(c => c.path)).toEqual(['/api/device/recovery-code/again']);
+    expect(be.snapshot().upgrade).toMatchObject({ step: 'recovery', code: ['WXYZ', 'QRST'] });
   });
 
   it('shows the current code when another window replaced the one on screen, and never confirms the replaced one', async () => {

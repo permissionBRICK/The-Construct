@@ -113,3 +113,8 @@ export const newer = (a: string, b: string) => cmpVersion(a, b) > 0;
 /** Whether the VM runs, as far as its engine can tell: opening it and a reinstall need that (an update starts it by
     itself). A VM whose state is not known is not held back. */
 export const running = (vm: Vm) => vm.power === 'on' || vm.powerKnown === false;
+
+/** The host health values that mean healthy: the engine reports "ok", and "complete" for a full inventory read
+    (anything else, such as "unreachable", "missing-root" or "incomplete", is a problem). */
+const HEALTHY = new Set(['ok', 'complete']);
+export const healthy = (v: string) => HEALTHY.has(v);

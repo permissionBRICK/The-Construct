@@ -16,7 +16,7 @@ public sealed record HostStatusResponse(InstalledRelease Version, HostHealthResp
 
 /// <param name="Hypervisor"><c>ok</c> or <c>unreachable</c>.</param>
 /// <param name="Database">Always <c>ok</c> when the service answers.</param>
-/// <param name="Media"><c>ok</c> or <c>missing-root</c>.</param>
+/// <param name="Media"><c>ok</c>, <c>missing-root</c>, or <c>linked-root</c> (a link the media store refuses).</param>
 /// <param name="Inventory"><c>complete</c> or <c>incomplete</c>.</param>
 public sealed record HostHealthResponse(string Hypervisor, string Database, string Media, string Inventory);
 
