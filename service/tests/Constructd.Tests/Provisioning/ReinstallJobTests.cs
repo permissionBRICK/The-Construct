@@ -417,7 +417,7 @@ public sealed class ReinstallJobTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_reinstall_with_warnings_is_repaired_by_hand_and_followed_by_a_provision_never_a_second_reinstall()
+    public async Task A_reinstall_with_warnings_starts_repair_automatically_and_is_followed_by_a_provision_never_a_second_reinstall()
     {
         Constructd.Api.Repair.RepairSessions.RebootProbeDelay = TimeSpan.FromMilliseconds(20);
         var guest = new FakeBackupGuest { Provision = _ => (3, FakeSshRunner.WithErrors(("Installing SDKs", 2, "/var/log/construct/provision/step-0.log"))) };
@@ -427,10 +427,6 @@ public sealed class ReinstallJobTests : IAsyncLifetime
         Assert.True(reinstall.State == JobState.Succeeded, reinstall.Error);
         Assert.Equal(["Installing SDKs"], reinstall.Warnings);
 
-        var started = await h.Client.PostAsync($"/api/v1/vms/{ProvisionHarness.Vm}/repair", null);
-        Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
-        var session = await started.ReadAsync<RepairSessionResponse>();
-        Assert.Equal((reinstall.Id, JobKinds.Reinstall), (session.JobId, session.JobKind));
         async Task<RepairSessionResponse> InState(string state)
         {
             var until = DateTime.UtcNow.AddSeconds(20);
@@ -444,7 +440,8 @@ public sealed class ReinstallJobTests : IAsyncLifetime
             throw new TimeoutException("repair " + state);
         }
 
-        await InState("waiting");
+        var session = await InState("waiting");
+        Assert.Equal((reinstall.Id, JobKinds.Reinstall, true), (session.JobId, session.JobKind, session.Automatic));
         var command = Assert.Single(h.App.Service<Constructd.Fakes.FakeGuestSessionRunner>().Sessions).Command;
         Assert.EndsWith(" --via t3 --kind reinstall --warned' 2>&1", command, StringComparison.Ordinal);
         var prompt = Encoding.UTF8.GetString(Convert.FromBase64String(command.Split("--prompt-b64 ")[1].Split('\'', ' ')[0]));

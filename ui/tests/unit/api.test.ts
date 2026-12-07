@@ -1738,14 +1738,25 @@ describe('ApiBackend repair agent', () => {
     expect(activeJob(be.snapshot(), 'atlas')).toMatchObject({ canRepair: true, repair: { state: 'stopped', outcome: 'Stopped' } });
   });
 
-  it('offers the start on a provision or reinstall with warnings, by hand only, and shows its run on that card', async () => {
+  it('follows an automatic repair on a provision or reinstall with warnings, and offers manual start when none runs', async () => {
     const warned = (id: string, kind = 'provision') => ({ ...job(id, 'atlas', 'succeeded', kind), warnings: ['Generating runtime config'] });
+    const auto = world();
+    auto.on('GET', `${P}/jobs`, { json: [warned('w0')] });
+    auto.on('GET', `${P}/vms/atlas/repair`, { json: session({ jobId: 'w0', automatic: true, lines: [line(1, 'start', null), line(2, 'tool', 'Bash: tail log')] }) });
+    await auto.be.start();
+    await auto.settle();
+    expect(warnedJob(auto.be.snapshot(), 'atlas')).toMatchObject({
+      state: 'done',
+      canRepair: false,
+      repair: { auto: true, state: 'working', messages: [{ from: 'tool', text: 'Bash: tail log' }] },
+    });
+
+    // When no repair runs (e.g. repair.auto off), the card offers manual start.
     const { be, calls, on, settle } = world();
     on('GET', `${P}/jobs`, { json: [warned('w1')] });
     await be.start();
     await settle();
     let j = warnedJob(be.snapshot(), 'atlas')!;
-    // Asked once for a session started elsewhere (none); nothing starts by itself.
     expect(calls.filter(c => c.path === `${P}/vms/atlas/repair`).length).toBe(1);
     expect(posts(calls)).toEqual([]);
     expect(j).toMatchObject({ state: 'done', repair: null, canRepair: true });

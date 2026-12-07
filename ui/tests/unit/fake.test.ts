@@ -452,16 +452,23 @@ describe('FakeBackend', () => {
     expect(be.snapshot().vms[0].agents.find(a => a.id === 'codex')!.signedIn).toBe(true);
   });
 
-  it('repairs a job with warnings only when asked, then reprovisions', () => {
+  it('starts the repair agent automatically on a job with warnings, and reprovisions after a fix', () => {
     const be = new FakeBackend({ scene: 'warned', tick: 10 });
-    be.setRepairChat(be.snapshot().vms.find(v => v.id === 'atlas')!.hostId, true);
-    run(500);
+    const hostId = be.snapshot().vms.find(v => v.id === 'atlas')!.hostId;
     let j = warnedJob(be.snapshot(), 'atlas')!;
-    expect(j).toMatchObject({ canRepair: true, repair: null });
+    expect(j).toMatchObject({
+      canRepair: false,
+      repair: { auto: true, state: 'working', t3Thread: { title: 'Construct repair: provision warnings' } },
+    });
+    // Stopping it offers the button again; restarting in chat mode takes a reply and reprovisions on fix.
+    be.stopRepair(j.id);
+    j = warnedJob(be.snapshot(), 'atlas')!;
+    expect(j).toMatchObject({ canRepair: true, repair: { state: 'stopped', outcome: 'Stopped' } });
+    be.setRepairChat(hostId, true);
     be.startRepair(j.id);
     run(500);
     j = warnedJob(be.snapshot(), 'atlas')!;
-    expect(j).toMatchObject({ canRepair: false, repair: { state: 'asking' } });
+    expect(j).toMatchObject({ canRepair: false, repair: { auto: false, state: 'asking' } });
     be.replyRepair(j.id, 'stop them');
     run(40);
     expect(warnedJob(be.snapshot(), 'atlas')!.repair!.state).toBe('done');

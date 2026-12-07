@@ -4,7 +4,7 @@ namespace Constructd.Api.Repair;
 
 /// <summary>
 /// Follows the engine's change stream and hands every ended job to <see cref="RepairSessions"/>, which starts
-/// the repair of a failed provision, reinstall or restore when the host allows it.
+/// the repair of a failed provision, reinstall or restore, or one that succeeded with warnings, when the host allows it.
 /// </summary>
 public sealed class RepairTrigger(ChangeFeed changes, RepairSessions repairs, ILogger<RepairTrigger> logger) : BackgroundService
 {

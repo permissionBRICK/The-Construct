@@ -27,7 +27,7 @@ public static class RepairEndpoints
         api.MapPost("/vms/{name}/repair", StartAsync).RequireAuthorization(Policies.User).Audited("vm.repair")
             .Produces<RepairSessionResponse>(StatusCodes.Status202Accepted).WithName("StartVmRepair")
             .WithDescription("Starts the repair agent on the VM's latest provision, reinstall or restore that failed, or that succeeded with warnings " +
-                "(failed optional steps; such a job is repaired only by request, and after the fix the VM is provisioned, never reinstalled or restored again); " +
+                "(failed optional steps; after the fix the VM is provisioned, never reinstalled or restored again); " +
                 "it opens on the requester's device (`startedHere`). " +
                 "409: `no-failed-job` (the latest job neither failed nor has warnings), `not-repairable`, `repair-running` (with `sessionId`), `operation-in-progress`, `vm-endpoint-unknown`.");
         api.MapGet("/vms/{name}/repair/{id}", GetAsync).RequireAuthorization(Policies.User)

@@ -110,8 +110,15 @@ export class FakeBackend implements Backend {
           ],
         };
         break;
-      // A reprovision that succeeded although an optional step failed (finding 41); an agent fixes it only when asked.
-      case 'warned': d.jobs.push({ ...this.newJob('atlas', 'reprovision', REPROVISION_STEPS.length - 1, 100), state: 'done', warnings: ['Generating runtime config'], canRepair: true }); break;
+      // A reprovision that succeeded although an optional step failed (finding 41); starts the repair agent by itself when repair.auto is on.
+      case 'warned': {
+        const j = { ...this.newJob('atlas', 'reprovision', REPROVISION_STEPS.length - 1, 100), state: 'done' as const, warnings: ['Generating runtime config'] };
+        const auto = this.hostOf(j.vmId)?.repairAuto !== false;
+        j.repair = auto ? newRepair(true, this.hostOf(j.vmId)?.repairChat === true, true) : null;
+        j.canRepair = !auto;
+        d.jobs.push(j);
+        break;
+      }
       // A guest from before the sign-in helper: it reports its agents but not their sign-in (finding 11).
       case 'old-guest': for (const a of d.vms[0].agents) a.signedIn = null; break;
       // Shared profiles from a company config repo (design 9.7), one changed here and upstream.
@@ -545,7 +552,7 @@ export class FakeBackend implements Backend {
   startRepair(jobId: string) {
     const j = this.s.jobs.find(x => x.id === jobId);
     if (!j || !repairsOn(j) || !j.canRepair) return;
-    this.set(d => { const x = this.job(d, jobId)!; x.repair = newRepair(false, this.hostOf(x.vmId)?.repairChat === true); x.canRepair = false; });
+    this.set(d => { const x = this.job(d, jobId)!; x.repair = newRepair(false, this.hostOf(x.vmId)?.repairChat === true, Boolean(x.warnings?.length)); x.canRepair = false; });
     this.repairScript(jobId);
   }
 
@@ -1413,12 +1420,12 @@ function firstRun(extra: Partial<FirstRun> = {}): FirstRun {
 }
 
 /** The repair of a failed job: by default a T3 Code thread in the VM, with `repair.chat` the agent answered in Construct's chat. */
-/** The repair agent works on a failed job and, asked for by hand, on one that succeeded with warnings. */
+/** The repair agent works on a failed job and on one that succeeded with warnings. */
 const repairsOn = (j: Job) => j.state === 'failed' || (j.state === 'done' && !!j.warnings?.length);
 
-const newRepair = (auto = true, chat = false): NonNullable<Job['repair']> => ({
+const newRepair = (auto = true, chat = false, warned = false): NonNullable<Job['repair']> => ({
   agent: chat ? 'Claude Code' : 'T3 Code', state: 'working', messages: [{ from: 'agent', text: REPAIR_SCRIPT[0] }],
-  t3Thread: chat ? null : { environmentId: '6f1c0b9e-2d4a-4c55-9a41-0e2b7c1d5f60', threadId: 'thread-repair', title: 'Construct repair: provision failed' },
+  t3Thread: chat ? null : { environmentId: '6f1c0b9e-2d4a-4c55-9a41-0e2b7c1d5f60', threadId: 'thread-repair', title: warned ? 'Construct repair: provision warnings' : 'Construct repair: provision failed' },
   outcome: null, at: '14:02', auto,
 });
 

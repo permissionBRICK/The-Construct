@@ -437,13 +437,14 @@ running VM is written once more.
 ### The repair agent
 
 When a `provision`, `reinstall` or `restore` job fails in a guest step (a provision or reinstall with
-`failedSteps`, a restore whose guest side failed), the engine starts the repair agent on the VM (design 11.5,
+`failedSteps`, a restore whose guest side failed), or a `provision` or `reinstall` succeeds although optional
+guest steps failed (its `warnings`), the engine starts the repair agent on the VM (design 11.5,
 S26) unless the host setting `repair.auto` (`PUT /host/config`, default `true`) is off. It runs
 `bin/construct-repair-agent.sh` as root over SSH with the job's part of the prompt (the `fixPrompt`, the end of
 the job's log); the script adds `config/repair-prompt.md` and reports JSON lines. When the
-failed run rebooted the VM, the repair waits up to five minutes for SSH first. A `provision` or `reinstall` that
-succeeded although optional guest steps failed (its `warnings`) is repaired only by hand (owner, 2026-11-22): the
-prompt says the job finished and which steps failed, and the T3 Code thread is named after the warnings (`--warned`).
+run rebooted the VM, the repair waits up to five minutes for SSH first. For a job that succeeded with warnings,
+the prompt says the job finished and which steps failed, and the T3 Code thread is named after the warnings
+(`--warned`).
 
 By default (owner, 2026-11-21) the script starts the repair as a T3 Code thread in the VM (`--via t3`: `t3 thread
 start` in the project "Construct repair", folder `/var/lib/construct/repair`) and follows its runs with `t3 thread
@@ -480,9 +481,10 @@ One session per VM. A job that takes the VM's operation gate (a provision, a pow
 a delete) ends the repair first and waits until its processes on the VM are gone (`outcome: superseded`);
 background passes that only look at the VM do not. When the agent ends saying it fixed the cause, the engine
 retries the failed job once by the retry route's rules (`retryJobId`, or `retryRefused` with the reason: a
-restore needs its backup's key from a device), and a retry that fails starts no second repair; a repair by
-hand still can. After the fix of a job with warnings the engine runs a `provision` of the VM with its stored
-settings instead, under the same rules and marking, never the reinstall again (it would undo a fix made inside the VM). The output can hold what the VM holds: it lives in the engine's memory only, never in the
+restore needs its backup's key from a device), and a retry that fails or ends with warnings again starts no second
+automatic repair; a repair by hand still can. After the fix of a job with warnings the engine runs a `provision` of
+the VM with its stored settings instead, under the same rules and marking, never the reinstall again (it would undo a
+fix made inside the VM). The output can hold what the VM holds: it lives in the engine's memory only, never in the
 database or a log, and an engine restart ends every session.
 
 ### Signing in to the coding agents
