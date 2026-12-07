@@ -257,8 +257,8 @@ export function JobBlock({ job, vm }: { job: Job; vm: Vm }) {
   );
 }
 
-/** A job that succeeded although optional steps failed (a forward that did not open): what failed, its log, put away
-    with the cross. Calm: nothing to fix before the VM is used; an agent fixes it when asked, never by itself. */
+/** A job that succeeded although optional steps failed (a forward that did not open): what failed, its log, its repair
+    session (started by itself when the host allows it, or by hand), put away with the cross. */
 export function WarnedBlock({ job, vm }: { job: Job; vm: Vm }) {
   const { be } = useApp();
   const [log, setLog] = useState(false);

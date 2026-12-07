@@ -199,9 +199,9 @@ export interface Job {
   to?: string;
   /** For an update: 'all' was started by Update everything, 'vm' by "only this VM" (this device stays). */
   scope?: 'all' | 'vm';
-  /** The repair agent, started when the job failed. Null when the VM cannot run an agent. */
+  /** The repair agent, started when the job failed or ended with warnings. Null when none ran. */
   repair: Repair | null;
-  /** A failed job without a running repair: "Let an agent fix it" starts one. */
+  /** A failed or warned job without a running repair: "Let an agent fix it" starts one. */
   canRepair?: boolean;
   /** A job that succeeded although optional steps failed: their titles. */
   warnings?: string[];
@@ -363,7 +363,7 @@ export interface Host {
   problem?: string | null;
   /** A solo host (the engine on the user's own PC): whether other devices on the LAN reach it. Undefined elsewhere. */
   lan?: boolean;
-  /** Admin only: the repair agent starts by itself when a job fails (`repair.auto`). Undefined: not read. */
+  /** Admin only: the repair agent starts by itself when a job fails or finishes with warnings (`repair.auto`). Undefined: not read. */
   repairAuto?: boolean;
   /** Admin only: the repair runs in Construct's chat instead of a T3 Code thread in the VM (`repair.chat`). Undefined: not read. */
   repairChat?: boolean;
@@ -681,7 +681,7 @@ export interface Backend {
   updateVm(vmId: string): void;
   stopJob(jobId: string): void;
   retryJob(jobId: string): void;
-  /** Starts the repair agent on a failed job ("Let an agent fix it"). */
+  /** Starts the repair agent on a failed or warned job ("Let an agent fix it"). */
   startRepair(jobId: string): void;
   /** Sends one reply while the repair agent waits for one. */
   replyRepair(jobId: string, text: string): void;
@@ -790,7 +790,7 @@ export interface Backend {
   updateHostVms(hostId: string): void;
   /** A solo host: let devices on the LAN reach it (before a second device pairs). */
   setLanAccess(hostId: string, on: boolean): void;
-  /** The host setting `repair.auto`: the repair agent starts by itself when a job fails. */
+  /** The host setting `repair.auto`: the repair agent starts by itself when a job fails or finishes with warnings. */
   setRepairAuto(hostId: string, on: boolean): void;
   /** The host setting `repair.chat`: the repair runs in Construct's chat instead of a T3 Code thread in the VM. */
   setRepairChat(hostId: string, on: boolean): void;

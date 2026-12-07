@@ -89,6 +89,30 @@ public sealed class RepairDeviceTests
     }
 
     [Fact]
+    public async Task The_device_that_started_a_provision_with_warnings_is_told_its_automatic_repair_started_there()
+    {
+        var h = await ProvisionHarness.StartAsync(new FakeSshRunner { Provision = _ => (3, FakeSshRunner.WithErrors(("Installing SDKs", 2, "/var/log/construct/provision/step-0.log"))) });
+        await using var _ = h;
+        JobRetryTests.Installed(h);
+        var (devices, laptop) = await UserDevices.StartAsync(h.App, "alice");
+        using var __ = devices;
+        var desktop = await devices.PairAsync("desktop");
+
+        var response = await laptop.PostJsonAsync($"/api/v1/vms/{Vm}/jobs",
+            new { kind = "provision", requestId = "warn-1", commit = ProvisionHarness.Commit, desired = ProvisionHarness.Desired() });
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var id = (await response.ReadAsync<VmJobAcceptedResponse>()).JobId;
+        var warned = await laptop.WaitForJobAsync(id);
+        Assert.Equal(JobState.Succeeded, warned.State);
+        Assert.Equal(["Installing SDKs"], warned.Warnings);
+
+        var session = await WaitingAsync(laptop, id);
+        Assert.True(session.Automatic);
+        Assert.True(session.StartedHere);
+        Assert.False((await ReadAsync(desktop))!.StartedHere);
+    }
+
+    [Fact]
     public async Task A_repair_asked_for_by_hand_started_on_the_device_that_asked_and_a_job_without_a_device_token_has_none()
     {
         var (h, devices, laptop, desktop) = await StartAsync();

@@ -646,7 +646,7 @@ export type RepairSession = E['schemas']['RepairSessionResponse'];
 export type RepairLine = E['schemas']['RepairLineResponse'];
 /** Engine job kinds the repair agent works on when they failed. */
 const REPAIRABLE = new Set(['provision', 'reinstall', 'restore']);
-/** Kinds whose warnings (optional steps that failed) it works on, asked for by hand only: a restore's are not its. */
+/** Kinds whose warnings (optional steps that failed) it works on: a restore's have no fix prompt. */
 const WARNINGS_REPAIRABLE = new Set(['provision', 'reinstall']);
 
 /** Whether the repair agent can work on a job: one that failed, or one that succeeded with warnings. */

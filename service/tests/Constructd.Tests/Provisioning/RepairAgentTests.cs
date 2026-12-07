@@ -322,7 +322,7 @@ public sealed class RepairAgentTests
     private static FakeSshRunner Warning() => new() { Provision = _ => (3, FakeSshRunner.WithErrors(("Installing SDKs", 2, Log))) };
 
     [Fact]
-    public async Task A_provision_with_warnings_is_repaired_only_by_hand_and_its_fix_provisions_the_vm_again()
+    public async Task A_provision_with_warnings_starts_the_repair_agent_automatically_and_its_fix_provisions_the_vm_again()
     {
         await using var h = await ProvisionHarness.StartAsync(Warning());
         JobRetryTests.Installed(h);
@@ -332,17 +332,9 @@ public sealed class RepairAgentTests
         Assert.Equal(JobState.Succeeded, warned.State);
         Assert.Equal(["Installing SDKs"], warned.Warnings);
 
-        // Never by itself, although the host repairs failed jobs by itself.
-        await Task.Delay(500);
-        Assert.Empty(Guests(h).Sessions);
-        Assert.Equal(HttpStatusCode.NotFound, (await h.Client.GetAsync($"/api/v1/vms/{ProvisionHarness.Vm}/repair")).StatusCode);
-
-        var started = await h.Client.PostAsync($"/api/v1/vms/{ProvisionHarness.Vm}/repair", null);
-        Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
-        var session = await started.ReadAsync<RepairSessionResponse>();
-        Assert.Equal((warned.Id, JobKinds.Provision, false), (session.JobId, session.JobKind, session.Automatic));
-        // The run rebooted the VM: the agent starts once it answers again.
-        await InState(h.Client, "waiting");
+        // Starts by itself, just like a failure, once the rebooted VM answers again.
+        var session = await InState(h.Client, "waiting");
+        Assert.Equal((warned.Id, JobKinds.Provision, true), (session.JobId, session.JobKind, session.Automatic));
         var guest = Assert.Single(Guests(h).Sessions);
         Assert.EndsWith(" --via t3 --kind provision --warned' 2>&1", guest.Command, StringComparison.Ordinal);
         var prompt = Encoding.UTF8.GetString(Convert.FromBase64String(guest.Command.Split("--prompt-b64 ")[1].Split('\'', ' ')[0]));
@@ -351,18 +343,47 @@ public sealed class RepairAgentTests
         Assert.Contains("When the cause is fixed, the engine provisions this VM again.", prompt, StringComparison.Ordinal);
 
         h.App.Clock.Advance(TimeSpan.FromMinutes(1));
-        // The provision after the fix fails: as the fix's one run it starts no repair by itself.
-        h.Ssh.Provision = Failing().Provision;
+        // The provision after the fix ends with warnings again: as the fix's one run it starts no second automatic repair.
         (await h.Client.PostAsJsonAsync($"/api/v1/vms/{ProvisionHarness.Vm}/repair/{session.Id}/reply", new { text = "A" })).EnsureSuccessStatusCode();
         var ended = await InState(h.Client, "ended");
         Assert.Equal("fixed", ended.Outcome);
         Assert.Contains(ended.Lines, l => l.Kind == "retry" && l.Text == $"The VM is provisioned again (job {ended.RetryJobId}).");
         var retry = await h.Client.WaitForJobAsync(ended.RetryJobId!);
-        Assert.Equal((JobKinds.Provision, JobState.Failed), (retry.Kind, retry.State));
+        Assert.Equal((JobKinds.Provision, JobState.Succeeded), (retry.Kind, retry.State));
+        Assert.Equal(["Installing SDKs"], retry.Warnings);
         var stored = (await h.App.Service<Constructd.Core.Abstractions.IJobQueryStore>().ListAsync(default)).Single(j => j.Id == retry.Id);
         Assert.Equal("retry:" + warned.Id, stored.OperationKey);
         await Task.Delay(300);
         Assert.Single(Guests(h).Sessions);
+
+        // By hand it may still be repaired.
+        var manual = await h.Client.PostAsync($"/api/v1/vms/{ProvisionHarness.Vm}/repair", null);
+        Assert.Equal(HttpStatusCode.Accepted, manual.StatusCode);
+        var again = await manual.ReadAsync<RepairSessionResponse>();
+        Assert.Equal((retry.Id, false), (again.JobId, again.Automatic));
+    }
+
+    [Fact]
+    public async Task With_automatic_repair_off_warnings_start_none_and_a_request_does()
+    {
+        await using var h = await ProvisionHarness.StartAsync(Warning());
+        JobRetryTests.Installed(h);
+        var admin = await h.App.CreateUserClientAsync("root", Role.Admin);
+        (await admin.PutAsJsonAsync("/api/v1/host/config", new { repair = new { auto = false } })).EnsureSuccessStatusCode();
+        var warned = await h.RunAsync("click-1");
+        Assert.Equal(JobState.Succeeded, warned.State);
+        Assert.Equal(["Installing SDKs"], warned.Warnings);
+
+        await Task.Delay(500);
+        Assert.Empty(Guests(h).Sessions);
+        Assert.Equal(HttpStatusCode.NotFound, (await h.Client.GetAsync($"/api/v1/vms/{ProvisionHarness.Vm}/repair")).StatusCode);
+
+        var started = await h.Client.PostAsync($"/api/v1/vms/{ProvisionHarness.Vm}/repair", null);
+        Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
+        var session = await started.ReadAsync<RepairSessionResponse>();
+        Assert.Equal((warned.Id, JobKinds.Provision, false), (session.JobId, session.JobKind, session.Automatic));
+        await InState(h.Client, "waiting");
+        Assert.EndsWith(" --via t3 --kind provision --warned' 2>&1", Assert.Single(Guests(h).Sessions).Command, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -370,6 +391,8 @@ public sealed class RepairAgentTests
     {
         await using var h = await ProvisionHarness.StartAsync(Warning());
         JobRetryTests.Installed(h);
+        var admin = await h.App.CreateUserClientAsync("root", Role.Admin);
+        (await admin.PutAsJsonAsync("/api/v1/host/config", new { repair = new { auto = false } })).EnsureSuccessStatusCode();
         var first = await h.RunAsync("click-1");
         h.App.Clock.Advance(TimeSpan.FromMinutes(1));
         var second = await h.RunAsync("click-2");

@@ -95,19 +95,19 @@ public sealed class RepairRefusedException(int status, string code, string messa
 
 /// <summary>
 /// The repair sessions, one at a time per VM (design 11.5, S26). A session starts when a
-/// <c>provision</c>, <c>reinstall</c> or <c>restore</c> job fails with failed guest steps (unless the host's
-/// <c>repair.auto</c> is off) or by request; a job that succeeded with failed optional steps (its warnings) is repaired
-/// only by request. It runs <c>bin/construct-repair-agent.sh</c> on the VM over SSH,
+/// <c>provision</c>, <c>reinstall</c> or <c>restore</c> job fails with failed guest steps, or when a
+/// <c>provision</c> or <c>reinstall</c> succeeds with failed optional steps (its warnings), unless the host's
+/// <c>repair.auto</c> is off — or by request. It runs <c>bin/construct-repair-agent.sh</c> on the VM over SSH,
 /// which starts a T3 Code thread in the VM and follows it (or, with <c>repair.chat</c> or without T3 Code there,
 /// runs the agent directly),
 /// keeps its last <see cref="RepairScript.MaxLines"/> lines, and announces itself on the change stream
 /// (<c>repair.started</c>, <c>repair.output</c> at most once a second, <c>repair.ended</c>). A job that takes
 /// the VM's operation gate ends the session first (<see cref="RepairAwareVmOperationGate"/>), so a repair and
 /// a lifecycle job never run on one VM together. When the agent ends saying it fixed the cause, the failed job
-/// is retried once; a retry that fails again starts no repair. After the fix of a job with warnings the VM is
-/// provisioned once instead (a reinstall run again would undo a fix made inside the VM). A session remembers the device
-/// it opens on: an automatic one the failed job's (<see cref="JobDevices"/>), one asked for the requester's; only that
-/// device reads <c>startedHere</c>, and its device agent opens T3 Desktop on the session's thread.
+/// is retried once; a retry that fails or ends with warnings again starts no automatic repair. After the fix of a job
+/// with warnings the VM is provisioned once instead (a reinstall run again would undo a fix made inside the VM). A
+/// session remembers the device it opens on: an automatic one the job's (<see cref="JobDevices"/>), one asked for the
+/// requester's; only that device reads <c>startedHere</c>, and its device agent opens T3 Desktop on the session's thread.
 /// </summary>
 public sealed class RepairSessions(IServiceProvider services, InMemoryVmOperationGate gates, IGuestSessionRunner guests,
     ISshRunner ssh, IProvisionTargets targets, IJobStore jobs, IJobQueryStore history, IVmRepository vms, IHostConfigStore config,
@@ -122,7 +122,7 @@ public sealed class RepairSessions(IServiceProvider services, InMemoryVmOperatio
     // VM name -> its latest session (ended ones stay readable until the next starts).
     private readonly ConcurrentDictionary<string, RepairSession> _byVm = new(StringComparer.OrdinalIgnoreCase);
 
-    // Jobs the engine retried after a fix (one with warnings by a provision): the retry's failure starts no repair.
+    // Jobs the engine retried after a fix (one with warnings by a provision): the retry's failure or warnings start no automatic repair.
     private readonly ConcurrentDictionary<string, byte> _retried = new(StringComparer.Ordinal);
 
     /// <summary>How long a repair asked for by hand waits for a short operation (a reconcile pass) on the VM.</summary>
@@ -134,17 +134,18 @@ public sealed class RepairSessions(IServiceProvider services, InMemoryVmOperatio
     public RepairSession? Find(string vm, string id) =>
         Latest(vm) is { } session && string.Equals(session.Id, id, StringComparison.Ordinal) ? session : null;
 
-    /// <summary>Whether a job's failure may start a repair by itself.</summary>
+    /// <summary>Whether a job's failure or warnings may start a repair by itself.</summary>
     public async Task<bool> AutomaticAsync(CancellationToken ct) => (await ConfigAsync(ct)).Auto;
 
     private async Task<RepairConfig> ConfigAsync(CancellationToken ct) =>
         await config.GetAsync<RepairConfig>("repair", ct) ?? HostAdminDefaults.Repair;
 
-    /// <summary>Called for each job that ended: starts the repair of a failed lifecycle job when the host allows it.</summary>
+    /// <summary>Called for each job that ended: starts the repair of a failed lifecycle job, or one that succeeded with warnings, when the host allows it.</summary>
     public async Task OnJobEndedAsync(string jobId, CancellationToken ct)
     {
         var job = await jobs.GetAsync(jobId, ct);
-        if (job is not { State: JobState.Failed, VmName: { } name } || !JobRetryRules.IsLifecycleKind(job.Kind)) return;
+        if (job is not { VmName: { } name } || !JobRetryRules.IsLifecycleKind(job.Kind)) return;
+        if (job.State != JobState.Failed && JobWarnings.Of(job) is null) return;
         // The retry after a fix carries the failed job's id in its request id (one retry per failed job).
         if (job.OperationKey is { } key && key.StartsWith("retry:", StringComparison.Ordinal) && _retried.ContainsKey(key["retry:".Length..])) return;
         if (Prompt(job) is null || !await AutomaticAsync(ct)) return;
@@ -199,7 +200,7 @@ public sealed class RepairSessions(IServiceProvider services, InMemoryVmOperatio
             var all = await history.ListAsync(ct);
             if (all.Any(j => Ownership.SameName(j.VmName, vm.Name) && j.State is JobState.Queued or JobState.Running))
                 throw new RepairRefusedException(409, "operation-in-progress", "A job runs on this VM.");
-            if (JobRetryRules.Refusal(failed, current, all, orSucceeded: !automatic) is { } refused)
+            if (JobRetryRules.Refusal(failed, current, all, orSucceeded: true) is { } refused)
                 throw new RepairRefusedException(refused.Status, refused.Code == "job-superseded" ? "job-superseded" : refused.Code, refused.Message);
             if (Latest(vm.Name) is { State: not RepairState.Ended } other)
                 throw new RepairRefusedException(409, "repair-running", "A repair already runs on this VM.", other.Id);
