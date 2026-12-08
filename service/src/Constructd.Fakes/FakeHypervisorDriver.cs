@@ -147,6 +147,8 @@ public sealed class FakeHypervisorDriver : IHypervisorDriver, IVmCpuDriver, IVmM
 
     /// <summary>Set to make the power operations throw, standing in for a failing hypervisor.</summary>
     public Exception? PowerFailure { get; set; }
+    /// <summary>Optional hook to fail <see cref="GetStateAsync"/> for a VM, standing in for a transient driver error.</summary>
+    public Func<string, Exception?>? StateFailure { get; set; }
     public VmState StateAfterStart { get; set; } = VmState.Running;
 
     /// <summary>Host name pattern the fake endpoint uses.</summary>
@@ -261,6 +263,7 @@ public sealed class FakeHypervisorDriver : IHypervisorDriver, IVmCpuDriver, IVmM
     public Task<VmState> GetStateAsync(string name, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (StateFailure?.Invoke(name) is { } failure) return Task.FromException<VmState>(failure);
         lock (_unknownReads)
         {
             if (_unknownReads.TryGetValue(name, out var left) && left > 0) { _unknownReads[name] = left - 1; return Task.FromResult(VmState.Unknown); }
