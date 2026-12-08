@@ -25,12 +25,29 @@ public sealed class ProvisionStart(LifecycleStart starts, IVmRepository vms, IHy
 
     /// <summary>
     /// Whether <paramref name="vm"/> is in a state its start leaves: off, saved or paused on a driver that can start VMs.
-    /// A state that cannot be read counts as not stopped, so the provision runs as it would have.
+    /// A state that cannot be read counts as not stopped, so a user-requested provision runs as it would have.
     /// </summary>
     public async Task<bool> StoppedAsync(Vm vm, CancellationToken ct)
     {
         if (!driver.Capabilities.Power) return false;
         try { return await driver.GetStateAsync(vm.Name, ct) is VmState.Off or VmState.Saved or VmState.Paused; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return false; }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="vm"/> is confirmed <see cref="VmState.Running"/>. Used by engine-initiated reprovisions
+    /// that never start a VM: a state that cannot be read, or a transitional state (<see cref="VmState.Unknown"/>), counts
+    /// as not running so a stopped, unreachable or shutting-down VM is skipped instead of failing over SSH.
+    /// </summary>
+    public async Task<bool> RunningAsync(Vm vm, CancellationToken ct)
+    {
+        try
+        {
+            var state = driver.Capabilities.Power
+                ? await driver.GetSettledStateAsync(vm.Name, ct)
+                : await driver.GetStateAsync(vm.Name, ct);
+            return state == VmState.Running;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException) { return false; }
     }
 

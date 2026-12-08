@@ -163,10 +163,13 @@ public sealed class ProvisionRequestException(int status, string code, string me
 /// (the engine's own provisions) a stopped VM is provisioned as it is, so its chains skip it before they submit.
 /// <paramref name="RotateVmToken"/>: a new VM token of that kind is issued once the job is admitted (the VM's gate held, not in
 /// maintenance, no other job), and the job hands it to the guest; a refused request never revokes the old one.
+/// <paramref name="RequireRunning"/>: for engine-initiated provisions that never start a VM, re-verify under the VM gate
+/// that the VM is confirmed <see cref="VmState.Running"/> before creating a job (closing the window where a concurrent
+/// idle save or shutdown stops the VM while waiting for the gate).
 /// </summary>
 public sealed record ProvisionSubmission(string RequestId, string? Commit, VmDesiredState? Desired, bool DeferProjectCommands, JobSecretBag Secrets,
     string Kind = JobKinds.Provision, string? BackupId = null, bool FreshImage = false, string? Device = null, bool StartStopped = false,
-    VmTokenKind? RotateVmToken = null, string? BackupMode = null);
+    VmTokenKind? RotateVmToken = null, string? BackupMode = null, bool RequireRunning = false);
 
 /// <summary>
 /// Accepts <c>provision</c>, <c>reinstall</c> and <c>restore</c> jobs (design 7.1): a repeated <c>requestId</c> returns the job it started,
@@ -344,8 +347,11 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
         // A provision the user asked for starts a stopped VM first; its address is known once it runs.
         var startFirst = request.Kind == JobKinds.Provision && request.StartStopped && await starter.StoppedAsync(vm, ct);
         // A reinstall finds its VM itself: a retry after the delete has none to dial yet.
-        var target = request.Kind == JobKinds.Reinstall || startFirst ? null : await targets.ResolveAsync(vm, ct)
-            ?? throw new ProvisionRequestException(409, "vm-endpoint-unknown", "The VM has no SSH endpoint the engine can dial.");
+        // A provision that requires a running VM verifies its state and resolves its endpoint under the VM gate.
+        var target = request.Kind == JobKinds.Reinstall || startFirst || (request.Kind == JobKinds.Provision && request.RequireRunning)
+            ? null
+            : await targets.ResolveAsync(vm, ct)
+                ?? throw new ProvisionRequestException(409, "vm-endpoint-unknown", "The VM has no SSH endpoint the engine can dial.");
 
         var id = Guid.NewGuid().ToString("n");
         var operation = vm.Kind == VmKind.Primary
@@ -369,6 +375,13 @@ public sealed class ProvisionJobs(IVmRepository vms, IJobStore jobs, IJobQuerySt
             vm = latest;
             if (vm.CurrentJobId is { } current && await jobs.GetAsync(current, ct) is { State: JobState.Queued or JobState.Running })
                 throw new ProvisionRequestException(409, "operation-in-progress", "Another job runs on this VM.", current);
+            if (request.Kind == JobKinds.Provision && request.RequireRunning)
+            {
+                if (!await starter.RunningAsync(vm, ct))
+                    throw new ProvisionRequestException(409, "vm-not-running", "The VM is not running.");
+                target = await targets.ResolveAsync(vm, ct)
+                    ?? throw new ProvisionRequestException(409, "vm-endpoint-unknown", "The VM has no SSH endpoint the engine can dial.");
+            }
             var entered = maintenance.TryEnter("mutation:" + request.Kind, id, vm.Name)
                 ?? throw new ProvisionRequestException(503, "maintenance", "The host is in maintenance.");
             handle = new GateHandle(operation, entered);

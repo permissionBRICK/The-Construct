@@ -313,6 +313,112 @@ public sealed class ProvisionStartTests
     }
 
     [Fact]
+    public async Task The_follow_up_of_a_host_update_skips_a_vm_whose_state_is_unknown()
+    {
+        await using var h = await StartAsync();
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutAsJsonAsync("/api/v1/me/updates", new { autoReprovision = true })).StatusCode);
+        await h.Client.CreateVmAsync("devbox2");
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutJsonAsync("/api/v1/vms/devbox2/desired", ProvisionHarness.Desired())).StatusCode);
+        h.App.Driver.SetState(ProvisionHarness.Vm, VmState.Unknown);
+
+        var row = UpdateTests.Row(new string('e', 32)) with { Commit = ProvisionHarness.Commit, State = HostUpdateState.Succeeded, Finished = DateTimeOffset.UtcNow };
+        await h.App.Service<IHostUpdateStore>().TryStartAsync(row, default);
+        await h.App.Service<HostAutoUpdateService>().TickAsync(default);
+
+        Assert.Equal(JobState.Succeeded, (await WaitForJobsAsync(h.App, "devbox2", 1)).State);
+        await Task.Delay(200);
+        Assert.Single(await ProvisionJobsAsync(h.App, ProvisionHarness.Vm));
+        Assert.Equal(0, Starts(h.App, ProvisionHarness.Vm));
+    }
+
+    [Fact]
+    public async Task The_follow_up_of_a_host_update_skips_a_vm_when_reading_its_state_throws()
+    {
+        await using var h = await StartAsync();
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutAsJsonAsync("/api/v1/me/updates", new { autoReprovision = true })).StatusCode);
+        await h.Client.CreateVmAsync("devbox2");
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutJsonAsync("/api/v1/vms/devbox2/desired", ProvisionHarness.Desired())).StatusCode);
+        h.App.Driver.StateFailure = name => string.Equals(name, ProvisionHarness.Vm, StringComparison.OrdinalIgnoreCase)
+            ? new InvalidOperationException("hyper-v unavailable")
+            : null;
+
+        var row = UpdateTests.Row(new string('f', 32)) with { Commit = ProvisionHarness.Commit, State = HostUpdateState.Succeeded, Finished = DateTimeOffset.UtcNow };
+        await h.App.Service<IHostUpdateStore>().TryStartAsync(row, default);
+        await h.App.Service<HostAutoUpdateService>().TickAsync(default);
+
+        Assert.Equal(JobState.Succeeded, (await WaitForJobsAsync(h.App, "devbox2", 1)).State);
+        await Task.Delay(200);
+        Assert.Single(await ProvisionJobsAsync(h.App, ProvisionHarness.Vm));
+        Assert.Equal(0, Starts(h.App, ProvisionHarness.Vm));
+    }
+
+    [Fact]
+    public async Task The_follow_up_of_a_host_update_skips_a_vm_stopped_while_waiting_on_the_vm_gate()
+    {
+        await using var h = await StartAsync();
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutAsJsonAsync("/api/v1/me/updates", new { autoReprovision = true })).StatusCode);
+        await h.Client.CreateVmAsync("devbox2");
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutJsonAsync("/api/v1/vms/devbox2/desired", ProvisionHarness.Desired())).StatusCode);
+
+        // Simulate idle-evaluate holding the VM gate while saving devbox: devbox is still Running when VmUpdates
+        // runs its pre-check, then becomes Saved before the gate is released.
+        var gate = h.App.Service<IVmOperationGate>();
+        var held = await gate.AcquireAsync(ProvisionHarness.Vm, "idle-evaluate", default);
+        try
+        {
+            var row = UpdateTests.Row(new string('a', 32)) with { Commit = ProvisionHarness.Commit, State = HostUpdateState.Succeeded, Finished = DateTimeOffset.UtcNow };
+            await h.App.Service<IHostUpdateStore>().TryStartAsync(row, default);
+            await h.App.Service<HostAutoUpdateService>().TickAsync(default);
+            await Task.Delay(150);
+            h.App.Driver.SetState(ProvisionHarness.Vm, VmState.Saved);
+        }
+        finally
+        {
+            await held.DisposeAsync();
+        }
+
+        Assert.Equal(JobState.Succeeded, (await WaitForJobsAsync(h.App, "devbox2", 1)).State);
+        await Task.Delay(200);
+        Assert.Single(await ProvisionJobsAsync(h.App, ProvisionHarness.Vm));
+        Assert.Equal(0, Starts(h.App, ProvisionHarness.Vm));
+        Assert.Equal(VmState.Saved, h.App.Driver.StateOf(ProvisionHarness.Vm));
+    }
+
+    [Fact]
+    public async Task The_follow_up_of_a_host_update_reprovisions_a_running_vm_after_brief_unknown_reads()
+    {
+        await using var h = await StartAsync();
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutAsJsonAsync("/api/v1/me/updates", new { autoReprovision = true })).StatusCode);
+        h.App.Driver.AnswerUnknown(ProvisionHarness.Vm, 2);
+
+        var row = UpdateTests.Row(new string('b', 32)) with { Commit = ProvisionHarness.Commit, State = HostUpdateState.Succeeded, Finished = DateTimeOffset.UtcNow };
+        await h.App.Service<IHostUpdateStore>().TryStartAsync(row, default);
+        await h.App.Service<HostAutoUpdateService>().TickAsync(default);
+
+        Assert.Equal(JobState.Succeeded, (await WaitForJobsAsync(h.App, ProvisionHarness.Vm, 2)).State);
+        Assert.Equal(0, Starts(h.App, ProvisionHarness.Vm));
+    }
+
+    [Fact]
+    public async Task The_follow_up_of_a_host_update_skips_an_unreachable_vm_without_power_control()
+    {
+        await using var h = await StartAsync();
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutAsJsonAsync("/api/v1/me/updates", new { autoReprovision = true })).StatusCode);
+        await h.Client.CreateVmAsync("devbox2");
+        Assert.Equal(HttpStatusCode.OK, (await h.Client.PutJsonAsync("/api/v1/vms/devbox2/desired", ProvisionHarness.Desired())).StatusCode);
+        h.App.Driver.Capabilities = new(Checkpoints: false, Suspend: false, Console: DriverConsole.None, Power: false);
+        h.App.Driver.SetState(ProvisionHarness.Vm, VmState.Unknown);
+
+        var row = UpdateTests.Row(new string('c', 32)) with { Commit = ProvisionHarness.Commit, State = HostUpdateState.Succeeded, Finished = DateTimeOffset.UtcNow };
+        await h.App.Service<IHostUpdateStore>().TryStartAsync(row, default);
+        await h.App.Service<HostAutoUpdateService>().TickAsync(default);
+
+        Assert.Equal(JobState.Succeeded, (await WaitForJobsAsync(h.App, "devbox2", 1)).State);
+        await Task.Delay(200);
+        Assert.Single(await ProvisionJobsAsync(h.App, ProvisionHarness.Vm));
+    }
+
+    [Fact]
     public async Task An_admins_every_vm_reprovision_skips_a_vm_that_is_off()
     {
         await using var h = await StartAsync();

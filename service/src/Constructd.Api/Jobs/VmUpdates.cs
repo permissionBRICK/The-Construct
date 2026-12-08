@@ -51,7 +51,7 @@ public sealed class VmUpdates(IVmRepository vms, IUserStore users, IJobStore job
     {
         var (job, _) = await services.GetRequiredService<ProvisionJobs>().SubmitAsync(vm, actor,
             new ProvisionSubmission("update-" + Guid.NewGuid().ToString("n"), null, null, false, new JobSecretBag(), Device: device,
-                StartStopped: startStopped), ct);
+                StartStopped: startStopped, RequireRunning: !startStopped), ct);
         return job;
     }
 
@@ -75,10 +75,10 @@ public sealed class VmUpdates(IVmRepository vms, IUserStore users, IJobStore job
                     // by somebody else is not touched.
                     if (await vms.GetAsync(name, stopping) is not { Deleting: false } vm ||
                         !Ownership.SameName(vm.Owner, owner) || vm.Created != created) continue;
-                    // The engine's own chain never starts a VM: one that is off keeps its update due until someone starts it.
-                    if (!startStopped && await starter.StoppedAsync(vm, stopping))
+                    // The engine's own chain never starts a VM: one that is not confirmed running keeps its update due until someone starts it.
+                    if (!startStopped && !await starter.RunningAsync(vm, stopping))
                     {
-                        logger.LogInformation("Reprovision of {Vm} after an update skipped: the VM is off. Its update stays due.", name);
+                        logger.LogInformation("Reprovision of {Vm} after an update skipped: the VM is not running. Its update stays due.", name);
                         continue;
                     }
 
