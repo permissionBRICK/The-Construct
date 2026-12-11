@@ -7,8 +7,10 @@
 # enable step made; if there is no backup it reverts the known transform
 #   includePartialMessages:!<vscode>.env.remoteName||!0
 #     -> includePartialMessages:!<vscode>.env.remoteName
-# A copy that carries neither the patch nor a backup is left untouched. Prints status
-# to stderr; exit 0 on success (best-effort, never fails).
+# A copy that carries neither the patch nor a backup is left untouched — including
+# builds that ship the flag unconditionally (`includePartialMessages:!0`, e.g.
+# claude-code 2.1.345), whose always-on stock behaviour is not ours to revert.
+# Prints status to stderr; exit 0 on success (best-effort, never fails).
 
 set -u
 

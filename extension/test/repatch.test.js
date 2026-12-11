@@ -140,5 +140,27 @@ function enableAll(home) {
   fs.rmSync(home, { recursive: true, force: true });
 })();
 
+// ── 2.1.345+ shape: upstream ships includePartialMessages:!0 (always on) ───────
+// The partial flag is live with no patch to re-apply: the probe reports patched,
+// and the enable scripts leave the file's flag untouched (the speech gate is the
+// real 2.1.345 one and still turns stock -> patched).
+(() => {
+  const V345 =
+    'a={includePartialMessages:!0,x:1};' +
+    'function f(){if(Q.env.remoteName||this.isConfined())return!1;}';
+  const { home, file } = makeHome(V345);
+  const before = probe(home);
+  eq("2.1.345 build: partial reported patched (upstream always-on)", before.partial, "patched");
+  eq("2.1.345 build: gate reported stock", before.gate, "stock");
+  enableAll(home);
+  const src = fs.readFileSync(file, "utf8");
+  ok("2.1.345: always-on flag left untouched", src.includes("includePartialMessages:!0,") && !src.includes("includePartialMessages:!0||"), src.slice(0, 120));
+  ok("2.1.345: speech gate neutralised", src.includes("remoteName&&!1||this.isConfined())return!1"));
+  const after = probe(home);
+  eq("2.1.345 after enable: partial still patched", after.partial, "patched");
+  eq("2.1.345 after enable: gate reported patched", after.gate, "patched");
+  fs.rmSync(home, { recursive: true, force: true });
+})();
+
 console.log(`\n  patch probe tests — ${pass}/${pass + fail} passed\n`);
 process.exit(fail ? 1 : 0);

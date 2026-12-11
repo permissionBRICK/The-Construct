@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # construct-patch-status — read-only probe of Construct's patches on the installed
 # anthropic.claude-code extension(s). It reports, per feature, one of:
-#   patched  — Construct's neutralised gate is present (the feature is live)
+#   patched  — Construct's neutralised gate is present (the feature is live), or
+#              upstream ships the feature unconditionally (`includePartialMessages:!0`,
+#              e.g. claude-code 2.1.345) — live with no patch to re-apply.
 #   stock    — the stock (un-patched) gate is present → a re-patch is needed. This
 #              is what a VS Code-start auto-update / --force reinstall leaves behind:
 #              a fresh extension.js with the original gate and no patch.
@@ -23,8 +25,10 @@
 set -u
 
 # ── partial-message streaming gate (matches construct-partial-streaming-enable.sh) ──
+# "patched" = the flag is on: our `||!0` neutralised gate, or upstream's own
+# always-on `includePartialMessages:!0` (2.1.345+; bounded against `!01`/`!0x…`).
 partial_has_patched() {
-  perl -0777 -ne 'exit(/includePartialMessages:\s*!\s*[A-Za-z_\$][A-Za-z0-9_\$]*\.env\.remoteName\|\|!0/ ? 0 : 1)' "$1"
+  perl -0777 -ne 'exit(/(?:includePartialMessages:\s*!\s*[A-Za-z_\$][A-Za-z0-9_\$]*\.env\.remoteName\|\|!0|includePartialMessages:\s*!\s*0(?![0-9A-Za-z_\$]))/ ? 0 : 1)' "$1"
 }
 partial_has_stock() {
   perl -0777 -ne 'exit(/includePartialMessages:\s*!\s*[A-Za-z_\$][A-Za-z0-9_\$]*\.env\.remoteName(?!\|\|!0)/ ? 0 : 1)' "$1"

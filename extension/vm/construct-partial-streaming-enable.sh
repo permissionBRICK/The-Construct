@@ -24,8 +24,14 @@
 # `||!0` suffix is skipped; a build without the known gate is left untouched and
 # reported. construct-partial-streaming-disable.sh undoes it.
 #
+# Builds that ship the flag unconditionally (`includePartialMessages:!0`, e.g.
+# claude-code 2.1.345) dropped the remoteName gate: the feature is already on, so
+# such a copy is recognised, left byte-for-byte untouched (no backup), and reported
+# as patched — nothing to neutralise, nothing for disable to undo.
+#
 # Prints a short status to stderr; a machine-readable CONSTRUCT_PARTIAL_PATCHED=<0|1>
-# to stdout; exit 0 on success (best-effort, never fails provisioning).
+# to stdout (1 = the flag is on: our neutralised gate, or upstream's own always-on
+# form); exit 0 on success (best-effort, never fails provisioning).
 
 set -u
 
@@ -42,6 +48,12 @@ has_stock_gate() {
   perl -0777 -ne 'exit(/includePartialMessages:\s*!\s*[A-Za-z_\$][A-Za-z0-9_\$]*\.env\.remoteName(?!\|\|!0)/ ? 0 : 1)' "$1"
 }
 
+# 2.1.345+ ships `includePartialMessages:!0` (flag unconditionally on). Bounded so
+# `!01`/`!0x…` (falsy) and `!0abc` never count as the always-true literal.
+has_always_on_flag() {
+  perl -0777 -ne 'exit(/includePartialMessages:\s*!\s*0(?![0-9A-Za-z_\$])/ ? 0 : 1)' "$1"
+}
+
 apply_patch_to() {
   f="$1"
   [ -f "$f" ] || return 0
@@ -51,6 +63,11 @@ apply_patch_to() {
     return 0
   fi
   if ! has_stock_gate "$f"; then
+    if has_always_on_flag "$f"; then
+      log "partial streaming already always-on in $f (upstream includePartialMessages:!0) — left untouched."
+      patched_any=1
+      return 0
+    fi
     log "no known partial-message gate in $f (unrecognised build) — left untouched."
     return 0
   fi

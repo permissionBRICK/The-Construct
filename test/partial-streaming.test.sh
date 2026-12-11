@@ -80,5 +80,28 @@ rm -f "${file3}.construct-partial.bak"
 HOME="$home3" bash "$DISABLE" >"$out" 2>/dev/null
 ok "disable: fallback reverts renamed import" contains 'includePartialMessages:!abc123_$.env.remoteName,promptSuggestions' "$file3"
 
+# 2.1.345+ ships the flag unconditionally (includePartialMessages:!0): the remoteName
+# gate is gone, the feature is already on, so enable/disable leave the file untouched
+# and enable reports the flag live.
+home4="${tmp}/home4"
+orig4='x={includePartialMessages:!0,agentProgress:1}'
+file4="$(make_ext "$home4" "$orig4")"
+HOME="$home4" bash "$ENABLE" >"$out" 2>/dev/null
+ok "enable: leaves upstream always-on !0 untouched" test "$(cat "$file4")" = "$orig4"
+ok "enable: always-on build reports the flag live" grep -qF 'CONSTRUCT_PARTIAL_PATCHED=1' "$out"
+ok "enable: always-on build adds no suffix" test "$(count_fixed '||!0' "$file4")" = "0"
+ok "enable: always-on build writes no backup" test ! -e "${file4}.construct-partial.bak"
+HOME="$home4" bash "$ENABLE" >"$out" 2>/dev/null
+ok "enable x2: always-on build still untouched" test "$(cat "$file4")" = "$orig4"
+HOME="$home4" bash "$DISABLE" >"$out" 2>/dev/null
+ok "disable: leaves upstream always-on !0 untouched" test "$(cat "$file4")" = "$orig4"
+
+# The always-on literal is bounded: !01 / !0x… are falsy and must not count as live.
+home5="${tmp}/home5"
+file5="$(make_ext "$home5" 'x={includePartialMessages:!01,agentProgress:1}')"
+HOME="$home5" bash "$ENABLE" >"$out" 2>/dev/null
+ok "enable: rejects !01 as always-on" test "$(count_fixed '||!0' "$file5")" = "0"
+ok "enable: !01 build reports not patched" grep -qF 'CONSTRUCT_PARTIAL_PATCHED=0' "$out"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
