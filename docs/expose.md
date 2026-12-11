@@ -447,7 +447,12 @@ Each run evaluates four probes and posts the result to
 | `t3-thread-running` | The T3 Code database (`~/.t3/userdata/statev2.sqlite`, or `state.sqlite` before T3 Code 0.1.0) has a thread with a run that is starting, running or waiting on its background work, is not deleted, and is not waiting on the user (no pending question, approval or secret request). A thread blocked on the user is *not* busy — nobody is going to answer it while the VM sits unattended. |
 | `provisioning` | `/run/construct/provisioning` exists **and** the PID it contains is still alive. `provision.sh` writes the marker at the start of a run and removes it at the end; the PID check is what keeps a run killed mid-flight (dropped SSH, reboot) from pinning the VM as busy forever. |
 
-`busy` is `true` when any reason fired. The heartbeat is deliberately generous — a false
+When no probe finds work, the reporter sends `busy: false`. In that case the reasons array
+can carry `ssh-watch:<peer-ip>:<port> <guest-ip>:<port>` for each live notification watch.
+The host ignores a matching SSH relay socket only while the report is fresh. Other SSH sessions,
+application forwards and HTTPS connections still count for idle and memory pressure decisions.
+
+`busy` is `true` when any activity probe fired. The heartbeat is deliberately generous — a false
 `busy` costs some host RAM until the next tick, a false idle kills someone's unattended job.
 The reporter deliberately does **not** look at CPU usage or terminal output: resident
 servers (a language server, a dev server, a T3 Code daemon) burn CPU and print forever, and

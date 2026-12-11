@@ -23,7 +23,7 @@ public enum RepairState
 
 /// <summary>
 /// One repair agent run on a VM (design 11.5). Its output lives only here, in memory: never in the
-/// database or a log, since it can hold whatever the VM holds. An engine restart ends it.
+/// database or a log, since it can hold whatever the VM holds. Only the identifiers needed to follow a T3 thread survive a clean restart.
 /// </summary>
 public sealed class RepairSession
 {
@@ -170,7 +170,10 @@ public sealed class RepairSessions(IServiceProvider services, InMemoryVmOperatio
     /// none). The job (failed, or succeeded with warnings) must be the VM's latest lifecycle job and no job may run on the
     /// VM; the VM's gate is held while the session is set up.
     /// </summary>
-    public async Task<RepairSession> StartAsync(Vm vm, Job failed, bool automatic, string? device, CancellationToken ct)
+    public Task<RepairSession> StartAsync(Vm vm, Job failed, bool automatic, string? device, CancellationToken ct) =>
+        StartCoreAsync(vm, failed, automatic, device, null, ct);
+
+    private async Task<RepairSession> StartCoreAsync(Vm vm, Job failed, bool automatic, string? device, Resume? resume, CancellationToken ct)
     {
         if (Latest(vm.Name) is { State: not RepairState.Ended } running)
             throw new RepairRefusedException(409, "repair-running", "A repair already runs on this VM.", running.Id);
@@ -178,7 +181,7 @@ public sealed class RepairSessions(IServiceProvider services, InMemoryVmOperatio
             "The job did not fail in a step an agent on the VM can repair.");
         var target = await targets.ResolveAsync(vm, ct)
             ?? throw new RepairRefusedException(409, "vm-endpoint-unknown", "The VM has no SSH endpoint the engine can dial.");
-        var inT3 = !(await ConfigAsync(ct)).Chat;
+        var inT3 = resume is not null || !(await ConfigAsync(ct)).Chat;
 
         var id = Guid.NewGuid().ToString("n");
         IAsyncDisposable? gate;
@@ -205,12 +208,15 @@ public sealed class RepairSessions(IServiceProvider services, InMemoryVmOperatio
             if (Latest(vm.Name) is { State: not RepairState.Ended } other)
                 throw new RepairRefusedException(409, "repair-running", "A repair already runs on this VM.", other.Id);
 
-            var session = new RepairSession(id, current, failed, automatic, clock.UtcNow) { Target = target, Device = device };
+            var command = RepairScript.StartCommand(id, prompt, target.IsRoot, inT3, failed.Kind,
+                warned: failed.State == JobState.Succeeded, resumeThread: resume?.Thread);
+            var session = new RepairSession(id, current, failed, automatic, resume?.Started ?? clock.UtcNow) { Target = target, Device = device };
+            if (resume is not null)
+                session.Agent = new("t3", "t3", new(resume.Environment, resume.Thread, null));
             _byVm[vm.Name] = session;
             changes.Publish("repair.started", session.Id, session.Vm, session.Owner);
             var rebooted = RepairScript.Rebooted(failed.Result is null ? null : JsonSerializer.SerializeToElement(failed.Result, ApiJson.Options));
-            var command = RepairScript.StartCommand(id, prompt, target.IsRoot, inT3, failed.Kind, warned: failed.State == JobState.Succeeded);
-            _ = Task.Run(() => RunAsync(session, command, rebooted), CancellationToken.None);
+            _ = Task.Run(() => RunAsync(session, command, rebooted && resume is null), CancellationToken.None);
             return session;
         }
     }
@@ -340,9 +346,54 @@ public sealed class RepairSessions(IServiceProvider services, InMemoryVmOperatio
         }
     }
 
-    /// <summary>Ends every running session (the engine stops).</summary>
-    public Task EndAllAsync() =>
-        Task.WhenAll(_byVm.Values.Where(s => s.State != RepairState.Ended).Select(s => EndForJobAsync(s.Vm)));
+    private const string ResumeSection = "repair-followers";
+    private sealed record Resume(string Vm, string Owner, DateTimeOffset Created, string Job, bool Automatic,
+        DateTimeOffset Started, string Thread, string? Environment);
+
+    // Claim the follower under the same lock as a user stop or a completed fix. Never save a
+    // transcript, prompt, title or SSH target. A direct agent has no independent thread to follow.
+    public async Task EndAllAsync()
+    {
+        var running = _byVm.Values.Where(s => s.State != RepairState.Ended).ToArray();
+        var pending = new List<Resume>();
+        foreach (var s in running)
+        {
+            lock (s.Gate)
+            {
+                if (s.State == RepairState.Ended || s.Retrying || s.EndRequested is not null || s.Agent is not { Via: "t3", T3Thread: { } t }) continue;
+                s.EndRequested = "superseded";
+                pending.Add(new(s.Vm, s.Owner, s.VmCreated, s.JobId, s.Automatic, s.Started, t.Thread, t.Environment));
+            }
+        }
+        try
+        {
+            if (pending.Count > 0) await config.SetAsync(ResumeSection, pending, "system", CancellationToken.None);
+        }
+        finally { await Task.WhenAll(running.Select(s => EndAsync(s, "superseded"))); }
+    }
+
+    public async Task ResumeAsync(CancellationToken ct)
+    {
+        var pending = await config.GetAsync<Resume[]>(ResumeSection, ct);
+        if (pending is not { Length: > 0 }) return;
+        // Consume once. A later stop or superseding job must never resurrect an old repair.
+        await config.SetAsync(ResumeSection, Array.Empty<Resume>(), "system", ct);
+        foreach (var item in pending)
+        {
+            try
+            {
+                if (clock.UtcNow - item.Started >= TimeSpan.FromDays(1)) continue;
+                var vm = await vms.GetAsync(item.Vm, ct);
+                if (vm is null || vm.Created != item.Created || vm.Owner != item.Owner || vm.Kind != VmKind.Primary) continue;
+                var job = await LatestRepairableAsync(vm, ct);
+                if (job.Id == item.Job) await StartCoreAsync(vm, job, item.Automatic, null, item, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning("Could not resume repair of job {Job}: {Error}", item.Job, SafeError.Describe(ex));
+            }
+        }
+    }
 
     private void OnLine(RepairSession session, string raw)
     {

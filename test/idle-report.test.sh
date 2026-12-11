@@ -161,14 +161,14 @@ ok "the ss probe asks for established sessions on port 22" \
 reset_scene
 printf 'Recv-Q Send-Q Local Address:Port Peer Address:Port\n0 0 203.0.113.5:22 203.0.113.9:51000\n' >"${ss_out}"
 watch_session 4242 203.0.113.9 51000 yes
-ok "the notification watch's own connection is not an SSH session" test "$(report)" = '{"busy":false,"reasons":[]}'
+ok "the notification watch's own connection is not an SSH session" test "$(report)" = '{"busy":false,"reasons":["ssh-watch:203.0.113.9:51000 203.0.113.5:22"]}'
 printf '0 0 203.0.113.5:22 203.0.113.9:51001\n' >>"${ss_out}"
 ok "  a second connection next to it still is" test "$(report)" = '{"busy":true,"reasons":["ssh-session"]}'
 
 reset_scene
 printf 'Recv-Q Send-Q Local Address:Port Peer Address:Port\n0 0 [::ffff:203.0.113.5]:22 [::ffff:203.0.113.9]:51000\n' >"${ss_out}"
 watch_session 4242 203.0.113.9 51000 yes
-ok "  an IPv4-mapped peer address matches the recorded one" test "$(report)" = '{"busy":false,"reasons":[]}'
+ok "  an IPv4-mapped peer address matches the recorded one" test "$(report)" = '{"busy":false,"reasons":["ssh-watch:203.0.113.9:51000 203.0.113.5:22"]}'
 
 reset_scene
 printf 'Recv-Q Send-Q Local Address:Port Peer Address:Port\n0 0 203.0.113.5:22 203.0.113.9:51000\n' >"${ss_out}"
@@ -834,12 +834,12 @@ run_write_config() { # <provision-script> <config-file-to-write>
       # them the function stops at its first unset name and both files come out short.
       DOCKER_REGISTRY_MIRRORS=""; T3CODE_BUILD_SOURCE=prebuilt
       T3CODE_HTTPS=true; _t3code_https_saved=""; T3CODE_AUTO_APPROVE=false
-      SWAP_SIZE_GB=auto; _swap_size_saved=""
+      SWAP_SIZE_GB=auto; _swap_size_saved=""; HISTORY_RETENTION_DAYS=""
       CONSTRUCT_USAGE_REPORT_INTERVAL_MIN=15; CONSTRUCT_USAGE_REPORT_ENABLED=true
       _usage_interval_saved=""; _usage_enabled_saved=""
       eval "${BODY}"
       write_configuration
-    ' >/dev/null 2>&1
+    ' >/dev/null || { echo "write_configuration failed for $1" >&2; exit 1; }
 }
 
 base_provision="${tmp}/base-provision.sh"

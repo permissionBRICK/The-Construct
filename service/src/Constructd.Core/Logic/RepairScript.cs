@@ -46,6 +46,9 @@ public static partial class RepairScript
     [GeneratedRegex("^[A-Za-z0-9._:%~-]{1,200}$")]
     private static partial Regex T3IdPattern();
 
+    [GeneratedRegex(@"^[A-Za-z0-9._:%~][A-Za-z0-9._:%~-]{0,199}\z")]
+    private static partial Regex ResumeIdPattern();
+
     public static bool IsSessionId(string? id) => id is not null && SessionIdPattern().IsMatch(id);
 
     /// <summary>
@@ -55,12 +58,15 @@ public static partial class RepairScript
     /// it succeeded (<paramref name="warned"/>, <c>--warned</c>); without it the script runs the agent directly, as
     /// every guest's script does.
     /// </summary>
-    public static string StartCommand(string sessionId, string jobPrompt, bool connectedAsRoot, bool inT3 = false, string? kind = null, bool warned = false)
+    public static string StartCommand(string sessionId, string jobPrompt, bool connectedAsRoot, bool inT3 = false, string? kind = null, bool warned = false, string? resumeThread = null)
     {
         if (!IsSessionId(sessionId)) throw new ArgumentException("Invalid session id.", nameof(sessionId));
         if (inT3 && (kind is null || !KindPattern().IsMatch(kind))) throw new ArgumentException("Invalid job kind.", nameof(kind));
+        if (resumeThread is not null && (!inT3 || !ResumeIdPattern().IsMatch(resumeThread)))
+            throw new ArgumentException("Invalid repair thread.", nameof(resumeThread));
         var prompt = Convert.ToBase64String(Encoding.UTF8.GetBytes(jobPrompt));
-        return AsRoot($"bash {ScriptPath} --session {sessionId} --prompt-b64 {prompt}" + (inT3 ? $" --via t3 --kind {kind}" + (warned ? " --warned" : "") : ""),
+        return AsRoot($"bash {ScriptPath} --session {sessionId} --prompt-b64 {prompt}" + (inT3 ? $" --via t3 --kind {kind}" + (warned ? " --warned" : "") : "")
+            + (resumeThread is null ? "" : $" --resume-t3 {resumeThread}"),
             connectedAsRoot);
     }
 

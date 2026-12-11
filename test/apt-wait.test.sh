@@ -75,7 +75,7 @@ x && apt-get -qq update
 apt-get -y install sox
 CALLS
 ok "the guard finds apt-get after an assignment, after && and with options first" test "$(plain_calls "${tmp}/calls.sh" | wc -l)" -eq 3
-plain="$(plain_calls "${ROOT}/bootstrap.sh" "${ROOT}"/bin/*.sh)"
+plain="$(plain_calls "${ROOT}/bootstrap.sh" "${ROOT}"/bin/*.sh "${ROOT}/console-viewer/install.sh")"
 ok "no guest script calls apt-get without waiting for its locks" test -z "${plain}"
 [[ -z "${plain}" ]] || printf '%s\n' "${plain}"
 

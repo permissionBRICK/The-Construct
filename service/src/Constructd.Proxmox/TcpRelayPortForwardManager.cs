@@ -346,12 +346,16 @@ public sealed class TcpRelayPortForwardManager : IPortForwardManager, IAsyncDisp
     }
 
     /// <summary>Live relayed connections across all of the VM's listeners — the idle signal.</summary>
-    public Task<int> CountActiveConnectionsAsync(string vmName, CancellationToken cancellationToken)
+    public Task<int> CountActiveConnectionsAsync(string vmName, CancellationToken cancellationToken) =>
+        CountActiveConnectionsAsync(vmName, cancellationToken, []);
+
+    public Task<int> CountActiveConnectionsAsync(string vmName, CancellationToken cancellationToken, IReadOnlyList<string> watches)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var total = _listeners.Values
-            .Where(listener => string.Equals(listener.VmName, vmName, StringComparison.OrdinalIgnoreCase))
-            .Sum(listener => listener.ActiveConnections);
+        var total = _listeners
+            .Where(pair => string.Equals(pair.Value.VmName, vmName, StringComparison.OrdinalIgnoreCase))
+            .Sum(pair => pair.Key == SshKey(pair.Value.VmName)
+                ? pair.Value.CountExcept(watches) : pair.Value.ActiveConnections);
         return Task.FromResult(total + _https.ActiveConnections(vmName));
     }
 
@@ -474,6 +478,10 @@ public sealed class TcpRelayPortForwardManager : IPortForwardManager, IAsyncDisp
         private readonly CancellationTokenSource _stop = new();
         private Task? _accepting;
         private int _active;
+        private readonly ConcurrentDictionary<string, byte> _sockets = new(StringComparer.Ordinal);
+
+        public int CountExcept(IReadOnlyList<string> watches) =>
+            Math.Max(0, ActiveConnections - watches.Distinct(StringComparer.Ordinal).Count(_sockets.ContainsKey));
 
         public int Port { get; } = port;
 
@@ -518,6 +526,7 @@ public sealed class TcpRelayPortForwardManager : IPortForwardManager, IAsyncDisp
         private async Task RelayAsync(TcpClient client, CancellationToken token)
         {
             Interlocked.Increment(ref _active);
+            string? socket = null;
             using var upstream = new TcpClient();
             try
             {
@@ -539,6 +548,11 @@ public sealed class TcpRelayPortForwardManager : IPortForwardManager, IAsyncDisp
                     }
                 }
 
+                if (upstream.Client.LocalEndPoint is IPEndPoint local)
+                {
+                    socket = $"ssh-watch:{local.Address.MapToIPv4()}:{local.Port} {endpoint}";
+                    _sockets.TryAdd(socket, 0);
+                }
                 using var session = CancellationTokenSource.CreateLinkedTokenSource(token);
                 var downstreamStream = client.GetStream();
                 var upstreamStream = upstream.GetStream();
@@ -556,6 +570,7 @@ public sealed class TcpRelayPortForwardManager : IPortForwardManager, IAsyncDisp
             }
             finally
             {
+                if (socket is not null) _sockets.TryRemove(socket, out _);
                 Interlocked.Decrement(ref _active);
                 client.Dispose();
             }

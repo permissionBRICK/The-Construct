@@ -46,9 +46,9 @@ public sealed partial class IdlePolicyEngine
             if (boot > started) started = boot;
         }
         if (vm.Observed?.LastBootAt is { } observedBoot && observedBoot > started) started = observedBoot;
-        var connections = await forwards.CountActiveConnectionsAsync(vm.Name, ct);
         var report = await vms.GetLatestActivityAsync(vm.Name, ct);
         var interval = TimeSpan.FromMinutes(Math.Max(1, options.ReportIntervalMinutes));
+        var connections = await CountConnectionsAsync(vm.Name, report, now, interval, ct);
         var active = IdleEvaluator.ComputeLastActiveAt(_lastActiveAt.GetOrAdd(vm.Name, now), now, connections,
             report, interval, options.MissingReportGraceMultiple);
         _lastActiveAt[vm.Name] = active;

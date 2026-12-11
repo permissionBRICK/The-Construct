@@ -239,6 +239,12 @@ run_t3 "$(only t3)" 3 0
 ok "question, then working again, then fixed" [ "$(turns)" = "turn:question,run:,turn:fixed" ]
 ok "ends fixed" [ "$(jq -sr 'last | .outcome' "${out}")" = fixed ]
 
+echo "T3 Code: resume after an engine restart"
+state "" run-3 0 $'Done.\nREPAIR-STATUS: fixed' >"${T3STATES}"
+run_t3 "$(only t3)" 1 0 --resume-t3 thread-abc
+ok "the existing thread's result reaches the engine" [ "$(count '.type=="end" and .outcome=="fixed"')" = 1 ]
+ok "only the existing thread was read" bash -c 'grep -q "^thread show .* thread-abc$" "$1" && ! grep -q "^thread start" "$1"' _ "${T3CALLS}"
+
 echo "T3 Code: the end of stdin ends following the thread"
 state run-1 run-1 0 >"${T3STATES}"
 rm -f "${T3CALLS}"

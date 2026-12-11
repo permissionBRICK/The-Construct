@@ -41,6 +41,9 @@ public sealed class TcpRelayPortForwardManagerTests
             Assert.Equal("hello through the relay", reply);
             await WaitForAsync(async () => await manager.CountActiveConnectionsAsync("work-vm", CancellationToken.None) == 1);
             Assert.Equal(0, await manager.CountActiveConnectionsAsync("other", CancellationToken.None));
+            var watch = $"ssh-watch:{guest.Peer} 127.0.0.1:{guest.Port}";
+            Assert.Equal(0, await manager.CountActiveConnectionsAsync("work-vm", default, [watch]));
+            Assert.Equal(1, await manager.CountActiveConnectionsAsync("work-vm", default, [watch + "0"]));
         }
 
         await WaitForAsync(async () => await manager.CountActiveConnectionsAsync("work-vm", CancellationToken.None) == 0);
@@ -229,6 +232,8 @@ public sealed class TcpRelayPortForwardManagerTests
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stop = new();
 
+        public EndPoint? Peer { get; private set; }
+
         public EchoServer()
         {
             _listener.Start();
@@ -240,6 +245,7 @@ public sealed class TcpRelayPortForwardManagerTests
                     TcpClient client;
                     try { client = await _listener.AcceptTcpClientAsync(_stop.Token); }
                     catch (Exception) { break; }
+                    Peer = client.Client.RemoteEndPoint;
                     _ = Task.Run(async () =>
                     {
                         using (client)
