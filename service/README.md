@@ -485,7 +485,9 @@ restore needs its backup's key from a device), and a retry that fails or ends wi
 automatic repair; a repair by hand still can. After the fix of a job with warnings the engine runs a `provision` of
 the VM with its stored settings instead, under the same rules and marking, never the reinstall again (it would undo a
 fix made inside the VM). The output can hold what the VM holds: it lives in the engine's memory only, never in the
-database or a log, and an engine restart ends every session.
+database or a log. On clean shutdown the engine saves identifiers and timestamps for active T3
+repairs. On startup it follows the existing thread for the same VM and latest job if the repair
+started less than a day ago. Direct sessions end on restart. A crash can lose the follower.
 
 ### Signing in to the coding agents
 
@@ -1892,7 +1894,7 @@ Run it again after publishing a new build: it updates binaries, settings and the
 (design 5.3). It differs from a shared host in five places:
 
 - **Who reaches it.** The service listens on the API port as usual, but the installer opens one firewall
-  rule only, `Construct constructd guests`: inbound TCP on the API port on `vEthernet (<switch>)`, the
+  rule only, `Construct constructd guests` (rebound at startup and within 30 seconds of adapter replacement): inbound TCP on the API port on `vEthernet (<switch>)`, the
   Default Switch's host interface. This PC reaches it over loopback and its VMs over the switch; the LAN
   does not. No rule is created for the forward ranges. For pairing a second device the device agent
   switches LAN access on (`PUT /api/v1/host/lan-access {"enabled":true}`), which adds one more rule,
@@ -2561,7 +2563,7 @@ transaction. The job's operation ID remains readable after reconnecting.
 
 Host releases contain compressed self-contained and framework-dependent Windows ZIPs and a
 self-contained Linux ZIP with matching scripts and `updater/update-construct-host.sh`.
-Linux staging selects `linux`; Windows conversion and staging prefer FDD when `dotnet --list-runtimes` reports the
+Linux staging selects `linux`. Windows updates use the self-contained engine so shared runtime servicing cannot remove assemblies from a running service. Windows conversion prefers FDD when `dotnet --list-runtimes` reports the
 manifest's required shared frameworks, currently .NET 10 and ASP.NET Core 10.
 Missing runtimes or older manifests select self-contained. The selected source is
 recorded in `install.json`; the installer validates a supplied FDD publish directory

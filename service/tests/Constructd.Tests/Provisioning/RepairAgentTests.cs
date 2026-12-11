@@ -8,12 +8,62 @@ using Constructd.Core.Domain;
 using Constructd.Core.Services;
 using Constructd.Fakes;
 using Constructd.Tests.Support;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Constructd.Tests.Provisioning;
 
 /// <summary>The repair agent (design 11.5, S26) with the scripted guest of fake mode and the fake SSH runner.</summary>
 public sealed class RepairAgentTests
 {
+    [Fact]
+    public async Task Restart_follows_the_original_thread_once_and_retries_its_job()
+    {
+        var (h, failed, original) = await FailedAsync();
+        await using var cleanup = h;
+        var repairs = h.App.Service<RepairSessions>();
+        await repairs.EndAllAsync();
+        Guests(h).Script = s =>
+        {
+            s.Emit(new { type = "end", outcome = "fixed" });
+            return Task.CompletedTask;
+        };
+        await repairs.ResumeAsync(default);
+        var ended = await InState(h.Client, "ended");
+        Assert.NotEqual(original.Id, ended.Id);
+        Assert.Equal(failed.Id, ended.JobId);
+        Assert.Contains("--resume-t3 " + FakeGuestSessionRunner.T3Thread, Guests(h).Sessions.Last().Command, StringComparison.Ordinal);
+        Assert.NotNull(ended.RetryJobId);
+        await h.Client.WaitForJobAsync(ended.RetryJobId);
+        await repairs.ResumeAsync(default);
+        Assert.Equal(2, Guests(h).Sessions.Count);
+    }
+
+    [Fact]
+    public async Task Clean_engine_restart_recovers_a_waiting_thread_from_sqlite()
+    {
+        var root = Directory.CreateTempSubdirectory("repair-restart-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "host.db");
+            var (first, failed, _) = await FailedAsync(databasePath: path);
+            await first.DisposeAsync();
+
+            var driver = new FakeHypervisorDriver();
+            driver.SetState(ProvisionHarness.Vm, VmState.Running);
+            await using var second = await ProvisionHarness.StartAsync(databasePath: path, createVm: false,
+                configure: services => services.AddSingleton(driver));
+            var resumed = await InState(second.Client, "waiting");
+            Assert.Equal(failed.Id, resumed.JobId);
+            Assert.Contains("--resume-t3 " + FakeGuestSessionRunner.T3Thread,
+                Assert.Single(Guests(second).Sessions).Command, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            root.Delete(true);
+        }
+    }
+
     private const string Log = "/var/log/construct/provision/step-0-Installing-SDKs.log";
 
     public RepairAgentTests() => RepairSessions.RebootProbeDelay = TimeSpan.FromMilliseconds(20);

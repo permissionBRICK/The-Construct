@@ -25,15 +25,15 @@ public sealed class FrameworkDependentTests
         return zip.Entries.Sum(e => e.Length);
     }
     [Theory]
-    [InlineData("complete", "framework-dependent")]
-    [InlineData("partial", "self-contained")]
-    [InlineData("missing", "self-contained")]
-    [InlineData("absent", "self-contained")]
-    [InlineData("wrong-major", "self-contained")]
-    [InlineData("preview", "self-contained")]
-    [InlineData("timeout", "self-contained")]
-    [InlineData("legacy", "self-contained")]
-    public async Task Selects_download_and_reverifies_the_chosen_variant(string scenario, string expected)
+    [InlineData("complete")]
+    [InlineData("partial")]
+    [InlineData("missing")]
+    [InlineData("absent")]
+    [InlineData("wrong-major")]
+    [InlineData("preview")]
+    [InlineData("timeout")]
+    [InlineData("legacy")]
+    public async Task Windows_stages_self_contained_and_rechecks_older_framework_dependent_packages(string scenario)
     {
         using var fixture = new PackageTests();
         var (sc, scZip) = fixture.Package(); var (fdd, fddZip) = fixture.Package("service/fdd.dll");
@@ -52,15 +52,22 @@ public sealed class FrameworkDependentTests
         {
             var stager = new PackageStager(source, new InMemoryHostConfigStore(new MutableClock()), new() { DatabasePath = Path.Combine(root, "db") }, new FakeReleaseInfo(), runner) { IsWindows = true };
             var staged = await stager.StageAsync(Guid.NewGuid().ToString("n"), release, null, default);
-            Assert.Equal(expected, staged.Source);
-            Assert.Equal(expected == "framework-dependent" ? manifest.FrameworkDependentAsset : manifest.PayloadAsset, source.Downloads.Last().Name);
+            Assert.Equal("self-contained", staged.Source);
+            Assert.Equal(manifest.PayloadAsset, source.Downloads.Last().Name);
             Assert.Equal(sc.PayloadAsset, staged.Manifest.PayloadAsset); // Legacy fields never change during selection.
             Assert.True(await stager.VerifyStagedAsync(staged, default));
-            Assert.Equal(scenario == "legacy" ? 0 : expected == "framework-dependent" ? 2 : 1, runner.Calls);
-            if (expected == "framework-dependent")
+            Assert.Equal(0, runner.Calls);
+
+            // Previously staged FDD updates still require the matching shared runtimes.
+            if (scenario != "legacy")
             {
-                runner.Scenario = "missing";
-                Assert.False(await stager.VerifyStagedAsync(staged, default));
+                var dir = staged.StagedPath;
+                Directory.Delete(Path.Combine(dir, "extracted"), true);
+                await File.WriteAllBytesAsync(Path.Combine(dir, "package.zip"), fddZip);
+                var files = PackageStager.ExtractAndVerify(dir, manifest, "framework-dependent");
+                await UpdateFiles.WriteAsync(Path.Combine(dir, "verified.json"),
+                    new VerifiedFiles(staged.UpdateId, manifest.Commit, DateTimeOffset.UtcNow, files, "framework-dependent"), default);
+                Assert.Equal(scenario == "complete", await stager.VerifyStagedAsync(staged with { Source = "framework-dependent" }, default));
             }
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
@@ -80,6 +87,16 @@ public sealed class FrameworkDependentTests
             sc with { PayloadUncompressedSizeBytes = -1 } })
             Assert.Throws<UpdateException>(() => ManifestRules.Validate(broken, sc.Repository, release));
     }
+    [Fact]
+    public void Missing_package_is_an_io_failure()
+    {
+        using var fixture = new PackageTests();
+        var (manifest, _) = fixture.Package();
+        var error = Assert.Throws<UpdateException>(() =>
+            PackageStager.ExtractAndVerify(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("n")), manifest));
+        Assert.Equal("extraction-io-error", error.Code);
+    }
+
     [Theory]
     [InlineData("total")]
     [InlineData("entry-cap")]

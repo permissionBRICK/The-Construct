@@ -105,6 +105,7 @@ fi
 # ── probes ───────────────────────────────────────────────────────────────────
 
 REASONS=()
+WATCHES=()
 
 add_reason() {
   local reason="$1" existing
@@ -128,7 +129,7 @@ _ss_session_count() {
   out="$("${SS_CMD}" -tn state established "( sport = :${SSH_PORT} )" 2>/dev/null)" || return 1
   # Count every row but ss's header and the connections of Construct's own watches, matched by
   # both ends; a row's last two fields are its local and its peer address:port.
-  local watches line peer local_end count=0
+  local watches line peer local_end key count=0
   local -a fields
   watches="$(_watch_connections)"
   while IFS= read -r line; do
@@ -136,12 +137,16 @@ _ss_session_count() {
     [[ ${#fields[@]} -ge 2 && "${fields[0]}" != Recv-Q ]] || continue
     peer="${fields[${#fields[@]}-1]}"
     local_end="${fields[${#fields[@]}-2]}"
-    if [[ -n "${watches}" ]] && grep -qxF -- "$(_address_key "${peer%:*}"):${peer##*:} $(_address_key "${local_end%:*}"):${local_end##*:}" <<<"${watches}"; then
-      continue
+    if [[ -n "${watches}" ]]; then
+      key="$(_address_key "${peer%:*}"):${peer##*:} $(_address_key "${local_end%:*}"):${local_end##*:}"
+      if grep -qxF -- "${key}" <<<"${watches}"; then
+        WATCHES+=("ssh-watch:${key}")
+        continue
+      fi
     fi
     count=$((count + 1))
   done <<<"${out}"
-  printf '%s\n' "${count}"
+  SSH_COUNT="${count}"
 }
 
 # Construct's own long-lived SSH sessions (the device agent's notification watch,
@@ -173,8 +178,8 @@ _who_session_count() {
 }
 
 probe_ssh_sessions() {
-  local count=""
-  count="$(_ss_session_count)" || count=""
+  local SSH_COUNT="" count=""
+  _ss_session_count && count="${SSH_COUNT}"
   if [[ -z "${count}" ]]; then
     count="$(_who_session_count)" || count=""
   fi
@@ -501,6 +506,8 @@ main() {
 
   local busy="false"
   (( ${#REASONS[@]} > 0 )) && busy="true"
+  # Only an idle report needs to identify the live sockets the host should discount.
+  if [[ "${busy}" == false ]]; then REASONS=("${WATCHES[@]}"); fi
   local body
   local digest=""
   [[ -d "${PROJECTS_STORE}" ]] && digest=",\"projectsDigest\":\"$(projects_digest)\""

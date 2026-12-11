@@ -13,6 +13,11 @@ public sealed class RepairTrigger(ChangeFeed changes, RepairSessions repairs, IL
         using var subscription = changes.Subscribe(null);
         try
         {
+            try { await repairs.ResumeAsync(stoppingToken); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning("Loading repair followers failed: {Error}", Constructd.Core.Logic.SafeError.Describe(ex));
+            }
             await foreach (var change in subscription.Live.ReadAllAsync(stoppingToken))
             {
                 if (change.Type != "job.ended" || change.Vm is null) continue;
@@ -31,10 +36,15 @@ public sealed class RepairTrigger(ChangeFeed changes, RepairSessions repairs, IL
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
-    /// <summary>The engine stops: its repair sessions end with it (they are not kept across a restart).</summary>
+    /// <summary>The engine stops: save active T3 followers and stop the guest processes.</summary>
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         await base.StopAsync(cancellationToken);
-        await repairs.EndAllAsync().WaitAsync(cancellationToken).ContinueWith(_ => { }, TaskScheduler.Default);
+        try { await repairs.EndAllAsync().WaitAsync(cancellationToken); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Saving repair followers failed: {Error}", Constructd.Core.Logic.SafeError.Describe(ex));
+        }
     }
 }

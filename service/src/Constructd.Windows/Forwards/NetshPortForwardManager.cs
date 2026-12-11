@@ -572,7 +572,10 @@ public sealed class NetshPortForwardManager : IPortForwardManager
     /// Live connections through any of the VM's public ports — its SSH forward plus every host-target
     /// forward. A client tunnel rides the SSH connection, so it is counted there (plan §4.6).
     /// </summary>
-    public async Task<int> CountActiveConnectionsAsync(string vmName, CancellationToken cancellationToken)
+    public Task<int> CountActiveConnectionsAsync(string vmName, CancellationToken cancellationToken) =>
+        CountActiveConnectionsAsync(vmName, cancellationToken, []);
+
+    public async Task<int> CountActiveConnectionsAsync(string vmName, CancellationToken cancellationToken, IReadOnlyList<string> watches)
     {
         var ports = new HashSet<int>();
 
@@ -597,7 +600,23 @@ public sealed class NetshPortForwardManager : IPortForwardManager
             return https;
         }
 
-        return TcpConnectionCounter.CountEstablished(_tcpTable.Read(), ports) + https;
+        var rows = _tcpTable.Read();
+        var total = TcpConnectionCounter.CountEstablished(rows, ports) + https;
+        if (watches.Count == 0 || vm?.SshForwardPort is not int port || total == https) return total;
+
+        // A direct watch has no matching portproxy socket. Match both endpoints and the
+        // proxy process, and never subtract more than its inbound SSH connections.
+        var inbound = rows.Where(r => r.LocalPort == port && r.State == System.Net.NetworkInformation.TcpState.Established).ToArray();
+        if (inbound.Length == 0 || await TryResolveAsync(vmName, cancellationToken) is not { } target) return total;
+        foreach (var group in inbound.GroupBy(r => r.OwningProcessId))
+        {
+            var matched = rows.Count(r => r.OwningProcessId == group.Key &&
+                r.State == System.Net.NetworkInformation.TcpState.Established &&
+                r.RemotePort == target.SshPort && r.RemoteAddress.ToString() == target.Address &&
+                watches.Contains($"ssh-watch:{r.LocalAddress}:{r.LocalPort} {r.RemoteAddress}:{r.RemotePort}"));
+            total -= Math.Min(matched, group.Count());
+        }
+        return total;
     }
 
     // ── host rules ───────────────────────────────────────────────────────────────────────────────

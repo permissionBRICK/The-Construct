@@ -70,6 +70,11 @@ public sealed partial class IdlePolicyEngine(
         }
     }
 
+    private Task<int> CountConnectionsAsync(string vm, ActivityReport? report, DateTimeOffset now, TimeSpan interval, CancellationToken ct) =>
+        report is { Busy: false } && IdleEvaluator.IsReportFresh(report, now, interval, options.MissingReportGraceMultiple)
+            ? forwards.CountActiveConnectionsAsync(vm, ct, report.Reasons)
+            : forwards.CountActiveConnectionsAsync(vm, ct);
+
     private async Task<IdleOutcome> EvaluateVmAsync(Vm vm, DateTimeOffset now, CancellationToken ct)
     {
         var policy = IdlePolicyRules.Clamp(vm.IdlePolicy, options);
@@ -87,8 +92,8 @@ public sealed partial class IdlePolicyEngine(
             // A VM seen in any other state than running loses its unlocked vault key.
             if (state != VmState.Running) vault?.Drop(vm.Name);
 
-            var connections = await forwards.CountActiveConnectionsAsync(vm.Name, ct).ConfigureAwait(false);
             var report = await vms.GetLatestActivityAsync(vm.Name, ct).ConfigureAwait(false);
+            var connections = await CountConnectionsAsync(vm.Name, report, now, reportInterval, ct).ConfigureAwait(false);
 
             var previous = _lastActiveAt.GetOrAdd(vm.Name, now);
             var lastActiveAt = IdleEvaluator.ComputeLastActiveAt(

@@ -5,8 +5,9 @@ src="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 [[ $EUID -eq 0 ]] || { echo 'Run as root.' >&2; exit 1; }
 [[ -f /etc/construct/config.env ]] || { echo 'Construct configuration is required.' >&2; exit 1; }
 if ! dpkg-query -W -f='${Status}' python3-aiohttp 2>/dev/null | grep -qx 'install ok installed'; then
-  apt-get update -qq
-  apt-get install -y -qq python3-aiohttp
+  . "${src}/../bin/apt-wait.sh"
+  apt_get update -qq
+  apt_get install -y -qq python3-aiohttp
 fi
 command -v docker >/dev/null || { echo 'Install and start Docker before installing the console gateway.' >&2; exit 1; }
 install -d -m 755 /opt/construct/console-viewer/static

@@ -73,6 +73,7 @@ session=""
 prompt_b64=""
 agent=""
 via=""
+resume=""
 kind=""
 warned=""
 stop=0
@@ -81,6 +82,7 @@ while [ "$#" -gt 0 ]; do
     --session) [ "$#" -ge 2 ] || usage; session="$2"; shift 2 ;;
     --prompt-b64) [ "$#" -ge 2 ] || usage; prompt_b64="$2"; shift 2 ;;
     --agent) [ "$#" -ge 2 ] || usage; agent="$2"; shift 2 ;;
+    --resume-t3) [ "$#" -ge 2 ] || usage; resume="$2"; shift 2 ;;
     --via) [ "$#" -ge 2 ] || usage; via="$2"; shift 2 ;;
     --kind) [ "$#" -ge 2 ] || usage; kind="$2"; shift 2 ;;
     --warned) warned="--warned"; shift ;;
@@ -90,6 +92,7 @@ while [ "$#" -gt 0 ]; do
 done
 [[ "${session}" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || usage
 case "${agent}" in ""|claude|codex|opencode) ;; *) usage ;; esac
+[[ -z "${resume}" || ( "${via}" = t3 && "${resume}" =~ ^[A-Za-z0-9._:%~][A-Za-z0-9._:%~-]{0,199}$ ) ]] || usage
 case "${via}" in ""|direct|t3) ;; *) usage ;; esac
 [[ -z "${kind}" || "${kind}" =~ ^[a-z]{1,32}$ ]] || usage
 
@@ -117,7 +120,7 @@ fi
 # process the agent started, whatever the connection does.
 if [ -z "${CONSTRUCT_REPAIR_LEADER:-}" ]; then
   CONSTRUCT_REPAIR_LEADER=1 exec setsid -w bash "${BASH_SOURCE[0]}" --session "${session}" --prompt-b64 "${prompt_b64}" \
-    ${agent:+--agent "${agent}"} ${via:+--via "${via}"} ${kind:+--kind "${kind}"} ${warned}
+    ${resume:+--resume-t3 "${resume}"} ${agent:+--agent "${agent}"} ${via:+--via "${via}"} ${kind:+--kind "${kind}"} ${warned}
 fi
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -483,6 +486,14 @@ pick_agent() {
 WORKSPACE="${WORKSPACE_ROOT:-$(cfg_value WORKSPACE_ROOT)}"
 WORKSPACE="${WORKSPACE:-/root/repos}"
 [ -d "${WORKSPACE}" ] || WORKSPACE="${HOME:-/root}"
+
+# Only follow the existing thread. Never launch another agent on failure.
+if [ -n "${resume}" ]; then
+  T3_THREAD="${resume}"
+  start_reader t3
+  follow_t3
+  exit 1
+fi
 
 if [ "${via}" = t3 ] && start_t3; then
   start_reader t3

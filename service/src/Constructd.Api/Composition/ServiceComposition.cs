@@ -287,6 +287,7 @@ public static class ServiceComposition
         services.AddSingleton<IVmStorageDriver>(sp => (HyperVDriver)sp.GetRequiredService<IHypervisorDriver>());
         services.AddSingleton<IPortForwardManager, NetshPortForwardManager>();
         services.AddSingleton<ILanAccess, FirewallLanAccess>();
+        if (options.Solo) services.AddHostedService<Hosting.GuestFirewall>();
 
         // Held while VMs run so the host does not sleep under them; the container disposes it at
         // shutdown, which clears the request.

@@ -77,7 +77,8 @@ Releases never include live settings, data, private keys, or the separately down
 ISO executable. Agent tool version checks (Codex, OpenCode, T3 nightly) are independent
 and can still use their upstream APIs.
 
-Guided host conversion and service staging prefer the FDD package when
+Windows service updates use the self-contained package to survive shared runtime servicing.
+Guided host conversion prefers the FDD package when
 `dotnet --list-runtimes` lists all manifest requirements at the required major
 version. The current host needs `Microsoft.NETCore.App` and
 `Microsoft.AspNetCore.App` at major 10; the Companion additionally needs

@@ -40,29 +40,28 @@ public sealed class PackageStager(IReleaseSource source, IHostConfigStore config
         await source.DownloadAsync(Asset(release, "manifest.json", 1024 * 1024), Path.Combine(dir, "manifest.json"), null, ct);
         var manifest = await ReadManifestAsync(dir, release, settings, ct);
         var reasons = UpdateCompatibility.Reasons(manifest, installed.SchemaVersion, installed.SchemaMinReadableBy, 1, HasSetting).ToList();
-        string variant;
-        try { variant = await SelectSourceAsync(manifest, ct); }
-        catch (UpdateException ex) when (ex.Code == "no-linux-asset")
-        { return new(release, manifest, [.. reasons, ex.Code], "linux"); }
+        // Servicing may remove a shared runtime while the engine still needs to load its assemblies.
+        if (!IsWindows && manifest.LinuxAsset is null)
+            return new(release, manifest, [.. reasons, "no-linux-asset"], "linux");
+        var variant = IsWindows ? "self-contained" : "linux";
         var payload = Asset(release, SelectPayload(manifest, variant).Asset, 1024L * 1024 * 1024);
         var needed = checked(2 * payload.SizeBytes + 1024L * 1024 * 1024);
         foreach (var root in new[] { UpdatesDir, AppContext.BaseDirectory })
             if (new DriveInfo(Path.GetFullPath(root)).AvailableFreeSpace < needed) reasons.Add("insufficient-space");
         return new(release, manifest, reasons.Distinct().ToArray(), variant);
     }
-    private async Task<string> SelectSourceAsync(ReleaseManifest manifest, CancellationToken ct)
+    private async Task<bool> HasSharedRuntimesAsync(ReleaseManifest manifest, CancellationToken ct)
     {
-        if (!IsWindows) return manifest.LinuxAsset is not null ? "linux" : throw new UpdateException("no-linux-asset");
-        if (manifest.FrameworkDependentAsset is null || runner is null) return "self-contained";
+        if (!IsWindows || manifest.FrameworkDependentAsset is null || runner is null) return false;
         try
         {
             var result = await runner.RunAsync("dotnet", ["--list-runtimes"], null, TimeSpan.FromSeconds(15), null, ct);
             if (result.Succeeded && manifest.Runtimes!.All(r => result.StandardOutput.Split('\n').Any(line =>
                 Regex.IsMatch(line.TrimEnd('\r'), "^" + Regex.Escape(r.Name) + " " + r.MajorVersion + @"\.\d+\.\d+ \[.+\]$"))))
-                return "framework-dependent";
+                return true;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { }
-        return "self-contained";
+        return false;
     }
     private bool HasSetting(string key)
     {
@@ -114,8 +113,9 @@ public sealed class PackageStager(IReleaseSource source, IHostConfigStore config
     }
     public static IReadOnlyList<UpdateFile> ExtractAndVerify(string dir, ReleaseManifest manifest, string source = "self-contained")
     {
-        try {return ExtractAndVerifyCore(dir,manifest,source);}
-        catch(Exception ex) when(ex is IOException or InvalidDataException or OverflowException) {throw new UpdateException("extraction-refused");}
+        try { return ExtractAndVerifyCore(dir, manifest, source); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new UpdateException("extraction-io-error"); }
+        catch (Exception ex) when (ex is InvalidDataException or OverflowException) { throw new UpdateException("extraction-refused"); }
     }
     private static IReadOnlyList<UpdateFile> ExtractAndVerifyCore(string dir, ReleaseManifest manifest, string source)
     {
@@ -217,7 +217,7 @@ public sealed class PackageStager(IReleaseSource source, IHostConfigStore config
             var verified = await UpdateFiles.ReadAsync<VerifiedFiles>(Path.Combine(dir, "verified.json"), ct);
             if (verified is null || verified.Source != staged.Source || staged.Source is not ("framework-dependent" or "self-contained" or "linux")) return false;
             var fdd = staged.Source == "framework-dependent";
-            if (fdd && await SelectSourceAsync(m, ct) != "framework-dependent") return false;
+            if (fdd && !await HasSharedRuntimesAsync(m, ct)) return false;
             var zip = Path.Combine(dir, "package.zip");
             var payload = SelectPayload(m, staged.Source);
             var size = payload.Size;

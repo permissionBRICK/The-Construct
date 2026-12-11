@@ -702,6 +702,12 @@ public sealed class NetshPortForwardManagerTests
             .Add(2202, TcpState.Established);   // another VM's forward
 
         Assert.Equal(2, await world.Manager.CountActiveConnectionsAsync("work-vm", CancellationToken.None));
+        var address = world.Resolver.Addresses["work-vm.fake.local"];
+        world.TcpTable.Add(51004, TcpState.Established, address, 22);
+        var watch = $"ssh-watch:{world.TcpTable.Rows.Last().LocalAddress}:51004 {address}:22";
+        Assert.Equal(1, await world.Manager.CountActiveConnectionsAsync("work-vm", default, [watch]));
+        world.TcpTable.Add(2201, TcpState.Established);
+        Assert.Equal(2, await world.Manager.CountActiveConnectionsAsync("work-vm", default, [watch, watch]));
     }
 
     [Fact]

@@ -81,6 +81,10 @@ public interface IPortForwardManager
     /// connections" half of the idle check (plan §4.7).
     /// </summary>
     Task<int> CountActiveConnectionsAsync(string vmName, CancellationToken cancellationToken);
+
+    /// <summary>As above, discounting only confirmed notification watches on the SSH forward.</summary>
+    Task<int> CountActiveConnectionsAsync(string vmName, CancellationToken cancellationToken, IReadOnlyList<string> watches) =>
+        CountActiveConnectionsAsync(vmName, cancellationToken);
 }
 
 /// <summary>Why a forward was or was not added.</summary>

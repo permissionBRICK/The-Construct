@@ -16,6 +16,11 @@ namespace Constructd.Tests.Proxmox;
 /// </summary>
 public sealed class ProxmoxDriverTests
 {
+    private sealed class Collect(List<string> lines) : IProgress<string>
+    {
+        public void Report(string value) => lines.Add(value);
+    }
+
     private const string Resources =
         """[{"type":"qemu","vmid":104,"name":"work-vm","node":"pve1","status":"running"},{"type":"qemu","vmid":105,"name":"other","node":"pve1"},{"type":"lxc","vmid":200,"name":"ct","node":"pve1"}]""";
 
@@ -110,7 +115,7 @@ public sealed class ProxmoxDriverTests
             .RespondStdout(""));            // qm start
         var progress = new List<string>();
 
-        await driver.CreateVmAsync(Descriptor with { StartWithHost = true }, new Progress<string>(progress.Add), CancellationToken.None);
+        await driver.CreateVmAsync(Descriptor with { StartWithHost = true }, new Collect(progress), CancellationToken.None);
 
         Assert.Equal("pvesh", runner[0].FileName);
         Assert.Equal(["get", "/cluster/resources", "--type", "vm", "--output-format", "json"], runner[0].Arguments);
@@ -182,7 +187,7 @@ public sealed class ProxmoxDriverTests
         var progress = new List<string>();
 
         var ex = await Assert.ThrowsAsync<ProxmoxOperationException>(
-            () => driver.CreateVmAsync(Descriptor, new Progress<string>(progress.Add), CancellationToken.None));
+            () => driver.CreateVmAsync(Descriptor, new Collect(progress), CancellationToken.None));
 
         Assert.Equal("qm exited with 255", ex.Detail);
         Assert.DoesNotContain("local-lvm", ex.Message, StringComparison.Ordinal);
@@ -218,7 +223,7 @@ public sealed class ProxmoxDriverTests
         var (driver, runner, seeds) = Driver(new RecordingProcessRunner().RespondStdout("[]"));
         var progress = new List<string>();
 
-        await driver.RemoveVmAsync("gone", new Progress<string>(progress.Add), CancellationToken.None);
+        await driver.RemoveVmAsync("gone", new Collect(progress), CancellationToken.None);
 
         Assert.Single(runner.Calls);
         Assert.Equal(["gone"], seeds.Removed);
