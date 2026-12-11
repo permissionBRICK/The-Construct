@@ -62,6 +62,18 @@ h="$(make_home 'a={foo:1};console.log("nothing to patch");')"
 ok "unknown: partial reported unknown" test "$(status_of "$h" CONSTRUCT_PARTIAL_STATUS)" = "unknown"
 ok "unknown: gate reported unknown"    test "$(status_of "$h" CONSTRUCT_GATE_STATUS)" = "unknown"
 
+# ── 2.1.345+ shape: upstream always-on includePartialMessages:!0 + stock speech gate
+# The partial flag is live with no patch to re-apply (reported patched); the audio
+# gate is the real 2.1.345 speech gate and is stock until the audio enable runs.
+V345='a={includePartialMessages:!0,x:1};function f(){if(t.env.remoteName||this.isConfined())return!1;}'
+h="$(make_home "$V345")"
+ok "2.1.345: partial reported patched (upstream always-on)" test "$(status_of "$h" CONSTRUCT_PARTIAL_STATUS)" = "patched"
+ok "2.1.345: gate reported stock" test "$(status_of "$h" CONSTRUCT_GATE_STATUS)" = "stock"
+f345="${h}/.vscode-server/extensions/anthropic.claude-code-9.9.9-linux-x64/dist/extension.js"
+HOME="$h" bash "$PARTIAL_ENABLE" >/dev/null 2>&1
+ok "2.1.345: partial enable leaves includePartialMessages:!0 untouched" test "$(cat "$f345")" = "$V345"
+ok "2.1.345: partial still reported patched after enable" test "$(status_of "$h" CONSTRUCT_PARTIAL_STATUS)" = "patched"
+
 # ── absent (no extension installed) ─────────────────────────────────────────────
 h="$(mktemp -d "${tmp}/home.XXXXXX")"
 ok "absent: partial reported absent" test "$(status_of "$h" CONSTRUCT_PARTIAL_STATUS)" = "absent"
