@@ -540,6 +540,35 @@ public sealed class HyperVDriverTests
         Assert.Empty(runner.Calls);
     }
 
+    [Fact]
+    public async Task Start_failure_with_coded_insufficient_memory_envelope_carries_code_and_byte_counts()
+    {
+        var envelope = """{"ok":false,"error":"Fehler beim Wiederherstellen.","code":"insufficient-host-memory","neededBytes":10737418240,"freeBytes":6764573491}""";
+        var (driver, _) = Driver(new RecordingProcessRunner().Respond(new ProcessResult(0, envelope, string.Empty, TimedOut: false)));
+
+        var ex = await Assert.ThrowsAsync<HypervisorOperationException>(() => driver.StartAsync("work-vm", CancellationToken.None));
+
+        Assert.Equal("insufficient-host-memory", ex.FailureCode);
+        Assert.Equal(10737418240L, ex.NeededBytes);
+        Assert.Equal(6764573491L, ex.FreeBytes);
+        // Never leaks PowerShell localized error text into the exception message.
+        Assert.DoesNotContain("Fehler", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(-2147023446)] // 0x800705AA ERROR_NO_SYSTEM_RESOURCES
+    [InlineData(-2147024882)] // 0x8007000E E_OUTOFMEMORY
+    [InlineData(-2147024888)] // 0x80070008 ERROR_NOT_ENOUGH_MEMORY
+    public async Task Start_failure_classifies_out_of_memory_hresults_without_parsing_message_text(int hresult)
+    {
+        var envelope = $$"""{"ok":false,"error":"localized failure","hresults":[{{hresult}}]}""";
+        var (driver, _) = Driver(new RecordingProcessRunner().Respond(new ProcessResult(0, envelope, string.Empty, TimedOut: false)));
+
+        var ex = await Assert.ThrowsAsync<HypervisorOperationException>(() => driver.StartAsync("work-vm", CancellationToken.None));
+
+        Assert.Equal("insufficient-host-memory", ex.FailureCode);
+    }
+
     private static (HyperVDriver Driver, RecordingProcessRunner Runner) Driver(
         RecordingProcessRunner runner,
         ConstructdOptions? options = null,

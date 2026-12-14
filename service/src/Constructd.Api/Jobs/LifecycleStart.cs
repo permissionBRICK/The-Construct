@@ -11,7 +11,7 @@ public sealed class LifecycleStart(IVmRepository vms, IHypervisorDriver driver, 
 {
     public sealed record Intent(string? Lifetime, long? Seconds, long LeaseVersion, DateTimeOffset ActivationBase,
         IReadOnlyList<ReservationLine> Lines, string OperationId, bool Restart = false);
-    public sealed record Reply(VmState State, Lease? Lease, string? Code = null);
+    public sealed record Reply(VmState State, Lease? Lease, string? Code = null, long? NeededBytes = null, long? FreeBytes = null);
 
     /// <summary>
     /// A new start of a primary on its owner's behalf, for starts that are no lifecycle request: <c>POST /vms/{name}/power</c>,
@@ -152,11 +152,24 @@ public sealed class LifecycleStart(IVmRepository vms, IHypervisorDriver driver, 
                 if (readmitted.Outcome != AdmissionOutcome.Accepted) throw new LifecycleException("operation-key-conflict");
                 if (!decision!.Allowed) return new(state, vm.Lease, decision.Reason == "inventory-incomplete" ? "capacity-unavailable" : "capacity-exhausted");
             }
+            var initialState = state;
             if (state == VmState.Off) await memoryFloor.ClearForColdStartAsync(vm, ct);
             var failed = false;
+            string? failureCode = null;
+            long? neededBytes = null;
+            long? freeBytes = null;
             try { await driver.StartAsync(vm.Name, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { failed = true; }
+            catch (Exception ex)
+            {
+                failed = true;
+                if (ex is ICodedDriverFailure { FailureCode: { Length: > 0 } code } coded)
+                {
+                    failureCode = code;
+                    neededBytes = coded.NeededBytes;
+                    freeBytes = coded.FreeBytes;
+                }
+            }
             try { state = await driver.GetStateAsync(vm.Name, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { state = VmState.Unknown; }
@@ -171,8 +184,22 @@ public sealed class LifecycleStart(IVmRepository vms, IHypervisorDriver driver, 
             }
             if (state != VmState.Running && (failed || vm.Kind == VmKind.Child || ReservationRules.Terminal(state)))
             {
-                var failedReply = new Reply(state, vm.Lease, failed || vm.Kind == VmKind.Child ? "start-failed" : null);
-                var held = (await capacity.SnapshotAsync(false, ct)).Reservations.Where(r => Ownership.SameName(r.VmName, vm.Name)).ToArray();
+                var snap = await capacity.SnapshotAsync(false, ct);
+                if (failed && failureCode is null && initialState != VmState.Paused &&
+                    snap.RamTotalBytes > 0 && snap.RamPhysicalFreeBytes >= 0 && vm.RamBytes > snap.RamPhysicalFreeBytes)
+                {
+                    failureCode = "insufficient-host-memory";
+                    neededBytes = vm.RamBytes;
+                    freeBytes = snap.RamPhysicalFreeBytes;
+                }
+                if (failureCode == "insufficient-host-memory")
+                {
+                    neededBytes ??= vm.RamBytes;
+                    if (freeBytes is null && snap.RamTotalBytes > 0 && snap.RamPhysicalFreeBytes >= 0) freeBytes = snap.RamPhysicalFreeBytes;
+                }
+                var failedCode = failed ? (failureCode ?? "start-failed") : (vm.Kind == VmKind.Child ? "start-failed" : null);
+                var failedReply = new Reply(state, vm.Lease, failedCode, neededBytes, freeBytes);
+                var held = snap.Reservations.Where(r => Ownership.SameName(r.VmName, vm.Name)).ToArray();
                 await admission.MutateAsync(key, async scope =>
                 {
                     // Off/Saved is direct evidence that this start consumes no RAM/CPU.

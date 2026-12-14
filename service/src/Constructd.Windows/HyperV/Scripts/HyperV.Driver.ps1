@@ -312,12 +312,48 @@ function Start-ConstructVm {
     <#
         Power the VM on. Hyper-V's Start-VM also restores a saved VM, which is
         what the "suspend" capability relies on; a paused VM needs Resume-VM.
+        On failure, classifies insufficient-host-memory via HRESULTs
+        (0x800705AA / 0x8007000E / 0x80070008) or free physical RAM < VM startup
+        RAM without parsing localized message text.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Name)
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
-    if ($vm -and [string]$vm.State -eq 'Paused') { Resume-VM -Name $Name }
-    else { Start-VM -Name $Name }
+    $previousState = if ($vm) { [string]$vm.State } else { '' }
+    try {
+        if ($vm -and $previousState -eq 'Paused') { Resume-VM -Name $Name }
+        else { Start-VM -Name $Name }
+    } catch {
+        $err = $_
+        $neededBytes = $null
+        $freeBytes = $null
+        $hresults = @()
+        $cur = $err.Exception
+        while ($cur) {
+            $hresults += [int]$cur.HResult
+            $cur = $cur.InnerException
+        }
+        if ($vm -and $previousState -ne 'Paused') {
+            try { $neededBytes = [int64](Get-VMMemory -VM $vm -ErrorAction Stop).Startup } catch {
+                try { $neededBytes = [int64]$vm.MemoryStartup } catch { }
+            }
+            try {
+                $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+                if ($os -and $null -ne $os.FreePhysicalMemory) { $freeBytes = [int64]$os.FreePhysicalMemory * 1KB }
+            } catch { }
+        }
+        # 0x800705AA (ERROR_NO_SYSTEM_RESOURCES), 0x8007000E (E_OUTOFMEMORY), 0x80070008 (ERROR_NOT_ENOUGH_MEMORY)
+        $oomHResults = @(-2147023446, -2147024882, -2147024888)
+        $matchedOom = ($hresults | Where-Object { $oomHResults -contains $_ }).Count -gt 0
+        if ($matchedOom -or ($null -ne $neededBytes -and $neededBytes -gt 0 -and $null -ne $freeBytes -and $freeBytes -ge 0 -and $freeBytes -lt $neededBytes)) {
+            try {
+                $err.Exception.Data['ConstructCode'] = 'insufficient-host-memory'
+                if ($null -ne $neededBytes) { $err.Exception.Data['ConstructNeededBytes'] = $neededBytes }
+                if ($null -ne $freeBytes) { $err.Exception.Data['ConstructFreeBytes'] = $freeBytes }
+            } catch { }
+        }
+        throw
+    }
 }
 
 function Stop-ConstructVm {

@@ -162,7 +162,18 @@ internal static class HyperVScript
                  {{Indent(body)}}
                      $envelope = [ordered]@{ ok = $true; value = $result }
                  } catch {
+                     $hresults = @()
+                     $cur = $_.Exception
+                     while ($cur) {
+                         $hresults += [int]$cur.HResult
+                         $cur = $cur.InnerException
+                     }
                      $envelope = [ordered]@{ ok = $false; error = [string]$_.Exception.Message }
+                     if ($hresults.Count -gt 0) { $envelope['hresults'] = $hresults }
+                     $data = $_.Exception.Data
+                     if ($data -and $data['ConstructCode']) { $envelope['code'] = [string]$data['ConstructCode'] }
+                     if ($data -and $null -ne $data['ConstructNeededBytes']) { $envelope['neededBytes'] = [int64]$data['ConstructNeededBytes'] }
+                     if ($data -and $null -ne $data['ConstructFreeBytes']) { $envelope['freeBytes'] = [int64]$data['ConstructFreeBytes'] }
                  }
                  ConvertTo-Json $envelope -Compress -Depth 6
                  """;
