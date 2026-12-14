@@ -314,10 +314,35 @@ public sealed class UpgradeService
         var hosts = new List<(string Id, LegacyHost Host)>();
         foreach (var host in legacy.Hosts().Where(h => h.Pin is not null))
         {
-            if (_agent.EngineIdFor(host.Url) is { } known) { hosts.Add((known, host)); continue; }
-            var token = host.HasToken ? legacy.HostToken(host) : null;
-            var added = await _agent.AddEngineAsync(host.Url, host.Pin!, null, token, ct).ConfigureAwait(false);
-            if (token is null) continue;
+            var existing = _agent.EngineIdFor(host.Url) is { } knownId ? _agent.Engines().FirstOrDefault(e => e.Id == knownId) : null;
+            if (existing is { } already && (already.Enrolled || already.SignedIn)) { hosts.Add((already.Id, host)); continue; }
+
+            EngineView? added = null;
+            if (host.HasToken)
+            {
+                var token = legacy.HostToken(host);
+                added = await _agent.AddEngineAsync(host.Url, host.Pin!, null, token, ct).ConfigureAwait(false);
+                if (token is null) continue;
+            }
+            else if (host.WindowsSignIn && _agent.HasWindowsSignIn)
+            {
+                try
+                {
+                    added = await _agent.AddEngineWithWindowsAsync(host.Url, host.Pin!, null, null, ct).ConfigureAwait(false);
+                }
+                catch (AgentFailure)
+                {
+                    // Offline or refused now: carry over the pinned address and let the converter retry or report it.
+                    if (existing is null) await _agent.AddEngineAsync(host.Url, host.Pin!, null, null, ct).ConfigureAwait(false);
+                    continue;
+                }
+            }
+            else
+            {
+                if (existing is null) await _agent.AddEngineAsync(host.Url, host.Pin!, null, null, ct).ConfigureAwait(false);
+                continue;
+            }
+
             hosts.Add((added.Id, host));
             await MarkOldHostAsync(_agent, Bridge, added.Id, ct).ConfigureAwait(false);
         }

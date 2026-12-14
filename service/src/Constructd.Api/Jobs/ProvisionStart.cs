@@ -70,12 +70,13 @@ public sealed class ProvisionStart(LifecycleStart starts, IVmRepository vms, IHy
 
         string? code;
         CapacityDecision? decision = null;
+        LifecycleStart.Reply? startReply = null;
         try
         {
             // An admitted start is finished whatever happens to the job: cancelled halfway it would leave the VM running
             // with its stored state, operation key and reservations of a start that never completed. A start is short.
-            var reply = await starts.RunAsync(current, null, null, starts.PrimaryKey(current), CancellationToken.None);
-            code = reply.Code ?? (ReservationRules.Terminal(reply.State) ? "start-failed" : null);
+            startReply = await starts.RunAsync(current, null, null, starts.PrimaryKey(current), CancellationToken.None);
+            code = startReply.Code ?? (ReservationRules.Terminal(startReply.State) ? "start-failed" : null);
         }
         catch (LifecycleException ex)
         {
@@ -84,7 +85,7 @@ public sealed class ProvisionStart(LifecycleStart starts, IVmRepository vms, IHy
             decision = ex.Capacity;
         }
 
-        if (code is not null) throw Failure(progress, failed, "start-refused", Refusal(code, decision));
+        if (code is not null) throw Failure(progress, failed, "start-refused", Refusal(code, decision, startReply));
         ct.ThrowIfCancellationRequested();
         Report(progress, "running", "the VM runs; waiting for it to answer over SSH");
         return await WaitAsync(current, failed, progress, "The VM started but did not answer over SSH within {0}. It keeps running; retry once it is up.", ct);
@@ -155,8 +156,11 @@ public sealed class ProvisionStart(LifecycleStart starts, IVmRepository vms, IHy
     }
 
     /// <summary>Why the engine did not start the VM, in plain words.</summary>
-    private static string Refusal(string code, CapacityDecision? decision) => code switch
+    private static string Refusal(string code, CapacityDecision? decision, LifecycleStart.Reply? reply) => code switch
     {
+        "insufficient-host-memory" when reply is { NeededBytes: > 0 and var needed, FreeBytes: >= 0 and var free } =>
+            $"The host has too little free memory to start the VM ({Amount("ram", needed)} needed, {Amount("ram", free)} free). Stop another VM, then retry.",
+        "insufficient-host-memory" => "The host has too little free memory to start the VM. Stop another VM, then retry.",
         "capacity-exhausted" when decision is { Resource: { } resource } =>
             $"The host has too little free {Resource(resource)} to start the VM ({Amount(resource, decision.Requested)} needed, {Amount(resource, decision.Available)} free). Stop another VM, then retry.",
         "capacity-exhausted" => "The host has no room to start the VM right now. Stop another VM, then retry.",

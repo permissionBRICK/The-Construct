@@ -44,9 +44,20 @@ public static class EngineProxy
         using var request = new HttpRequestMessage(new HttpMethod(context.Request.Method), new Uri(target, UriKind.Relative));
         if (context.Request.ContentLength > 0 || context.Request.Headers.TransferEncoding.Count > 0)
         {
+            if (agent.UsesWindowsSignIn(id))
+            {
+                // A Windows-sign-in engine challenges with 401 Negotiate before accepting a request, so the handler
+                // resends the body; Kestrel's raw request stream cannot seek. EnableBuffering keeps small bodies in
+                // memory and spills larger ones (past 30 KB, such as media chunks) to a temporary file.
+                context.Request.EnableBuffering();
+                await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted);
+                context.Request.Body.Position = 0;
+            }
+
             request.Content = new StreamContent(context.Request.Body);
             // A fixed length stays fixed: some engine routes (media chunks) require Content-Length.
             if (context.Request.ContentLength is { } length) request.Content.Headers.ContentLength = length;
+            else if (context.Request.Body.CanSeek) request.Content.Headers.ContentLength = context.Request.Body.Length;
             if (context.Request.ContentType is { } contentType) request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
         }
 

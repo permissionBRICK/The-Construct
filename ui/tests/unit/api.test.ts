@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiBackend } from '../../src/backend/api/backend';
 import { SseParser } from '../../src/backend/api/events';
-import { codingAgents, consoleRoute, isIpv6, lifetimeSeconds, normalizeProxyUrl, proxySubmission, PROXY_URL_ERROR, spanText, toHostVmAdmin } from '../../src/backend/api/map';
+import { codingAgents, consoleRoute, isIpv6, lifetimeSeconds, normalizeProxyUrl, problemText, proxySubmission, PROXY_URL_ERROR, spanText, toHostVmAdmin } from '../../src/backend/api/map';
 import { activeJob, repairWhen, warnedJob } from '../../src/model/vm';
 import { updateParts } from '../../src/model/update';
 
@@ -3472,5 +3472,49 @@ describe('ApiBackend recovery code, microphone, upstream push and pending scrubs
     await settle();
     expect(calls.some(c => c.method === 'DELETE' && c.path === `${P}/vault/scrubs/atlas`)).toBe(true);
     expect(be.snapshot().scrubs).toEqual([]);
+  });
+
+  it('formats insufficient-host-memory and generic start-failed problems in plain words', () => {
+    const gib = 1024 ** 3;
+    expect(problemText({ code: 'insufficient-host-memory', detail: 'Not enough free memory on the host to start the VM (10 GB needed, 6.3 GB free).' }))
+      .toBe('Not enough free memory on the host to start the VM (10 GB needed, 6.3 GB free).');
+    expect(problemText({ code: 'insufficient-host-memory', detail: 'VM operation refused: insufficient host memory.', neededBytes: 10 * gib, freeBytes: 6 * gib }))
+      .toBe('Not enough free memory on the host to start the VM (10 GB needed, 6 GB free).');
+    expect(problemText({ code: 'capacity-exhausted', resource: 'ram', requested: 10 * gib, available: 2 * gib, detail: 'VM operation refused: capacity exhausted.' }))
+      .toBe('Not enough free memory on the host (10 GB needed, 2 GB available).');
+    expect(problemText({ code: 'start-failed', detail: 'VM operation refused: start failed.' }))
+      .toBe('The VM could not be started on the host.');
+  });
+
+  it('explains sign-in is required on 401 for an unauthenticated engine', async () => {
+    const { be, on } = world();
+    on('GET', '/api/state', {
+      json: {
+        device: { id: 'd1', name: 'laptop', account: 'acct1', registered: true, storeEngine: E1, protection: 'file', protectionWeak: true, recoveryUnconfirmed: false },
+        engines: [{ id: E1, name: 'orchard', url: 'https://orchard.test:8443', pin: 'AB', engineId: null, enrolled: false, signedIn: false, store: false }],
+        pairing: null,
+      },
+    });
+    on('GET', `${P}/whoami`, { status: 401, json: {} });
+    await be.start();
+    expect(be.snapshot().hosts[0].problem).toBe('Sign in required — open Hosts to sign in');
+  });
+
+  it('marks a saved VM as saved and explains RAM changes apply once powered off', async () => {
+    const { be, on, settle } = world();
+    on('GET', `${P}/vms`, { json: [vmResponse('atlas', 'alex', { state: 'saved', ramGb: 10 })] });
+    on('PUT', `${P}/vms/atlas/memory`, { json: { currentRamGb: 10, desiredRamGb: 8, pending: true, maximumRamGb: 2, recommendedRamGb: 2, warnings: [], appliesOn: 'next-stop-start' } });
+    await be.start();
+    const vm = be.snapshot().vms.find(v => v.name === 'atlas')!;
+    expect(vm.saved).toBe(true);
+    expect(be.snapshot().hosts[0].vms.find(v => v.name === 'atlas')!.saved).toBe(true);
+
+    be.saveHostVm(E1, 'atlas', { memMaxGb: 8 });
+    await settle();
+    expect(be.snapshot().notice?.text).toContain('saved state is discarded');
+
+    be.saveSettings('atlas', { hw: { memGb: 8 } }, 'later');
+    await settle();
+    expect(be.snapshot().notice?.text).toContain('saved state is discarded');
   });
 });

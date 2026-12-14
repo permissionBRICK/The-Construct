@@ -76,6 +76,26 @@ public sealed record DriverConsole
 public sealed record DriverCapabilities(bool Checkpoints, bool Suspend, DriverConsole Console, bool Power = true);
 
 /// <summary>
+/// A driver operation failed for a classified, user-actionable reason (such as insufficient host memory).
+/// All values are structured facts (codes and byte counts), never raw dependency output.
+/// </summary>
+public interface ICodedDriverFailure
+{
+    string? FailureCode { get; }
+    long? NeededBytes { get; }
+    long? FreeBytes { get; }
+}
+
+/// <summary>A classified driver failure carrying only a code and optional resource byte counts.</summary>
+public sealed class DriverFailureException(string failureCode, long? neededBytes = null, long? freeBytes = null)
+    : Exception($"Driver operation failed ({failureCode})."), ICodedDriverFailure, Logic.IConstructdError
+{
+    public string? FailureCode { get; } = failureCode;
+    public long? NeededBytes { get; } = neededBytes;
+    public long? FreeBytes { get; } = freeBytes;
+}
+
+/// <summary>
 /// The hypervisor seam. This mirrors the PowerShell driver contract of plan §4.2
 /// (<c>New-Vm</c>/<c>Remove-Vm</c>/<c>Start-Vm</c>/<c>Stop-Vm</c>/<c>Get-VmState</c>/
 /// <c>Get-VmEndpoint</c>/<c>Wait-VmReachable</c> + capability flags); <c>docs/drivers.md</c>, which

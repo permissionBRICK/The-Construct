@@ -20,6 +20,33 @@ public static class LifecycleEndpoints
     private sealed record Request(string? Action = null, string? Lifetime = null, string? OperationKey = null, string? Scope = null);
     internal static IResult Problem(string code, int status = 409, Dictionary<string, object?>? extra = null) =>
         CodedProblems.Create(status, code, "VM operation refused: " + code.Replace('-', ' ') + ".", extra: extra);
+
+    internal static IResult StartProblem(LifecycleStart.Reply reply) =>
+        StartProblem(reply.Code!, reply.NeededBytes, reply.FreeBytes);
+
+    internal static IResult StartProblem(string code, long? neededBytes = null, long? freeBytes = null)
+    {
+        if (code == "insufficient-host-memory")
+        {
+            var extra = new Dictionary<string, object?> { ["reason"] = code };
+            if (neededBytes is > 0) extra["neededBytes"] = neededBytes.Value;
+            if (freeBytes is >= 0) extra["freeBytes"] = freeBytes.Value;
+            var detail = (neededBytes, freeBytes) switch
+            {
+                ( > 0 and var needed, >= 0 and var free) =>
+                    $"Not enough free memory on the host to start the VM ({FormatGb(needed)} needed, {FormatGb(free)} free). Stop another VM or lower this VM's RAM, then try again.",
+                ( > 0 and var needed, _) =>
+                    $"Not enough free memory on the host to start the VM ({FormatGb(needed)} needed). Stop another VM or lower this VM's RAM, then try again.",
+                _ => "Not enough free memory on the host to start the VM. Stop another VM or lower this VM's RAM, then try again.",
+            };
+            return CodedProblems.Create(409, code, detail, extra: extra);
+        }
+
+        return Problem(code);
+    }
+
+    private static string FormatGb(long bytes) =>
+        string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:0.#} GB", bytes / (1024d * 1024 * 1024));
     internal static IResult Busy(string? jobId) => Problem("operation-in-progress", extra: new() { ["jobId"] = jobId });
     private static OperationKeyRecord Key(Vm vm, string kind, JsonElement body, HttpContext http, string? bodyKey, IClock clock)
     {
@@ -80,7 +107,7 @@ public static class LifecycleEndpoints
             if (request.Action == "start")
             {
                 var reply = await s.GetRequiredService<LifecycleStart>().RunAsync(vm, request.Lifetime, seconds, key, ct);
-                return reply.Code is null ? Results.Ok(new { state = reply.State, lease = reply.Lease }) : Problem(reply.Code);
+                return reply.Code is null ? Results.Ok(new { state = reply.State, lease = reply.Lease }) : StartProblem(reply);
             }
             if (request.Action == "save")
             {
@@ -120,7 +147,12 @@ public static class LifecycleEndpoints
     internal static IResult Replay(OperationKeyRecord key)
     {
         using var json = JsonDocument.Parse(key.ResponseJson ?? "{}");
-        if (json.RootElement.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String) return Problem(code.GetString()!);
+        if (json.RootElement.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String)
+        {
+            long? needed = json.RootElement.TryGetProperty("neededBytes", out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt64(out var nv) ? nv : null;
+            long? free = json.RootElement.TryGetProperty("freeBytes", out var f) && f.ValueKind == JsonValueKind.Number && f.TryGetInt64(out var fv) ? fv : null;
+            return StartProblem(code.GetString()!, needed, free);
+        }
         var values = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(key.ResponseJson ?? "{}", ApiJson.Options)!;
         var reply = values.ToDictionary(p => p.Key, p => (object?)p.Value); reply["replayed"] = true;
         return Results.Ok(reply);

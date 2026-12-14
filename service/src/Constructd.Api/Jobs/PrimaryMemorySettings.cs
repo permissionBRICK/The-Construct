@@ -9,7 +9,7 @@ public sealed class PrimaryMemorySettings(IHostConfigStore config, ICapacityLedg
     IDelegationPolicy policy, IVmRepository vms, IVmMemoryDriver driver, IAdmissionStore admission)
 {
     public sealed record Setting(DateTimeOffset Created, int RamGb);
-    public sealed record Limits(int MaximumRamGb, int RecommendedRamGb, IReadOnlyList<string> Warnings);
+    public sealed record Limits(int MaximumRamGb, int RecommendedRamGb, IReadOnlyList<string> Warnings, bool CappedByHost = true);
     private static string Section(Vm vm) => "primary-memory:" + vm.Name.ToLowerInvariant();
     public async Task<Limits> LimitsAsync(string owner, Vm? vm, CancellationToken ct, bool refresh = true)
     {
@@ -22,10 +22,18 @@ public sealed class PrimaryMemorySettings(IHostConfigStore config, ICapacityLedg
         // Legacy/precomputed fake snapshots lack reclaim data; production computes it from one epoch.
         var available = vm is not null && snapshot.RamAvailableByVm?.TryGetValue(vm.Name, out var reclaimable) == true
             ? reclaimable : Math.Min(Math.Max(0, snapshot.RamTotalBytes - snapshot.RamHeadroomBytes), snapshot.RamAvailableBytes + own);
+        var cappedByHost = true;
         if (allowance.RamBudgetBytes is long budget)
-            available = Math.Min(available, Math.Max(0, budget - rows.Where(r => Ownership.SameName(r.ScopeOwner, owner)).Sum(r => r.Amount) + own));
+        {
+            var ownerAvailable = Math.Max(0, budget - rows.Where(r => Ownership.SameName(r.ScopeOwner, owner)).Sum(r => r.Amount) + own);
+            if (ownerAvailable < available)
+            {
+                available = ownerAvailable;
+                cappedByHost = false;
+            }
+        }
         var maximum = (int)Math.Clamp(available / gib, 0, 1024);
-        return new(maximum, Math.Min(8, maximum), snapshot.Problems ?? []);
+        return new(maximum, Math.Min(8, maximum), snapshot.Problems ?? [], cappedByHost);
     }
     public async Task<Setting?> GetAsync(Vm vm, CancellationToken ct)
     {
@@ -43,7 +51,8 @@ public sealed class PrimaryMemorySettings(IHostConfigStore config, ICapacityLedg
         if (changed)
         {
             limits ??= await LimitsAsync(vm.Owner, vm, ct);
-            if (setting.RamGb > limits.MaximumRamGb) throw new LifecycleException("memoryAllowanceExceeded");
+            // Lowering RAM only reduces host demand, so values at or below the VM's current size are always allowed.
+            if (setting.RamGb > Math.Max(limits.MaximumRamGb, vm.RamGb)) throw new LifecycleException("memoryAllowanceExceeded");
         }
         // The database is not a hardware readback. Apply even when its recorded size matches.
         await driver.SetMemoryAsync(vm.Name, setting.RamGb, ct);

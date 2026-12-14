@@ -714,7 +714,9 @@ export class ApiBackend implements Backend {
     try {
       sl.me = await ok(c.GET('/api/v1/whoami'));
     } catch (e) {
-      sl.problem = errText(e);
+      sl.problem = e instanceof ApiError && e.status === 401 && !sl.view.enrolled && !sl.view.signedIn
+        ? 'Sign in required — open Hosts to sign in'
+        : errText(e);
       sl.vmsLoaded = true;
       this.compose();
       return;
@@ -1936,7 +1938,13 @@ export class ApiBackend implements Backend {
         await ok(c.PUT('/api/v1/vms/{name}/idle-policy', { ...path, body: { timeoutMinutes: idle.afterMin, action: idle.then === 'never' ? 'off' : idle.then } }));
       }
       if (patch.hw && when === 'now') await ok(c.POST('/api/v1/vms/{name}/lifecycle', { ...path, body: { action: 'restart' } as never }));
-    }, patch.hw ? (when === 'now' ? `Restarting ${ref.name}` : 'Saved, applies at the next restart') : 'Saved', ref.engine);
+    }, patch.hw
+      ? (when === 'now'
+        ? `Restarting ${ref.name}`
+        : ref.vm.saved
+          ? 'Saved; applies once the VM is powered off (a saved VM keeps its RAM until its saved state is discarded)'
+          : 'Saved, applies at the next restart')
+      : 'Saved', ref.engine);
   }
 
   /** Replaces some of a VM's parts as the engine just answered them, and shows the change. */
@@ -2746,7 +2754,9 @@ export class ApiBackend implements Backend {
         if (patch.memMaxGb !== undefined && patch.memMaxGb !== hv.memMaxGb) await ok(c.PUT('/api/v1/vms/{name}/memory', { ...path, body: { ramGb: patch.memMaxGb } }));
       }
       if (hv.role === 'primary' && patch.network !== undefined && patch.network !== hv.network) await ok(c.PUT('/api/v1/vms/{name}/network', { ...path, body: { mode: patch.network === 'default' ? null : patch.network } as never }));
-    }, 'Saved, applies at the next restart');
+    }, hv.saved && ((patch.memMaxGb !== undefined && patch.memMaxGb !== hv.memMaxGb) || (patch.cpus !== undefined && patch.cpus !== hv.cpus))
+      ? 'Saved; applies once the VM is powered off (a saved VM keeps its RAM until its saved state is discarded)'
+      : 'Saved, applies at the next restart');
   }
 
   /** One VM's admin controls, each from its own route; a route that fails (or does not apply to this VM) leaves its part out. */

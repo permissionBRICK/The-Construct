@@ -13,11 +13,17 @@ namespace Constructd.Windows.HyperV;
 /// the VM — never the script, the stderr or a path — because it is what reaches the job error, the
 /// audit trail and the API response (<see cref="SafeError"/>).
 /// </summary>
-public sealed class HypervisorOperationException(string operation, string vmName, string? detail = null)
+public sealed class HypervisorOperationException(
+    string operation,
+    string vmName,
+    string? detail = null,
+    string? failureCode = null,
+    long? neededBytes = null,
+    long? freeBytes = null)
     : Exception(
         vmName.Length == 0
             ? $"The Hyper-V driver failed during '{operation}'."
-            : $"The Hyper-V driver failed during '{operation}' for VM '{vmName}'."), IConstructdError
+            : $"The Hyper-V driver failed during '{operation}' for VM '{vmName}'."), IConstructdError, ICodedDriverFailure
 {
     public string Operation { get; } = operation;
 
@@ -28,6 +34,12 @@ public sealed class HypervisorOperationException(string operation, string vmName
     /// envelope"). Never the child's output: see <see cref="HyperVDriver"/>'s failure handling.
     /// </summary>
     public string? Detail { get; } = detail;
+
+    public string? FailureCode { get; } = failureCode;
+
+    public long? NeededBytes { get; } = neededBytes;
+
+    public long? FreeBytes { get; } = freeBytes;
 }
 
 /// <summary>
@@ -405,7 +417,25 @@ public sealed class HyperVDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDri
                     _logger.LogWarning("Hyper-V driver operation {Operation} for {Vm}: driver: {Text}", operation, vmName.Length == 0 ? "-" : vmName, text);
                 }
 
-                throw Fail(operation, vmName, "the driver reported the operation as failed");
+                var code = root.TryGetProperty("code", out var codeProp) && codeProp.ValueKind == JsonValueKind.String
+                    ? codeProp.GetString()
+                    : null;
+                long? neededBytes = root.TryGetProperty("neededBytes", out var neededProp) && neededProp.TryGetInt64(out var n) && n > 0 ? n : null;
+                long? freeBytes = root.TryGetProperty("freeBytes", out var freeProp) && freeProp.TryGetInt64(out var f) && f >= 0 ? f : null;
+                if (string.IsNullOrWhiteSpace(code) && root.TryGetProperty("hresults", out var hrProp) && hrProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in hrProp.EnumerateArray())
+                    {
+                        if (item.TryGetInt32(out var hr) && IsOutOfMemoryHResult(hr))
+                        {
+                            code = "insufficient-host-memory";
+                            break;
+                        }
+                    }
+                }
+
+                throw Fail(operation, vmName, "the driver reported the operation as failed",
+                    string.IsNullOrWhiteSpace(code) ? null : code, neededBytes, freeBytes);
             }
 
             // Cloned: the document is disposed on the way out.
@@ -454,7 +484,12 @@ public sealed class HyperVDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDri
         }
     }
 
-    private HypervisorOperationException Fail(string operation, string vmName, string reason)
+    // 0x800705AA (ERROR_NO_SYSTEM_RESOURCES), 0x8007000E (E_OUTOFMEMORY), 0x80070008 (ERROR_NOT_ENOUGH_MEMORY)
+    private static bool IsOutOfMemoryHResult(int hr) =>
+        hr is unchecked((int)0x800705AA) or unchecked((int)0x8007000E) or unchecked((int)0x80070008);
+
+    private HypervisorOperationException Fail(string operation, string vmName, string reason,
+        string? failureCode = null, long? neededBytes = null, long? freeBytes = null)
     {
         _logger.LogError(
             "Hyper-V driver operation {Operation} for {Vm} failed: {Reason}",
@@ -462,7 +497,7 @@ public sealed class HyperVDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDri
             vmName.Length == 0 ? "-" : vmName,
             reason);
 
-        return new HypervisorOperationException(operation, vmName, reason);
+        return new HypervisorOperationException(operation, vmName, reason, failureCode, neededBytes, freeBytes);
     }
 
     private static bool ReadBool(JsonElement value, string property) =>

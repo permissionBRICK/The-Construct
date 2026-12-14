@@ -272,7 +272,7 @@ public static class VmEndpoints
                 try
                 {
                     var reply = await starts.RunAsync(vm, null, null, starts.PrimaryKey(vm, supplied), cancellationToken);
-                    if (reply.Code is not null) return LifecycleEndpoints.Problem(reply.Code);
+                    if (reply.Code is not null) return LifecycleEndpoints.StartProblem(reply);
                     state = reply.State;
                 }
                 catch (LifecycleException ex) { return ex.Capacity is { } decision ? PrimaryVmAdmission.CapacityProblem(decision) : LifecycleEndpoints.Problem(ex.Code); }

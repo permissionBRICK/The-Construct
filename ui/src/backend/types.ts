@@ -70,6 +70,8 @@ export interface Vm {
   name: string;
   hostId: string;
   power: Power;
+  /** True when the hypervisor holds a saved state for this VM (hardware changes wait until it is powered off). */
+  saved?: boolean;
   /** False when the engine cannot tell whether the VM runs (an external machine it cannot reach, a state it could not
       read): it shows as off, but what needs it running is not held back and Start is not offered as the way on. */
   powerKnown?: boolean;
@@ -303,6 +305,8 @@ export interface HostVm {
   role: 'primary' | 'child';
   parent?: string;
   power: Power;
+  /** True when the hypervisor holds a saved state for this VM (hardware changes wait until it is powered off). */
+  saved?: boolean;
   cpuPct: number;
   memGb: number;
   memMaxGb: number;

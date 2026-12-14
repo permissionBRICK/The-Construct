@@ -222,4 +222,57 @@ public sealed class LifecycleTests
         Assert.Contains("save-requires-running-or-paused", await response.Content.ReadAsStringAsync());
         Assert.DoesNotContain("save:child", app.Driver.Calls);
     }
+    [Fact]
+    public async Task InsufficientHostMemoryStartFailureReturnsCodedReasonWithBytesAndReplays()
+    {
+        const long gib = 1L << 30;
+        await using var app = new TestApp(); using var owner = await Setup(app, false);
+        app.Driver.SetState("parent", VmState.Saved);
+        app.Driver.PowerFailure = new DriverFailureException("insufficient-host-memory", 10 * gib, 6 * gib);
+
+        var failed = await owner.PostAsJsonAsync("/api/v1/vms/parent/lifecycle", new { action = "start", operationKey = "oom-start" });
+        Assert.Equal(HttpStatusCode.Conflict, failed.StatusCode);
+        var body = await failed.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("insufficient-host-memory", body.GetProperty("code").GetString());
+        Assert.Equal(10 * gib, body.GetProperty("neededBytes").GetInt64());
+        Assert.Equal(6 * gib, body.GetProperty("freeBytes").GetInt64());
+        Assert.Contains("10 GB needed", body.GetProperty("detail").GetString(), StringComparison.Ordinal);
+        Assert.Contains("6 GB free", body.GetProperty("detail").GetString(), StringComparison.Ordinal);
+
+        // Replaying the same operation key returns the same coded reason and byte counts.
+        var replayed = await owner.PostAsJsonAsync("/api/v1/vms/parent/lifecycle", new { action = "start", operationKey = "oom-start" });
+        Assert.Equal(HttpStatusCode.Conflict, replayed.StatusCode);
+        var replayedBody = await replayed.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("insufficient-host-memory", replayedBody.GetProperty("code").GetString());
+        Assert.Equal(10 * gib, replayedBody.GetProperty("neededBytes").GetInt64());
+        Assert.Equal(6 * gib, replayedBody.GetProperty("freeBytes").GetInt64());
+    }
+    [Fact]
+    public async Task UnclassifiedStartFailureFallsBackToInsufficientHostMemoryWhenHostPhysicalFreeRamIsTooLow()
+    {
+        const long gib = 1L << 30;
+        await using var app = new TestApp(); using var owner = await Setup(app, false);
+        await app.Vms.AddAsync(new("large-vm", "alice", 4, 10, 80, app.Clock.UtcNow, VmState.Saved, null, null, IdlePolicy.Disabled, []), 5, default);
+        var ledger = app.Service<InMemoryCapacityLedger>();
+        ledger.Mode = CapacityMode.Observe;
+        ledger.Inventory = ledger.Inventory with
+        {
+            Complete = true,
+            RamTotalBytes = 64 * gib,
+            RamPhysicalFreeBytes = 6 * gib,
+            RamHeadroomBytes = 4 * gib,
+            RamAvailableBytes = 2 * gib,
+        };
+        app.Driver.SetState("large-vm", VmState.Saved);
+        // Generic driver error with no FailureCode: host has 6 GB free while large-vm needs 10 GB.
+        app.Driver.PowerFailure = new InvalidOperationException("generic hypervisor failure");
+
+        var failed = await owner.PostAsJsonAsync("/api/v1/vms/large-vm/lifecycle", new { action = "start" });
+        Assert.Equal(HttpStatusCode.Conflict, failed.StatusCode);
+        var body = await failed.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("insufficient-host-memory", body.GetProperty("code").GetString());
+        Assert.Equal(10 * gib, body.GetProperty("neededBytes").GetInt64());
+        Assert.Equal(6 * gib, body.GetProperty("freeBytes").GetInt64());
+        Assert.Contains("10 GB needed, 6 GB free", body.GetProperty("detail").GetString(), StringComparison.Ordinal);
+    }
 }
