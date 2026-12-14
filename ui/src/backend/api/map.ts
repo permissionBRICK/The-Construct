@@ -248,6 +248,7 @@ export function toVm(id: string, engine: string, r: VmResponse, all: VmResponse[
     name: r.name,
     hostId: engine,
     power: power(r.state),
+    saved: r.state === 'saved',
     powerKnown: r.state !== 'unknown' && r.state !== 'absent',
     address: r.publicHost,
     sshPort: r.sshForwardPort ?? null,
@@ -412,6 +413,7 @@ export function toHostVm(r: VmResponse): HostVm {
     role: r.kind === 'child' ? 'child' : 'primary',
     parent: r.parent ?? undefined,
     power: power(r.state),
+    saved: r.state === 'saved',
     cpuPct: ru?.cpuUsagePercent ?? 0,
     memGb: gb(ru?.memoryAssignedBytes) ?? 0,
     memMaxGb: r.ramGb,
@@ -630,7 +632,26 @@ export function toPhoneApprover(hostId: string, hostName: string, d: VaultDevice
 export function problemText(e: unknown, fallback = 'Failed'): string {
   if (e && typeof e === 'object') {
     const p = e as Loose;
-    if (typeof p.detail === 'string' && p.detail) return p.detail;
+    const code = typeof p.code === 'string' ? p.code : '';
+    const detail = typeof p.detail === 'string' ? p.detail : '';
+    const genericRefusal = !detail || detail.startsWith('VM operation refused:');
+    if (code === 'insufficient-host-memory' && genericRefusal) {
+      const needed = typeof p.neededBytes === 'number' && p.neededBytes > 0 ? gb(p.neededBytes) : null;
+      const free = typeof p.freeBytes === 'number' && p.freeBytes >= 0 ? gb(p.freeBytes) : null;
+      if (needed !== null && free !== null) return `Not enough free memory on the host to start the VM (${needed} GB needed, ${free} GB free).`;
+      if (needed !== null) return `Not enough free memory on the host to start the VM (${needed} GB needed).`;
+      return 'Not enough free memory on the host to start the VM.';
+    }
+    if (code === 'capacity-exhausted' && p.resource === 'ram' && genericRefusal) {
+      const needed = typeof p.requested === 'number' && p.requested > 0 ? gb(p.requested) : null;
+      const available = typeof p.available === 'number' && p.available >= 0 ? gb(p.available) : null;
+      if (needed !== null && available !== null) return `Not enough free memory on the host (${needed} GB needed, ${available} GB available).`;
+      return 'Not enough free memory on the host.';
+    }
+    if (code === 'start-failed' && detail === 'VM operation refused: start failed.') {
+      return 'The VM could not be started on the host.';
+    }
+    if (detail) return detail;
     if (typeof p.title === 'string' && p.title) return p.title;
     if (typeof p.message === 'string' && p.message) return p.message;
   }

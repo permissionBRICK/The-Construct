@@ -59,8 +59,22 @@ public static class PrimaryMemoryEndpoints
             var limits = await settings.LimitsAsync(vm.Owner, vm, ct);
             if (request is not null)
             {
-                if (request.RamGb < 1 || request.RamGb > limits.MaximumRamGb)
-                    return CodedProblems.Validation("ramGb", $"RAM (GB) must be between 1 and {limits.MaximumRamGb} for this VM's owner and host.");
+                // Lowering RAM only reduces demand, so values at or below the VM's current size are always allowed
+                // even when the host currently has less free RAM (for instance while a VM is saved).
+                var allowedMax = Math.Max(limits.MaximumRamGb, vm.RamGb);
+                if (request.RamGb < 1 || request.RamGb > allowedMax)
+                {
+                    var message = request.RamGb < 1
+                        ? "RAM (GB) must be at least 1."
+                        : limits.CappedByHost
+                            ? limits.MaximumRamGb < vm.RamGb
+                                ? $"RAM (GB) must be between 1 and {vm.RamGb} (host currently has {limits.MaximumRamGb} GB free after headroom; lowering below current RAM is allowed)."
+                                : $"RAM (GB) must be between 1 and {limits.MaximumRamGb} (limited by the host's current free memory)."
+                            : limits.MaximumRamGb < vm.RamGb
+                                ? $"RAM (GB) must be between 1 and {vm.RamGb} (this owner's allowance has {limits.MaximumRamGb} GB available; lowering below current RAM is allowed)."
+                                : $"RAM (GB) must be between 1 and {limits.MaximumRamGb} (limited by this owner's memory allowance).";
+                    return CodedProblems.Validation("ramGb", message);
+                }
                 await settings.SaveAsync(vm, request.RamGb, http.User.Actor(), ct);
                 vm = await settings.ApplyAsync(vm,
                     await services.GetRequiredService<IHypervisorDriver>().GetStateAsync(vm.Name, ct), ct, limits);

@@ -265,4 +265,43 @@ public sealed class PrimaryMemoryTests
         var snapshot = CapacityMath.Calculate(inventory, new(CapacityMode.Enforce, 4 * Gib, 0, null, null, 60, 600), [row], [vm]);
         Assert.Equal(expected * Gib, snapshot.RamAvailableByVm![vm.Name]);
     }
+
+    [Fact]
+    public async Task LoweringRamOfASavedVmOnABusyHostIsAllowedAndIncreaseNamesHostFreeMemory()
+    {
+        using var app = App(); using var owner = await app.CreateUserClientAsync("alice");
+        await owner.CreateVmAsync("parent");
+        (await owner.PostAsJsonAsync("/api/v1/vms/parent/lifecycle", new { action = "save" })).EnsureSuccessStatusCode();
+        var ledger = app.Service<InMemoryCapacityLedger>();
+        // Host has only 2 GB available after headroom; saved VM holds no RAM reservation (currently 8 GB).
+        ledger.Inventory = ledger.Inventory with
+        {
+            Complete = true,
+            RamTotalBytes = 64 * Gib,
+            RamPhysicalFreeBytes = 6 * Gib,
+            RamHeadroomBytes = 4 * Gib,
+            RamAvailableBytes = 2 * Gib,
+        };
+
+        // Lowering from 8 GB to 6 GB must succeed even though host only has 2 GB free.
+        var lowered = await owner.PutAsJsonAsync("/api/v1/vms/parent/memory", new { ramGb = 6 });
+        lowered.EnsureSuccessStatusCode();
+        var body = await lowered.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(8, body.GetProperty("currentRamGb").GetInt32());
+        Assert.Equal(6, body.GetProperty("desiredRamGb").GetInt32());
+        Assert.True(body.GetProperty("pending").GetBoolean());
+
+        // Raising above current 8 GB is refused and explains the host's current free memory (not owner allowance).
+        var raised = await owner.PutAsJsonAsync("/api/v1/vms/parent/memory", new { ramGb = 10 });
+        Assert.Equal(HttpStatusCode.BadRequest, raised.StatusCode);
+        var err = await raised.Content.ReadAsStringAsync();
+        Assert.Contains("host currently has 2 GB free", err, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("owner", err, StringComparison.OrdinalIgnoreCase);
+
+        // Once powered Off (saved state discarded), applying the lower 6 GB setting also succeeds on the busy host.
+        app.Driver.SetState("parent", VmState.Off);
+        var applied = await app.Service<PrimaryMemorySettings>().ApplyAsync((await app.Vms.GetAsync("parent", default))!, VmState.Off, default);
+        Assert.Equal(6, applied.RamGb);
+        Assert.Equal(6, app.Driver.MemorySizes["parent"]);
+    }
 }

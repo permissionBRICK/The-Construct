@@ -713,10 +713,14 @@ export function Settings({ vm }: { vm: Vm }) {
           <Row l="vCPUs"><Seg label="vCPUs" opts={withValue([2, 4, 8, 16], wantHw.cpus)} value={wantHw.cpus} onChange={v => setHw({ ...wantHw, cpus: v })} /></Row>
           {draft && (
             <div class="blk warn row restart">
-              <b class="grow">{draft}</b>
+              <b class="grow">{draft}{vm.saved ? ' — applies once powered off (saved state discarded)' : ''}</b>
               <Btn sm onClick={() => setHw(null)}>Cancel</Btn>
-              <Btn sm onClick={() => { be.saveSettings(vm.id, { hw: hw! }, 'later'); setHw(null); }}>Later</Btn>
-              <Btn sm kind="pri" icon="power" onClick={() => { be.saveSettings(vm.id, { hw: hw! }, 'now'); setHw(null); }}>Restart now</Btn>
+              {vm.saved
+                ? <Btn sm kind="pri" onClick={() => { be.saveSettings(vm.id, { hw: hw! }, 'later'); setHw(null); }}>Save</Btn>
+                : <>
+                    <Btn sm onClick={() => { be.saveSettings(vm.id, { hw: hw! }, 'later'); setHw(null); }}>Later</Btn>
+                    <Btn sm kind="pri" icon="power" onClick={() => { be.saveSettings(vm.id, { hw: hw! }, 'now'); setHw(null); }}>Restart now</Btn>
+                  </>}
             </div>
           )}
           {na(s, 'vm-boot') ? null : <>
@@ -808,7 +812,10 @@ export function Settings({ vm }: { vm: Vm }) {
     <Page>
       <Head title="Settings" back={useBack()} />
       {pendingRestart && !draft && (
-        <div class="blk warn row"><b class="grow">{pendingRestart}</b><Btn sm kind="pri" icon="power" onClick={() => be.restart(vm.id)}>Restart now</Btn></div>
+        <div class="blk warn row">
+          <b class="grow">{pendingRestart}{vm.saved ? ' — applies once powered off (saved state discarded)' : ''}</b>
+          {!vm.saved && <Btn sm kind="pri" icon="power" onClick={() => be.restart(vm.id)}>Restart now</Btn>}
+        </div>
       )}
       <Tabs items={[['res', 'Resources'], ['svc', 'Services'], ['id', 'Identity'], ['agents', 'Agents']]} value={tab} onChange={t => go({ page: 'settings', arg: t })} />
       {vm.problems?.settings && tab !== 'agents' && <div class="line badc">{vm.problems.settings}</div>}

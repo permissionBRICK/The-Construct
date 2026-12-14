@@ -218,6 +218,9 @@ function HostVmSettings({ h, v, kids, onClose }: { h: Host; v: HostVm; kids: Hos
       {v.role === 'primary' && <Row l="Network"><Seg label="Network" opts={['default', 'relayed', 'direct'] as const} labels={{ default: 'Host default', relayed: 'Relayed', direct: 'Direct' }} value={net} onChange={setNet} /></Row>}
       <Row l="vCPUs"><Field value={cpus} onInput={setCpus} label="vCPUs" mono /></Row>
       <Row l={<>Memory <span class="d">GB</span></>}><Field value={mem} onInput={setMem} label="Memory" mono /></Row>
+      {v.saved && v.role === 'primary' && (
+        <div class="line d">This VM is saved: RAM and CPU changes apply only once it is powered off (saved state discarded).</div>
+      )}
       <Row l="Address"><span class="m">{v.address}</span></Row>
       {h.storageMoveSupported && <MoveDiskRow hostId={h.id} vmName={v.name} diskPath={v.diskPath} hostDefaultPath={h.vmStorageRoot} />}
       {v.role === 'child' && <Row l={<>Lifetime <span class="d m">{v.lease}</span></>}><Btn sm onClick={() => act('renew-lease')}>Restart countdown</Btn></Row>}
