@@ -212,9 +212,15 @@ public sealed class LegacyFixture : IDisposable
     /// <summary>A host the old client enrolled: <c>remote\&lt;slug&gt;.pin</c> as colon pairs, the token DPAPI-protected and base64.</summary>
     public void RemoteHost(string url, string pin, string token)
     {
+        RemoteHostPin(url, pin);
+        Write(Path.Combine("The-Construct", "remote", LegacyState.Slug(url) + ".token"), Convert.ToBase64String(Protection.Protect(Encoding.UTF8.GetBytes(token))));
+    }
+
+    /// <summary>A host the old client reached without a stored token (e.g. Windows Negotiate): pin file only.</summary>
+    public void RemoteHostPin(string url, string pin)
+    {
         var slug = LegacyState.Slug(url);
         Write(Path.Combine("The-Construct", "remote", slug + ".pin"), string.Join(':', Enumerable.Range(0, 32).Select(i => pin.Substring(i * 2, 2))));
-        Write(Path.Combine("The-Construct", "remote", slug + ".token"), Convert.ToBase64String(Protection.Protect(Encoding.UTF8.GetBytes(token))));
     }
 
     /// <summary>vault.dat as the Companion writes it (version 2): base64 of the protected JSON.</summary>

@@ -14,10 +14,10 @@ namespace Construct.Agent.Upgrade;
 /// default VM. A VM on a host has one too: the old client provisioned it from this PC.
 /// </param>
 public sealed record LegacyInstance(string Name, bool Local, string SshHost, int SshPort, string KeyName, string ConfigBranch,
-    string? ServiceUrl, JsonObject? Settings, JsonObject? InstanceState);
+    string? ServiceUrl, JsonObject? Settings, JsonObject? InstanceState, string? ServiceAuth = null);
 
 /// <summary>A host service the old client knew (a remote instance's or one the Companion enrolled), with its pin; the token stays on disk until used.</summary>
-public sealed record LegacyHost(string Url, string Slug, string? Pin, bool HasToken, string? VaultMode);
+public sealed record LegacyHost(string Url, string Slug, string? Pin, bool HasToken, string? VaultMode, bool WindowsSignIn = false);
 
 /// <summary>
 /// Everything the old client left on this PC (13.1), read only. Paths follow the old client:
@@ -182,11 +182,14 @@ public sealed class LegacyState
             var host = Text(raw, "sshHost") ?? Text(raw, "vmHost") ?? (isDefault ? "agent-vm.mshome.net" : name + ".mshome.net");
             var port = raw["sshPort"] is JsonValue p && p.TryGetValue<double>(out var d) && d is >= 1 and <= 65535 ? (int)d : 22;
             var branch = Text(raw, "configBranch") ?? (isDefault ? "vm" : "vm-" + name);
-            var service = raw["service"] is JsonObject s ? Text(s, "url") : null;
+            var serviceObj = raw["service"] as JsonObject;
+            var service = serviceObj is not null ? Text(serviceObj, "url") : null;
+            var serviceAuth = serviceObj is not null ? Text(serviceObj, "auth") : null;
             if (!local && service is null) continue;
             JsonObject? state = null;
             if (!isDefault) state = ReadObject(Path.Combine(Root, "instances", name + ".json")) ?? new JsonObject();
-            list.Add(new LegacyInstance(name, local, host, port, keyName, branch, service is null ? null : NormalizeUrl(service), settings, state));
+            list.Add(new LegacyInstance(name, local, host, port, keyName, branch, service is null ? null : NormalizeUrl(service), settings, state,
+                service is null ? null : string.Equals(serviceAuth, "token", StringComparison.OrdinalIgnoreCase) ? "token" : "negotiate"));
         }
 
         return list.OrderBy(i => i.Name, StringComparer.Ordinal).ToArray();
@@ -197,23 +200,31 @@ public sealed class LegacyState
     /// <summary>Every host service a remote instance points at or the Companion enrolled (<c>companion\hosts.json</c>), once.</summary>
     public IReadOnlyList<LegacyHost> Hosts()
     {
-        var urls = Instances().Where(i => i.ServiceUrl is not null).Select(i => i.ServiceUrl!).ToList();
+        var entries = Instances().Where(i => i.ServiceUrl is not null)
+            .Select(i => (Url: i.ServiceUrl!, Auth: i.ServiceAuth ?? "negotiate")).ToList();
         if (ReadObject(Path.Combine(Root, "companion", "hosts.json"))?["hosts"] is JsonArray enrolled)
             foreach (var h in enrolled.OfType<JsonObject>())
                 if (Text(h, "url") is { } url)
                 {
-                    try { urls.Add(NormalizeUrl(url)); }
+                    try
+                    {
+                        var auth = string.Equals(Text(h, "auth"), "token", StringComparison.OrdinalIgnoreCase) ? "token" : "negotiate";
+                        entries.Add((NormalizeUrl(url), auth));
+                    }
                     catch (UriFormatException) { }
                 }
 
         var modes = VaultHostModes();
-        return urls.Distinct(StringComparer.OrdinalIgnoreCase).Select(url =>
+        return entries.GroupBy(e => e.Url, StringComparer.OrdinalIgnoreCase).Select(group =>
         {
+            var url = group.First().Url;
             var slug = Slug(url);
             var pinFile = Path.Combine(Root, "remote", slug + ".pin");
             var pin = File.Exists(pinFile) ? Regex.Replace(File.ReadAllText(pinFile), "[^0-9A-Fa-f]", "").ToUpperInvariant() : null;
-            return new LegacyHost(url, slug, pin is { Length: 64 } ? pin : null, File.Exists(Path.Combine(Root, "remote", slug + ".token")),
-                modes.GetValueOrDefault(slug));
+            var hasToken = File.Exists(Path.Combine(Root, "remote", slug + ".token"));
+            // In the old client, Negotiate (Windows sign-in) stored no .token file and was the default when auth != "token".
+            var windowsSignIn = !hasToken && group.Any(e => !string.Equals(e.Auth, "token", StringComparison.OrdinalIgnoreCase));
+            return new LegacyHost(url, slug, pin is { Length: 64 } ? pin : null, hasToken, modes.GetValueOrDefault(slug), windowsSignIn);
         }).ToArray();
     }
 

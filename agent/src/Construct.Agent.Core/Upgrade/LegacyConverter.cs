@@ -229,16 +229,27 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
             {
                 if (host.Pin is null) return ("failed", "No pinned certificate; add it in Settings");
                 var known = agent.Engines().FirstOrDefault(e => e.Id == agent.EngineIdFor(host.Url));
-                // The old token is read only when this device has no credential there yet; it goes into the state protected.
-                var token = known is null || !known.Enrolled && !known.SignedIn ? (host.HasToken ? legacy.HostToken(host) : null) : null;
+                // The old credential is read only when this device has none there yet; a token goes into state protected,
+                // and a legacy Negotiate host keeps Windows sign-in instead of landing unauthenticated.
+                var needsAuth = known is null || (!known.Enrolled && !known.SignedIn);
                 string? problem = null;
-                try { known = await agent.AddEngineAsync(host.Url, host.Pin, null, token, ct).ConfigureAwait(false); }
-                catch (AgentFailure failure) { problem = failure.Message; }
+                if (needsAuth && !host.HasToken && host.WindowsSignIn && agent.HasWindowsSignIn)
+                {
+                    try { known = await agent.AddEngineWithWindowsAsync(host.Url, host.Pin, null, null, ct).ConfigureAwait(false); }
+                    catch (AgentFailure failure) { problem = failure.Message; }
+                }
+
+                if (known is null || (needsAuth && (host.HasToken || problem is not null)))
+                {
+                    var token = needsAuth && host.HasToken ? legacy.HostToken(host) : null;
+                    try { known = await agent.AddEngineAsync(host.Url, host.Pin, null, token, ct).ConfigureAwait(false); }
+                    catch (AgentFailure failure) { problem ??= failure.Message; }
+                }
 
                 // Added even when connecting failed: the engine entry is saved before the connection is tried.
                 known = agent.Engines().FirstOrDefault(e => e.Id == agent.EngineIdFor(host.Url));
                 if (known is null) return ("failed", problem ?? "The host could not be added.");
-                if (!known.Enrolled || host.VaultMode is not null)
+                if ((known.Enrolled || known.SignedIn) && (!known.Enrolled || host.VaultMode is not null))
                 {
                     try { known = await agent.ConnectEngineAsync(known.Id, host.VaultMode ?? "locked", ct).ConfigureAwait(false); }
                     catch (AgentFailure failure) { problem = failure.Message; }
@@ -253,9 +264,11 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
                 }
 
                 if (known.Enrolled) return ("done", host.VaultMode is null ? "Enrolled" : $"Enrolled, vault {host.VaultMode}");
-                // Carried over all the same: the host keeps its pin and the old sign-in, and connecting it again from
-                // Settings enrols this device once the host can. A second run leaves it alone.
-                return ("done", known.SignedIn ? "Signed in; connect it in Settings" : "Sign in from Settings");
+                if (known.SignedIn) return ("done", "Signed in; connect it in Hosts");
+                // Carried over with its pin, but no credential worked: tell the user explicitly instead of leaving an
+                // unexplained Unauthorized error.
+                Note($"Host {name} needs sign-in: open Hosts to sign in" + (problem is { Length: > 0 } ? $" ({problem})." : "."));
+                return ("done", "Needs sign-in in Hosts");
             }).ConfigureAwait(false);
 
             // Added in an earlier run and still on the old stack: it may offer the new version by now.
@@ -310,9 +323,12 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
         {
             var all = "host-reprovision:" + host.Slug;
             if (_done.Contains(all)) continue;
+            if (agent.EngineIdFor(host.Url) is not { } known) continue;
+            // A host carried over without a working sign-in cannot list or reprovision VMs yet; HostsAsync already noted it.
+            if (agent.Engines().FirstOrDefault(e => e.Id == known) is not { } engineView || (!engineView.Enrolled && !engineView.SignedIn))
+                continue;
             // Its admin may have moved it before this device came along: its VMs of this user need the old key just the same.
-            if (!_done.Contains("host-update:" + host.Slug) &&
-                (agent.EngineIdFor(host.Url) is not { } known || await agent.RunsOldStackAsync(known, ct).ConfigureAwait(false) != false))
+            if (!_done.Contains("host-update:" + host.Slug) && await agent.RunsOldStackAsync(known, ct).ConfigureAwait(false) != false)
                 continue;
             string engine;
             string[] mine;
@@ -648,6 +664,7 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
         if (legacy.BackupKeyFiles().Count == 0) return;
         foreach (var instance in instances)
         {
+            if (instance.Local && _done.Contains("vm-missing:" + instance.Name)) continue;
             await ItemAsync("recipient:" + instance.Name, $"Account backup key on {instance.Name}", async () =>
             {
                 var pem = await agent.BackupPublicPemAsync(ct).ConfigureAwait(false);
@@ -766,7 +783,15 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
                 }
 
                 var job = started?["jobId"]?.GetValue<string>() ?? throw new AgentFailure(502, "adopt-failed", "The engine started no adoption job.");
-                var (state, error) = await WaitForJobAsync(localEngine, job, AdoptTimeout, TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
+                var (state, error, resultCode) = await WaitForJobAsync(localEngine, job, AdoptTimeout, TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
+                if (state == "failed" && IsMissingLocalVm(resultCode, error))
+                {
+                    // Stale registry entry for a local Hyper-V VM that was deleted earlier: skip it instead of stalling the move.
+                    Remember("vm-missing:" + instance.Name);
+                    Note($"Local VM {instance.Name} no longer exists in Hyper-V and was skipped.");
+                    return ("skipped", "Not in Hyper-V; skipped");
+                }
+
                 if (instance.Settings?["micPassthrough"] is JsonValue mic && mic.TryGetValue<bool>(out var on) && on)
                     settings.Update(s => s.Mic.Contains($"{localEngine}/{instance.Name}") ? s : s with { Mic = [.. s.Mic, $"{localEngine}/{instance.Name}"] });
                 // It runs (a VM that was off was started); the engine's reason says why one failed.
@@ -815,7 +840,7 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
         {
             var instance = local[i];
             var at = i;
-            if (!_done.Contains("vm:" + instance.Name)) continue;
+            if (!_done.Contains("vm:" + instance.Name) || _done.Contains("vm-missing:" + instance.Name)) continue;
             var id = "reprovision:" + instance.Name;
             var label = "Reprovision " + instance.Name;
             Progress(ReprovisionFrom + (ReprovisionTo - ReprovisionFrom) * at / local.Length);
@@ -856,7 +881,7 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
             if (answer.Status is < 200 or >= 300) return "Not started: " + (Text(body, "title") ?? $"the engine answered {answer.Status}");
             var job = Text(body, "jobId") ?? throw new AgentFailure(502, "provision-failed", "The engine started no reprovision job.");
             (int, string)? shown = null;
-            var (state, error) = await WaitForJobAsync(engine, job, ReprovisionTimeout, TimeSpan.FromSeconds(2), ct, read =>
+            var (state, error, _) = await WaitForJobAsync(engine, job, ReprovisionTimeout, TimeSpan.FromSeconds(2), ct, read =>
             {
                 if (read["overall"] is not JsonObject overall || overall["percent"] is not JsonValue p || !p.TryGetValue<int>(out var percent)) return;
                 var step = overall["label"] is JsonValue l && l.TryGetValue<string>(out var text) && text.Length > 0 ? text : "Reprovisioning";
@@ -869,11 +894,15 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
         }
     }
 
+    private static bool IsMissingLocalVm(string? resultCode, string? error) =>
+        string.Equals(resultCode, "vm-not-found", StringComparison.Ordinal)
+        || (error is { Length: > 0 } text && text.StartsWith("Hyper-V has no VM named ", StringComparison.Ordinal));
+
     /// <summary>
-    /// Polls a job until it ends or <paramref name="limit"/> passes, at most every <paramref name="poll"/>; its end state and error.
+    /// Polls a job until it ends or <paramref name="limit"/> passes, at most every <paramref name="poll"/>; its end state, error and optional result code.
     /// <paramref name="read"/> sees each answer while it runs.
     /// </summary>
-    private async Task<(string State, string? Error)> WaitForJobAsync(string engine, string job, TimeSpan limit, TimeSpan poll, CancellationToken ct,
+    private async Task<(string State, string? Error, string? ResultCode)> WaitForJobAsync(string engine, string job, TimeSpan limit, TimeSpan poll, CancellationToken ct,
         Action<JsonNode>? read = null)
     {
         var until = DateTimeOffset.UtcNow + limit;
@@ -882,9 +911,11 @@ public sealed class LegacyConverter(DeviceAgent agent, IDeviceEngines engines, D
         {
             var answer = await engines.GetAsync(engine, "jobs/" + job, ct).ConfigureAwait(false);
             var state = answer?["state"]?.GetValue<string>() ?? "unknown";
-            if (state is not ("queued" or "running")) return (state, answer?["error"] is JsonValue e && e.TryGetValue<string>(out var text) ? text : null);
+            if (state is not ("queued" or "running"))
+                return (state, answer?["error"] is JsonValue e && e.TryGetValue<string>(out var text) ? text : null,
+                    Text(answer?["result"], "code"));
             if (answer is not null) read?.Invoke(answer);
-            if (DateTimeOffset.UtcNow > until) return ("still running", null);
+            if (DateTimeOffset.UtcNow > until) return ("still running", null, null);
             await Task.Delay(wait, ct).ConfigureAwait(false);
             wait = TimeSpan.FromMilliseconds(Math.Min(wait.TotalMilliseconds * 2, poll.TotalMilliseconds));
         }

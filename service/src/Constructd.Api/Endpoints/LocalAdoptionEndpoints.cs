@@ -84,7 +84,14 @@ public static class LocalAdoptionEndpoints
         var job = await jobs.SubmitAsync(LocalVmAdoption.JobKind, name, owner, async (progress, token) =>
         {
             await using var scope = scopes.CreateAsyncScope();
-            return new JobOutcome(await LocalVmAdoption.AdoptAsync(scope.ServiceProvider, request, owner, progress, token));
+            try
+            {
+                return new JobOutcome(await LocalVmAdoption.AdoptAsync(scope.ServiceProvider, request, owner, progress, token));
+            }
+            catch (VmAdoptionException ex) when (ex.Code == "not-found")
+            {
+                throw new JobFailureException(ex.Message, new { code = "vm-not-found" });
+            }
         }, ct);
         return Results.Accepted($"/api/v1/jobs/{job.Id}", new JobStartAnswer(job.Id));
     }

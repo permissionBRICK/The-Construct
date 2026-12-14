@@ -231,7 +231,7 @@ public sealed class UpgradeTests
         rig.Platform.Writers.Clear();
 
         var view = await rig.ConvertAsync();
-        Assert.Equal("converted", view["stage"]!.GetValue<string>());
+        Assert.True(view["stage"]!.GetValue<string>() == "converted", view.ToJsonString());
         Assert.All(view["steps"]!.AsArray(), s => Assert.Equal("done", s!["state"]!.GetValue<string>()));
         Assert.DoesNotContain(view["items"]!.AsArray(), i => i!["state"]!.GetValue<string>() is "failed" or "pending");
         await rig.AssertArrivedAsync();
@@ -824,7 +824,7 @@ public sealed class UpgradeKeyAndNoteTests
         await rig.EngineStepAsync();
         await rig.SetupAsync();
         var view = await rig.ConvertAsync();
-        Assert.Equal("converted", view["stage"]!.GetValue<string>());
+        Assert.True(view["stage"]!.GetValue<string>() == "converted", view.ToJsonString());
         Assert.NotEmpty(view["notes"]!.AsArray());
 
         // Kept over a restart of the agent.
@@ -856,7 +856,7 @@ public sealed class UpgradeKeyAndNoteTests
         rig.Agent.Host.Upgrade.BeforeItem = null;
         await rig.RestartAsync();
         var view = await rig.ConvertAsync();
-        Assert.Equal("converted", view["stage"]!.GetValue<string>());
+        Assert.True(view["stage"]!.GetValue<string>() == "converted", view.ToJsonString());
         Assert.Contains(view["notes"]!.AsArray(), n => n!.GetValue<string>().Contains("leases end", StringComparison.Ordinal));
     }
 
@@ -957,7 +957,7 @@ public sealed class UpgradeOldHostTests
         await rig.EngineStepAsync();
         await rig.SetupAsync();
         var view = await rig.ConvertAsync();
-        Assert.Equal("converted", view["stage"]!.GetValue<string>());
+        Assert.True(view["stage"]!.GetValue<string>() == "converted", view.ToJsonString());
         Assert.Null(view["found"]);
         Assert.True(old.Staged);
         string Message(string prefix) => view["items"]!.AsArray().Single(i => i!["id"]!.GetValue<string>().StartsWith(prefix, StringComparison.Ordinal))!["message"]!.GetValue<string>();
@@ -1011,7 +1011,7 @@ public sealed class UpgradeOldHostTests
         await rig.SetupAsync();
 
         var view = await rig.ConvertAsync();
-        Assert.Equal("converted", view["stage"]!.GetValue<string>());
+        Assert.True(view["stage"]!.GetValue<string>() == "converted", view.ToJsonString());
         var row = view["items"]!.AsArray().Single(i => i!["id"]!.GetValue<string>().StartsWith("host-update:", StringComparison.Ordinal))!;
         Assert.Equal("pending", row["state"]!.GetValue<string>());
         Assert.Contains("Host 127.0.0.1 not moved: Update not started (409). Update tries again.", view["notes"]!.AsArray().Select(n => n!.GetValue<string>()));
@@ -1718,6 +1718,125 @@ public sealed class UpgradeMovedHostTests
         Assert.Equal("skipped", afterEngine["steps"]![0]!["state"]!.GetValue<string>());
         Assert.Equal(0, installs);
     }
+
+    private sealed class UpgradeFakeSignIn(string scheme, string user) : Engines.IWindowsSignIn
+    {
+        public string Scheme => scheme;
+        public HttpMessageHandler Apply(SocketsHttpHandler pinned) => new Stamp(user) { InnerHandler = pinned };
+
+        private sealed class Stamp(string user) : DelegatingHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                request.Headers.Add("X-Constructd-Test-Identity", user);
+                return base.SendAsync(request, ct);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task A_legacy_Negotiate_remote_host_keeps_Windows_sign_in_after_migration()
+    {
+        using var remote = new EngineHost().WithSource();
+        await remote.AddUserAsync("alice");
+        await using var rig = await UpgradeRig.CreateAsync(f =>
+        {
+            SingleVm(f);
+            f.SshKey("construct_work-vm_ed25519");
+            f.Instances(new JsonObject
+            {
+                ["instances"] = new JsonObject
+                {
+                    ["agent-vm"] = new JsonObject { ["backend"] = "hyperv-local" },
+                    ["work-vm"] = new JsonObject
+                    {
+                        ["backend"] = "hyperv-remote",
+                        ["service"] = new JsonObject { ["url"] = remote.Url, ["auth"] = "negotiate" },
+                    },
+                },
+            });
+            f.RemoteHostPin(remote.Url, remote.Pin);
+        }, windowsSignIn: new UpgradeFakeSignIn("TestIdentity", "alice"));
+
+        await rig.EngineStepAsync();
+        await rig.SetupAsync();
+        var view = await rig.ConvertAsync();
+        Assert.True(view["stage"]!.GetValue<string>() == "converted", view.ToJsonString());
+
+        var state = await rig.Agent.GetAsync("api/state");
+        var remoteEntry = state["engines"]!.AsArray().Single(e => e!["url"]!.GetValue<string>() == remote.Url)!;
+        Assert.True(remoteEntry["signedIn"]!.GetValue<bool>() || remoteEntry["enrolled"]!.GetValue<bool>());
+
+        // Calling whoami through the proxy succeeds instead of returning 401 Unauthorized.
+        var remoteId = remoteEntry["id"]!.GetValue<string>();
+        var whoami = await rig.Agent.GetAsync($"api/engines/{remoteId}/api/v1/whoami");
+        Assert.Equal("alice", whoami["name"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task A_migrated_host_without_any_working_credential_notes_that_sign_in_is_needed()
+    {
+        using var remote = new EngineHost().WithSource();
+        await remote.AddUserAsync("alice");
+        await using var rig = await UpgradeRig.CreateAsync(f =>
+        {
+            SingleVm(f);
+            f.SshKey("construct_work-vm_ed25519");
+            f.Instances(new JsonObject
+            {
+                ["instances"] = new JsonObject
+                {
+                    ["agent-vm"] = new JsonObject { ["backend"] = "hyperv-local" },
+                    ["work-vm"] = new JsonObject
+                    {
+                        ["backend"] = "hyperv-remote",
+                        ["service"] = new JsonObject { ["url"] = remote.Url, ["auth"] = "token" },
+                    },
+                },
+            });
+            // Token auth configured, but no .token file exists on disk.
+            f.RemoteHostPin(remote.Url, remote.Pin);
+        });
+
+        await rig.EngineStepAsync();
+        await rig.SetupAsync();
+        var view = await rig.ConvertAsync();
+        Assert.True(view["stage"]!.GetValue<string>() == "converted", view.ToJsonString());
+        Assert.Equal(("done", "Needs sign-in in Hosts"), Row(view, "host:" + LegacyState.Slug(remote.Url)));
+        Assert.Contains(view["notes"]!.AsArray(), n => n!.GetValue<string>().Contains("needs sign-in", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task A_deleted_local_HyperV_VM_is_skipped_instead_of_blocking_migration()
+    {
+        // Local agent-vm is in instances.json (with its old SSH key still in ~/.ssh), but Hyper-V has no such VM.
+        await using var rig = await UpgradeRig.CreateAsync(f =>
+        {
+            SingleVm(f);
+            f.Instances(new JsonObject
+            {
+                ["instances"] = new JsonObject
+                {
+                    ["agent-vm"] = new JsonObject { ["backend"] = "hyperv-local" },
+                },
+            });
+        }, vms: []);
+
+        await rig.EngineStepAsync();
+        await rig.SetupAsync();
+        var view = await rig.ConvertAsync();
+        Assert.True(view["stage"]!.GetValue<string>() == "converted", view.ToJsonString());
+        Assert.DoesNotContain(view["items"]!.AsArray(), i => i!["state"]!.GetValue<string>() == "failed");
+        Assert.Equal(("skipped", "Not in Hyper-V; skipped"), Row(view, "vm:agent-vm"));
+        Assert.DoesNotContain(view["items"]!.AsArray(), i => i!["id"]!.GetValue<string>() == "reprovision:agent-vm");
+        Assert.DoesNotContain(view["items"]!.AsArray(), i => i!["id"]!.GetValue<string>() == "recipient:agent-vm");
+        Assert.Contains(view["notes"]!.AsArray(), n => n!.GetValue<string>().Contains("no longer exists in Hyper-V", StringComparison.Ordinal));
+
+        // Re-running conversion does not try to adopt or reprovision the skipped VM.
+        var again = await rig.ConvertAsync();
+        Assert.Equal("converted", again["stage"]!.GetValue<string>());
+        Assert.DoesNotContain(again["items"]!.AsArray(), i => i!["state"]!.GetValue<string>() == "failed");
+    }
 }
 
 /// <summary>One upgrade under test: the old install, this PC's engine (fake Hyper-V and a guest that adopts), the agent.</summary>
@@ -1750,7 +1869,7 @@ internal sealed class UpgradeRig : IAsyncDisposable
 
     public string? Fingerprint => Fixture.BackupFingerprint;
 
-    public static async Task<UpgradeRig> CreateAsync(Action<LegacyFixture> build, string[]? vms = null)
+    public static async Task<UpgradeRig> CreateAsync(Action<LegacyFixture> build, string[]? vms = null, Engines.IWindowsSignIn? windowsSignIn = null)
     {
         var fixture = new LegacyFixture();
         build(fixture);
@@ -1766,7 +1885,7 @@ internal sealed class UpgradeRig : IAsyncDisposable
 
         var token = await local.AddUserAsync("alice", Role.Admin);
         var platform = new FakeUpgradePlatform(fixture);
-        var agent = await TestAgent.StartAsync(upgrade: platform);
+        var agent = await TestAgent.StartAsync(upgrade: platform, windowsSignIn: windowsSignIn);
         return new UpgradeRig(fixture, platform, local, guest, agent, token);
     }
 
