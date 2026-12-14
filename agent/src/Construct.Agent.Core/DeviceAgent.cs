@@ -666,6 +666,12 @@ public sealed partial class DeviceAgent : IDisposable
     /// <summary>The pinned client for an engine, for the proxy (credentials are stamped per request).</summary>
     public HttpClient? ProxyClient(string engineId) => Find(engineId) is { } entry ? Client(entry) : null;
 
+    /// <summary>Whether the agent currently authenticates to <paramref name="engineId"/> using Windows sign-in (Negotiate).</summary>
+    public bool UsesWindowsSignIn(string engineId) => Find(engineId) is { WindowsSignIn: true, DeviceToken: null };
+
+    /// <summary>Whether this host platform supports Windows sign-in.</summary>
+    public bool HasWindowsSignIn => _options.WindowsSignIn is not null;
+
     /// <summary>A pinned client to an engine that stamps this device's credential on every request.</summary>
     private HttpClient? EngineClientFor(string engineId) =>
         Find(engineId) is { } entry ? new HttpClient(new StampingHandler(this, engineId) { InnerHandler = Handler(entry) }) { BaseAddress = new Uri(entry.Url), Timeout = Timeout.InfiniteTimeSpan } : null;
