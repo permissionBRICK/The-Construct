@@ -134,7 +134,15 @@ trust_level = "trusted"
 [profiles.example]
 commit_attribution = "kept"
 TOML
+# Capture the native TOML edit without requiring Codex on the test host.
+codex() {
+  printf '%s|%s\n' "${CODEX_HOME}" "$*" >>"${CODEX_CALLS}"
+}
+export -f codex
+export CODEX_CALLS="${tmp}/codex-calls"
 run_case settings "configure_codex_settings '${codex_home}' root" WORKSPACE_ROOT=/root/repos
+expected="${codex_home}/.codex|features disable omit_skill_descriptions"
+ok "existing settings enable skill descriptions for the target user" grep -Fxq "${expected}" "${CODEX_CALLS}"
 ok "settings seeding succeeds" test "$(cat "${tmp}/settings.rc")" = 0
 ok "the top-level commit_attribution key is removed" sh -c "! grep -qx 'commit_attribution = \"\"' '${config}'"
 ok "a same-named key inside a table is kept" grep -qx 'commit_attribution = "kept"' "${config}"
@@ -146,7 +154,9 @@ run_case settings_again "configure_codex_settings '${codex_home}' root" WORKSPAC
 ok "seeding twice changes nothing" cmp -s "${config}" "${tmp}/settings-first.toml"
 
 rm -r "${codex_home}"
+: >"${CODEX_CALLS}"
 run_case settings_fresh "configure_codex_settings '${codex_home}' root" WORKSPACE_ROOT=/root/repos
+ok "fresh settings enable skill descriptions for the target user" grep -Fxq "${expected}" "${CODEX_CALLS}"
 ok "a fresh config is seeded" grep -qx 'approval_policy = "never"' "${config}"
 ok "a fresh config never gets commit_attribution" sh -c "! grep -q commit_attribution '${config}'"
 
