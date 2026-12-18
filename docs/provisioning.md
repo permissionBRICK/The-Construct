@@ -599,6 +599,14 @@ which carries `CLAUDE_CODE_CHILD_SESSION`).
 > isolated sandbox VM (which `IS_SANDBOX=1` flags) and risky anywhere holding real credentials
 > or data.
 
+### Codex skill descriptions
+
+Starting with Codex 0.176, the model sees skill names and paths by default.
+During provisioning, Construct sets `omit_skill_descriptions = false` under
+`[features]` in `~/.codex/config.toml` so the model can use descriptions to
+choose skills. To apply this to an existing VM without reprovisioning, run
+`codex features disable omit_skill_descriptions` and start a fresh session.
+
 ### No AI attribution
 
 Provisioning turns off Claude Code's AI attribution so its commits and PRs read as authored

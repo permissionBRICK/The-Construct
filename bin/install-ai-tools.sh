@@ -798,6 +798,11 @@ configure_codex_settings() {
   # setting, and nothing in config.toml overrides it.
   delete_toml_top_key "${config_file}" "commit_attribution"
 
+  # Since 0.176, Codex omits the descriptions that tell the model when to
+  # use a skill. Let Codex edit its own TOML, including existing [features].
+  CODEX_HOME="${config_dir}" codex features disable omit_skill_descriptions \
+    || warn "Could not enable skill descriptions in ${config_file}. Check the installed Codex version and config."
+
   # Mark the workspace repos directory as a trusted project so Codex doesn't
   # prompt for trust on first use. Appended as its own TOML table after the
   # top-level keys; created once and left alone on re-runs so we never duplicate
@@ -996,9 +1001,8 @@ install_codex() {
   sed -i "s|^WorkingDirectory=.*|WorkingDirectory=${WORKSPACE_ROOT}|" /etc/systemd/system/codex-app-server.service
   systemctl daemon-reload
   systemctl enable codex-app-server
-  systemctl restart codex-app-server
 
-  # Seed the permission-skip settings for whichever user runs Codex, regardless
+  # Seed the settings for whichever user runs Codex, regardless
   # of whether we just installed it or it was already present. provision.sh forces
   # root, so this normally lands in /root/.codex/config.toml.
   local codex_home codex_owner
@@ -1011,6 +1015,7 @@ install_codex() {
   fi
   configure_codex_settings "${codex_home}" "${codex_owner}"
   install_agent_system_prompt "${codex_home}/.codex/AGENTS.md" "${codex_owner}"
+  systemctl restart codex-app-server
 }
 
 # Google's Antigravity CLI installer (https://antigravity.google/cli/install.sh) reads the
