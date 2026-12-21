@@ -84,13 +84,15 @@ public sealed class ProxmoxDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDr
     private readonly IProxmoxSeedFiles _seeds;
     private readonly IVmRepository _vms;
     private readonly ILogger<ProxmoxDriver> _logger;
+    private readonly IIdlePolicyResolver? _idleResolver;
 
     public ProxmoxDriver(
         IProcessRunner processes,
         ConstructdOptions options,
         IProxmoxSeedFiles seeds,
         IVmRepository vms,
-        ILogger<ProxmoxDriver> logger)
+        ILogger<ProxmoxDriver> logger,
+        IIdlePolicyResolver? idleResolver = null)
     {
         ArgumentNullException.ThrowIfNull(processes);
         ArgumentNullException.ThrowIfNull(options);
@@ -103,6 +105,7 @@ public sealed class ProxmoxDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDr
         _seeds = seeds;
         _vms = vms;
         _logger = logger;
+        _idleResolver = idleResolver;
     }
 
     /// <summary>
@@ -326,8 +329,14 @@ public sealed class ProxmoxDriver : IHypervisorDriver, IVmCpuDriver, IVmMemoryDr
     }
 
     /// <summary>The engine's rule for this VM; a VM it does not know never starts with the host.</summary>
-    private async Task<bool> StartsWithHostAsync(string name, CancellationToken ct) =>
-        await _vms.GetAsync(name, ct).ConfigureAwait(false) is { } vm && HostStartRules.StartsWithHost(vm, _options.Idle);
+    private async Task<bool> StartsWithHostAsync(string name, CancellationToken ct)
+    {
+        if (await _vms.GetAsync(name, ct).ConfigureAwait(false) is not { } vm) return false;
+        var idle = _idleResolver is null
+            ? _options.Idle
+            : await _idleResolver.ResolveForOwnerAsync(vm.Owner, ct).ConfigureAwait(false);
+        return HostStartRules.StartsWithHost(vm, idle);
+    }
 
     /// <summary>
     /// <c>absent</c> only when the cluster resource list was read and holds no VM of that name;

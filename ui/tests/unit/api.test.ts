@@ -3517,4 +3517,62 @@ describe('ApiBackend recovery code, microphone, upstream push and pending scrubs
     await settle();
     expect(be.snapshot().notice?.text).toContain('saved state is discarded');
   });
+
+  it('refreshes boot start-with-host after saving idle policy, avoids 0-minute saves, and reports clamping', async () => {
+    const { be, on, calls, settle } = world();
+    let startsWithHost = false;
+    on('GET', `${P}/vms`, { json: [vmResponse('atlas', 'alex', { idlePolicy: { timeoutMinutes: 0, action: 'off', maxTimeoutMinutes: 0, clamped: false, forceEnabled: false } })] });
+    on('GET', `${P}/vms/atlas/boot`, () => ({ json: { checkpointsSupported: true, automaticCheckpoints: false, startsWithHost, startWithHostFollows: 'idle-policy' } }));
+    on('PUT', `${P}/vms/atlas/idle-policy`, body => {
+      const b = body as { timeoutMinutes: number; action: string };
+      startsWithHost = b.action === 'off';
+      return { json: { timeoutMinutes: b.timeoutMinutes, action: b.action, maxTimeoutMinutes: 0, clamped: false, forceEnabled: false } };
+    });
+    await be.start();
+    expect(be.snapshot().vms.find(v => v.name === 'atlas')!.settings.hw.startWithHost).toBe(false);
+
+    // Switching from Never (timeout 0) to Save supplies a positive timeout instead of 0.
+    be.saveSettings('atlas', { idle: { then: 'save' } });
+    await settle();
+    const putSave = calls.filter(c => c.method === 'PUT' && c.path === `${P}/vms/atlas/idle-policy`).at(-1)!;
+    expect(putSave.body).toEqual({ timeoutMinutes: 60, action: 'save' });
+    expect(be.snapshot().notice?.text).toBe('Saved');
+
+    // Switching to Never sends timeout 0 + off and refreshes /boot so startWithHost turns true immediately.
+    be.saveSettings('atlas', { idle: { then: 'never' } });
+    await settle();
+    const putNever = calls.filter(c => c.method === 'PUT' && c.path === `${P}/vms/atlas/idle-policy`).at(-1)!;
+    expect(putNever.body).toEqual({ timeoutMinutes: 0, action: 'off' });
+    expect(be.snapshot().vms.find(v => v.name === 'atlas')!.settings.hw.startWithHost).toBe(true);
+
+    // Clamped responses tell the user rather than silently saying Saved.
+    on('PUT', `${P}/vms/atlas/idle-policy`, { json: { timeoutMinutes: 60, action: 'save', maxTimeoutMinutes: 60, clamped: true, forceEnabled: true } });
+    be.saveSettings('atlas', { idle: { afterMin: 120, then: 'save' } });
+    await settle();
+    expect(be.snapshot().notice?.text).toContain('60 min');
+    expect(be.snapshot().notice?.text).toContain('limited by idle policy');
+  });
+
+  it('sends maxIdleTimeoutMinutes when saving a user allowance', async () => {
+    const { be, on, calls, settle } = world();
+    on('GET', `${P}/users`, {
+      json: [{
+        name: 'alex', role: 'admin', enabled: true, maxVms: 4, allowHostForwards: true, created: '2026-01-01T00:00:00Z',
+        allowance: { allowChildCreation: true, maxRetainedChildren: 2, cpuBudget: null, ramBudgetBytes: null, storageBudgetBytes: null, maxChildLifetimeSeconds: null, allowNeverLifetime: true, allowSharing: true, maxIdleTimeoutMinutes: 60 },
+        effective: { maxPrimaries: 4, allowChildCreation: true, maxRetainedChildren: 2, cpuBudget: null, ramBudgetBytes: null, storageBudgetBytes: null, maxChildLifetimeSeconds: null, allowNeverLifetime: true, allowSharing: true, allowHostForwards: true, maxIdleTimeoutMinutes: 60, usage: { primaries: 1, children: 0, cpus: 4, ramBytes: 0, storageBytes: 0 } },
+        vms: { primaries: 1, children: 0 }, tokens: 0, allowNested: null, usageTokensMonth: 0, allowHttpsForwards: true,
+      }],
+    });
+    on('GET', `${P}/users/alex/tokens`, { json: [] });
+    on('PUT', `${P}/users/alex`, { json: {} });
+    on('PUT', `${P}/users/alex/allowance`, { json: {} });
+    await be.start();
+    const user = be.snapshot().hosts[0].users.find(u => u.name === 'alex')!;
+    expect(user.allowance.maxIdleMin).toBe(60);
+    expect(user.allowance.effectiveMaxIdleMin).toBe(60);
+    be.saveUser(E1, { ...user, allowance: { ...user.allowance, maxIdleMin: -1 } });
+    await settle();
+    const putAllow = calls.filter(c => c.method === 'PUT' && c.path === `${P}/users/alex/allowance`).at(-1)!;
+    expect((putAllow.body as Record<string, unknown>).maxIdleTimeoutMinutes).toBe(-1);
+  });
 });

@@ -86,6 +86,12 @@
 .https.startOnRequest:bool
 .https.updatedAt:null
 .https:object
+.idle.defaultAction:string
+.idle.defaultTimeoutMinutes:number
+.idle.maxTimeoutMinutes:null
+.idle.source:string
+.idle.updatedAt:null
+.idle:object
 .lifecycle.gracefulShutdownTimeoutSeconds:number
 .lifecycle.leaseRetrySeconds:number
 .lifecycle.leaseTickSeconds:number
@@ -143,6 +149,7 @@
 .userCaps.allowSharing:null
 .userCaps.cpuBudget:null
 .userCaps.maxChildLifetimeSeconds:null
+.userCaps.maxIdleTimeoutMinutes:null
 .userCaps.maxRetainedChildren:null
 .userCaps.ramBudgetBytes:null
 .userCaps.source:string

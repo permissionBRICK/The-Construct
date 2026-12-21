@@ -93,7 +93,8 @@ public static class ServiceComposition
             options.Idle,
             sp.GetRequiredService<IVmOperationGate>(),
             sp.GetRequiredService<MemoryPressureServices>(),
-            sp.GetRequiredService<IVaultUnlocks>()));
+            sp.GetRequiredService<IVaultUnlocks>(),
+            sp.GetRequiredService<IIdlePolicyResolver>()));
 
         // Keeping the host awake is platform-agnostic policy over the VM registry (plan §4.13); only
         // the guard under it is a platform call, and off Windows that guard does nothing.

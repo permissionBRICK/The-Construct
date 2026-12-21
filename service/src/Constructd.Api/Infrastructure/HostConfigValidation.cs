@@ -24,9 +24,14 @@ public static partial class HostConfigValidation
         ["backups"] = HostAdminDefaults.Backups,
         ["repair"] = HostAdminDefaults.Repair,
         ["storage"] = HostAdminDefaults.Storage,
+        ["idle"] = HostAdminDefaults.Idle,
     };
     public static string? Allowance(UserAllowance a) => a.MaxRetainedChildren < 0 || a.CpuBudget < 0 || a.RamBudgetBytes < 0 || a.StorageBudgetBytes < 0
-        ? "Budgets and counts must be non-negative." : a.MaxChildLifetimeSeconds is < 300 ? "A finite lifetime limit must be at least 300 seconds." : null;
+        ? "Budgets and counts must be non-negative."
+        : a.MaxChildLifetimeSeconds is < 300 ? "A finite lifetime limit must be at least 300 seconds."
+        : a.MaxIdleTimeoutMinutes is not (null or UserAllowance.UnlimitedIdleTimeout or >= 1)
+            ? "Idle timeout limit must be null (inherit), -1 (no limit / allow Never), or at least 1 minute."
+        : null;
     public static string? Validate(object value) => value switch
     {
         UsageConfig u when u.RetentionDays is < 1 or > 36500 => "Usage retention must be between 1 and 36500 days.",
@@ -38,7 +43,10 @@ public static partial class HostConfigValidation
             c.ReconcileSeconds < 30 || c.OrphanReservationTimeoutSeconds < 30 => "Capacity limits must be non-negative and timeouts at least 30 seconds.",
         UserDefaultsConfig d when d.MaxPrimaries < 0 => "Primary count must be non-negative.",
         UserDefaultsConfig d => Allowance(new(d.AllowChildCreation, d.MaxRetainedChildren, d.CpuBudget, d.RamBudgetBytes, d.StorageBudgetBytes, d.MaxChildLifetimeSeconds, d.AllowNeverLifetime, d.AllowSharing)),
-        UserCapsConfig c => Allowance(new(null, c.MaxRetainedChildren, c.CpuBudget, c.RamBudgetBytes, c.StorageBudgetBytes, c.MaxChildLifetimeSeconds, c.AllowNeverLifetime, c.AllowSharing)),
+        UserCapsConfig c when c.MaxIdleTimeoutMinutes is < 1 => "Idle timeout cap must be null (no cap) or at least 1 minute.",
+        UserCapsConfig c => Allowance(new(null, c.MaxRetainedChildren, c.CpuBudget, c.RamBudgetBytes, c.StorageBudgetBytes, c.MaxChildLifetimeSeconds, c.AllowNeverLifetime, c.AllowSharing, c.MaxIdleTimeoutMinutes)),
+        IdleConfig i when i.DefaultTimeoutMinutes < 1 || !Enum.IsDefined(i.DefaultAction) || i.MaxTimeoutMinutes is < 1 =>
+            "Idle policy requires a positive default timeout, a valid default action (save, shutdown or off) and a null or positive maximum timeout.",
         LifecycleConfig l when l.GracefulShutdownTimeoutSeconds < 30 || l.LeaseTickSeconds < 30 || l.LeaseRetrySeconds < 30 => "Lifecycle timeouts must be at least 30 seconds.",
         MediaConfig m when m.MaxBytes < 1 || m.MaxItemsPerUser < 1 || m.UploadChunkBytes < 1048576 || m.UploadChunkBytes > 67108864 || m.UploadTtlHours < 1 || m.AcquireTimeoutMinutes < 1 || m.UnreferencedTtlHours < 1 => "Media sizes/counts must be positive; chunks must be 1–64 MiB.",
         VaultConfig v when VaultWebAddress.Problem(v.WebUrl) is { } problem => problem,

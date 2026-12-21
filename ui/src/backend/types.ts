@@ -22,7 +22,7 @@ export type AgentId = 'claude-code' | 'codex' | 'opencode' | 'antigravity';
 export interface VmSettings {
   hw: { memGb: number; cpus: number; checkpoints: boolean; startWithHost: boolean };
   disk: { diskGb: number; ubuntu: string };
-  idle: { afterMin: number; then: 'save' | 'shutdown' | 'never' };
+  idle: { afterMin: number; then: 'save' | 'shutdown' | 'never'; maxMin?: number; forced?: boolean };
   /** `t3Code`: T3 Code itself; `t3Web` its HTTPS web server (`t3CodeHttps`), which runs only while T3 Code is on;
       `t3ProxyUrl`: the address the user reaches T3 Code at through their own proxy, applied to a running VM at once. */
   services: {
@@ -293,7 +293,14 @@ export interface HostUser {
   hostForwards: 'default' | 'allowed' | 'refused';
   httpsForwards: boolean;
   nested: 'inherit' | 'on' | 'off';
-  allowance: { childVms: boolean; maxChildren: number; cpu: number | null; ramGb: number | null; diskGb: number | null; maxLifetime: string; neverLifetime: boolean; sharing: boolean };
+  allowance: {
+    childVms: boolean; maxChildren: number; cpu: number | null; ramGb: number | null; diskGb: number | null;
+    maxLifetime: string; neverLifetime: boolean; sharing: boolean;
+    /** Stored per-user idle timeout limit: null inherits host default, -1 allows Never / no limit, >= 1 caps and defaults new VMs. */
+    maxIdleMin?: number | null;
+    /** Effective idle timeout cap in minutes (null = no cap / Never allowed). */
+    effectiveMaxIdleMin?: number | null;
+  };
   primaries: number;
   children: number;
   tokensMonth: string;

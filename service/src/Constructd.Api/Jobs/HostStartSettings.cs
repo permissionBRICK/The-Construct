@@ -14,7 +14,8 @@ namespace Constructd.Api.Jobs;
 /// </summary>
 /// <param name="lifetime">Absent in a command-line run (an adoption), which applies the setting directly.</param>
 public sealed class HostStartSettings(IVmRepository vms, IHypervisorDriver hypervisor, IVmOperationGate gates,
-    ConstructdOptions options, ILogger<HostStartSettings> logger, IHostApplicationLifetime? lifetime = null)
+    ConstructdOptions options, ILogger<HostStartSettings> logger, IHostApplicationLifetime? lifetime = null,
+    IIdlePolicyResolver? idleResolver = null)
 {
     /// <summary>The VM gate's owner while a setting is applied: a background pass, which a user's operation waits for
     /// and which leaves a running repair alone.</summary>
@@ -60,7 +61,13 @@ public sealed class HostStartSettings(IVmRepository vms, IHypervisorDriver hyper
     public async Task TryApplyAsync(Vm vm, CancellationToken ct)
     {
         if (Driver is not { } driver || vm.Deleting) return;
-        try { await driver.SetStartWithHostAsync(vm.Name, HostStartRules.StartsWithHost(vm, options.Idle), ct); }
+        try
+        {
+            var idle = idleResolver is null
+                ? options.Idle
+                : await idleResolver.ResolveForOwnerAsync(vm.Owner, ct).ConfigureAwait(false);
+            await driver.SetStartWithHostAsync(vm.Name, HostStartRules.StartsWithHost(vm, idle), ct);
+        }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { logger.LogWarning(ex, "Could not set whether {VmName} starts with the host", vm.Name); }
     }
@@ -71,5 +78,12 @@ public sealed class HostStartSettings(IVmRepository vms, IHypervisorDriver hyper
     {
         if (Driver is null) return;
         foreach (var listed in await vms.ListAsync(null, ct)) await RefreshAsync(listed.Name, ct);
+    }
+
+    /// <summary>Every VM owned by <paramref name="owner"/>, one at a time, each under its gate.</summary>
+    public async Task ApplyForOwnerAsync(string owner, CancellationToken ct)
+    {
+        if (Driver is null) return;
+        foreach (var listed in await vms.ListAsync(owner, ct)) await RefreshAsync(listed.Name, ct);
     }
 }

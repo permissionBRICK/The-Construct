@@ -741,10 +741,7 @@ export function Settings({ vm }: { vm: Vm }) {
           {na(s, 'vm-disk') ? <NotYet /> : <><DiskSize vm={vm} onSave={diskGb => save({ disk: { diskGb } })} />
           <Row l="Ubuntu"><span class="d">{st.disk.ubuntu || '24.04'} LTS, set by the host</span></Row></>}
         </Sec>
-        <Sec title="When idle">
-          <Row l={<>After <span class="d">min</span></>}><Seg label="Idle after" opts={withValue([15, 30, 60], st.idle.afterMin)} value={st.idle.afterMin} onChange={v => save({ idle: { afterMin: v } })} /></Row>
-          <Row l="Then"><Seg label="Then" opts={['save', 'shutdown', 'never'] as const} labels={{ save: 'Save', shutdown: 'Shut down', never: 'Never' }} value={st.idle.then} onChange={v => save({ idle: { then: v } })} /></Row>
-        </Sec>
+        <IdleSettings idle={st.idle} onSave={idle => save({ idle })} />
         <DeleteOwnVm vm={vm} />
       </>
     ),
@@ -931,6 +928,66 @@ function SwapSize({ value, tag, onSave }: { value: string; tag: preact.JSX.Eleme
       <input class={`in m short ${bad ? 'bad' : ''}`} aria-label="Swap file" aria-invalid={bad} title="auto: half the RAM, at most 8 GB · 0: none" value={typed ?? value}
         onInput={e => setTyped(e.currentTarget.value)} onBlur={commit} onKeyDown={e => { if (e.key === 'Enter') commit(); }} />
     </Row>
+  );
+}
+
+/** Per-VM idle policy: honors host/user caps, disables Never when capped, and allows custom minute values. */
+function IdleSettings({ idle, onSave }: { idle: VmSettings['idle']; onSave: (v: Partial<VmSettings['idle']>) => void }) {
+  const maxMin = idle.maxMin && idle.maxMin > 0 ? idle.maxMin : 0;
+  const forced = Boolean(idle.forced || maxMin > 0);
+  const isNever = idle.then === 'never';
+  const [typed, setTyped] = useState<string | null>(null);
+  const [bad, setBad] = useState(false);
+
+  const basePresets = [15, 30, 60, 120].filter(m => !maxMin || m <= maxMin);
+  const withCap = maxMin && !basePresets.includes(maxMin) ? [...basePresets, maxMin].sort((a, b) => a - b) : basePresets;
+  const presets = withValue(withCap, idle.afterMin);
+
+  const commit = () => {
+    if (typed === null) return;
+    const trimmed = typed.trim();
+    const n = Number(trimmed);
+    const valid = trimmed !== '' && Number.isInteger(n) && n >= 1 && (!maxMin || n <= maxMin);
+    setBad(!valid);
+    if (!valid) return;
+    setTyped(null);
+    if (n !== idle.afterMin) onSave({ afterMin: n });
+  };
+
+  const onThen = (next: 'save' | 'shutdown' | 'never') => {
+    setTyped(null);
+    setBad(false);
+    if (next === 'never') {
+      onSave({ then: 'never', afterMin: 0 });
+    } else if (idle.afterMin < 1) {
+      onSave({ then: next, afterMin: maxMin ? Math.min(60, maxMin) : 60 });
+    } else {
+      onSave({ then: next });
+    }
+  };
+
+  const neverDisabled = forced
+    ? { never: maxMin ? `Limited to at most ${maxMin} min` : 'Idling is required by this host' }
+    : undefined;
+
+  return (
+    <Sec title="When idle" right={forced ? <Tag>{maxMin ? `max ${maxMin} min` : 'required by host'}</Tag> : undefined}>
+      {isNever
+        ? <Row l="After"><span class="d">Never idles; starts with the host</span></Row>
+        : (
+          <Row l={<>After <span class="d">{maxMin ? `min, at most ${maxMin}` : 'min'}</span></>}>
+            <span class="confirm">
+              <Seg label="Idle after" opts={presets} value={idle.afterMin} onChange={v => { setTyped(null); setBad(false); onSave({ afterMin: v }); }} />
+              <input class={`in m short ${bad ? 'bad' : ''}`} aria-label="Idle after custom minutes" aria-invalid={bad} inputMode="numeric"
+                title={maxMin ? `1 to ${maxMin} min` : '1 or more min'} value={typed ?? (idle.afterMin > 0 ? String(idle.afterMin) : '')}
+                onInput={e => { setTyped(e.currentTarget.value); setBad(false); }} onBlur={commit}
+                onKeyDown={e => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') { setTyped(null); setBad(false); } }} />
+            </span>
+          </Row>
+        )}
+      {bad && <div class="line badc">{maxMin ? `Enter a whole number between 1 and ${maxMin} minutes.` : 'Enter a whole number of minutes (at least 1).'}</div>}
+      <Row l="Then"><Seg label="Then" opts={['save', 'shutdown', 'never'] as const} labels={{ save: 'Save', shutdown: 'Shut down', never: 'Never' }} disabled={neverDisabled} value={idle.then} onChange={onThen} /></Row>
+    </Sec>
   );
 }
 

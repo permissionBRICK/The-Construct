@@ -119,10 +119,12 @@ public static class VmEndpoints
             check.Clear();
         }
 
-        var policy = IdlePolicyRules.Default(options.Idle);
+        var idle = await http.RequestServices.GetRequiredService<IIdlePolicyResolver>()
+            .ResolveForOwnerAsync(actor, cancellationToken).ConfigureAwait(false);
+        var policy = IdlePolicyRules.Default(idle);
         if (request.Opts?.IdlePolicy is { } requested)
         {
-            if (!TryReadPolicy(requested, options, out policy, out var policyError))
+            if (!TryReadPolicy(requested, idle, out policy, out var policyError))
             {
                 return policyError;
             }
@@ -359,7 +361,7 @@ public static class VmEndpoints
     /// <summary>Parses and clamps an idle policy from a request body.</summary>
     internal static bool TryReadPolicy(
         IdlePolicyRequest request,
-        ConstructdOptions options,
+        IdleOptions idleOptions,
         out IdlePolicy policy,
         out IResult error)
     {
@@ -378,7 +380,7 @@ public static class VmEndpoints
             return false;
         }
 
-        policy = IdlePolicyRules.Clamp(new IdlePolicy(timeout, action), options.Idle);
+        policy = IdlePolicyRules.Clamp(new IdlePolicy(timeout, action), idleOptions);
         return true;
     }
 }

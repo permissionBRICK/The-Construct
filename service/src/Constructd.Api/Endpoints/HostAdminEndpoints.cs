@@ -77,6 +77,9 @@ public static class HostAdminEndpoints
         if (HostConfigValidation.Allowance(request) is { } error) return CodedProblems.Validation("allowance", error);
         if (!await store.SetAllowanceAsync(name, request, ct)) return Problems.NotFound("Unknown user.");
         CodedProblems.Audit(http, "user.allowance", name, target: name);
+        // Changing a user's idle limit can change whether their primaries start with the host.
+        await http.RequestServices.GetRequiredService<Constructd.Api.Jobs.HostStartSettings>()
+            .ApplyForOwnerAsync(name, ct).ConfigureAwait(false);
         return await AllowanceAsync(name, users, policy, ct);
     }
     private static async Task<IResult> TokensAsync(string name, IUserStore users, ITokenService tokens, CancellationToken ct) =>
@@ -167,6 +170,7 @@ public static class HostAdminEndpoints
             if (row is null && key == "capacity") value = HostAdminDefaults.Capacity with { Mode = options.HostAdmin.Capacity.Mode };
             if (row is null && key == "updates") value = HostUpdateTrust.Defaults(options);
             if (row is null && key == "storage") value = new StorageConfig(StoragePathRules.NormalizeOptional(options.VmStorageRoot));
+            if (row is null && key == "idle") value = HostAdminDefaults.IdleFrom(options.Idle);
             if (value is UpdatesConfig updates) value = HostUpdateTrust.Apply(updates, options);
             // Fields stay at section level; source and updatedAt describe the whole section.
             var fields = JsonSerializer.SerializeToNode(value, ApiJson.Options)!.AsObject();
@@ -228,6 +232,9 @@ public static class HostAdminEndpoints
         CodedProblems.Audit(http, "host.config", http.User.Actor(), target: "host", extra: "sections=" + string.Join("/", sections.Select(s => s.Section)));
         // The host's minimum RAM takes effect on running VMs at once; applying it never shrinks them by itself.
         if (sections.Any(s => s.Section == "virtualization")) _ = http.RequestServices.GetRequiredService<Constructd.Api.Jobs.PrimaryMemoryFloor>().ScheduleApplyAll();
+        // Host idle policy or user cap changes can change which primaries start with the host.
+        if (sections.Any(s => s.Section is "idle" or "userCaps"))
+            await http.RequestServices.GetRequiredService<Constructd.Api.Jobs.HostStartSettings>().ApplyAllAsync(ct).ConfigureAwait(false);
         // The shared HTTPS port follows its setting at once, not at the gateway's next pass.
         if (sections.Any(s => s.Section is "https" or "vault") && http.RequestServices.GetService<Constructd.Api.Https.HttpsGateway>() is { } gateway)
             await gateway.ReconcileSharedAsync(ct);

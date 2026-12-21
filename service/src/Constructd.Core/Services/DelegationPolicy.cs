@@ -5,19 +5,21 @@ using Constructd.Core.Logic;
 namespace Constructd.Core.Services;
 
 public sealed class DelegationPolicy(IUserStore users, IVmRepository vms, IVmDelegationRepository delegation,
-    IHostConfigStore config, ICapabilityAggregator capabilities) : IDelegationPolicy
+    IHostConfigStore config, ICapabilityAggregator capabilities, ConstructdOptions? options = null) : IDelegationPolicy
 {
     public async Task<EffectiveAllowance> ResolveAsync(string owner, string? parentVm, CancellationToken ct)
     {
         var user = await users.GetAsync(owner, ct) ?? throw new InvalidOperationException("Owner is not enrolled.");
         var d = await config.GetAsync<UserDefaultsConfig>("userDefaults", ct) ?? HostAdminDefaults.UserDefaults;
         var c = await config.GetAsync<UserCapsConfig>("userCaps", ct) ?? HostAdminDefaults.UserCaps;
+        var idle = await config.GetAsync<IdleConfig>("idle", ct);
         var network = await config.GetAsync<NetworkConfig>("network", ct) ?? HostAdminDefaults.Network;
         var u = user.Allowance ?? UserAllowance.Unset;
         VmOverride? o = null;
         var parent = parentVm is null ? null : await vms.GetAsync(parentVm, ct);
         if (parent is not null && Ownership.SameName(parent.Owner, owner)) o = await delegation.GetOverrideAsync(parent.Name, ct);
         var enabled = user.Enabled; // Resource fences are checked separately from policy allowances.
+        var effectiveIdle = IdlePolicyRules.ResolveEffectiveOptions(options?.Idle ?? new IdleOptions(), idle, c, u.MaxIdleTimeoutMinutes);
         return new(user.MaxVms, enabled && (u.AllowChildCreation ?? d.AllowChildCreation) && o?.AllowChildCreation != false,
             (int)Min(Min(u.MaxRetainedChildren ?? d.MaxRetainedChildren, c.MaxRetainedChildren), o?.MaxRetainedChildren)!,
             (int?)Min(u.CpuBudget ?? d.CpuBudget, c.CpuBudget), Min(u.RamBudgetBytes ?? d.RamBudgetBytes, c.RamBudgetBytes),
@@ -25,7 +27,8 @@ public sealed class DelegationPolicy(IUserStore users, IVmRepository vms, IVmDel
             Min(Min(u.MaxChildLifetimeSeconds ?? d.MaxChildLifetimeSeconds, c.MaxChildLifetimeSeconds), o?.MaxChildLifetimeSeconds),
             enabled && (u.AllowNeverLifetime ?? d.AllowNeverLifetime) && c.AllowNeverLifetime != false && o?.AllowNeverLifetime != false,
             enabled && (u.AllowSharing ?? d.AllowSharing) && c.AllowSharing != false && o?.AllowSharing != false,
-            user.Enabled && user.AllowHostForwards && network.HostForwardsEnabled);
+            user.Enabled && user.AllowHostForwards && network.HostForwardsEnabled,
+            effectiveIdle.MaxTimeoutMinutes > 0 ? effectiveIdle.MaxTimeoutMinutes : null);
     }
     private static long? Min(long? a, long? b) => a is null ? b : b is null ? a : Math.Min(a.Value, b.Value);
     public async Task<AllowanceUsage> UsageAsync(string owner, CancellationToken ct)

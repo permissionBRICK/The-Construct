@@ -609,6 +609,7 @@ export class FakeBackend implements Backend {
     this.set(d => {
       const v = this.vm(d, vmId);
       v.settings = applyPatch(v.settings, patch);
+      if (patch.idle) v.settings.hw.startWithHost = v.settings.idle.then === 'never';
       if (a === 'reprovision') v.changeWaits = v.changeWaits ?? 'Settings';
     }, a === 'reprovision' ? 'Saved, applies at the next reprovision' : a === 'reinstall' ? 'Saved, applies at the next reinstall' : a === 'restart' && when === 'later' ? 'Saved, applies at the next restart' : 'Saved');
     if (a === 'restart' && when === 'now') this.restart(vmId);
