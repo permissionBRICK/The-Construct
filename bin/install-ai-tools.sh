@@ -1308,6 +1308,70 @@ marker.touch()
 PY
 }
 
+# Shared libraries and fonts T3's server-side headless browser (chrome-headless-shell)
+# needs on Ubuntu/Debian. Mirrors T3's PreviewBrowserHost.DEBIAN_PACKAGES plus
+# fontconfig and fonts-liberation (without a font, pages render blank text). Each
+# entry is one package or pipe-separated alternatives (Ubuntu 24.04 / Debian 13 t64
+# names first, older names as fallback).
+install_t3_preview_browser_deps() {
+  command -v dpkg-query >/dev/null 2>&1 || return 0
+  command -v apt-get >/dev/null 2>&1 || return 0
+  local specs=(
+    libnss3
+    'libglib2.0-0t64|libglib2.0-0'
+    'libatk1.0-0t64|libatk1.0-0'
+    'libatk-bridge2.0-0t64|libatk-bridge2.0-0'
+    'libatspi2.0-0t64|libatspi2.0-0'
+    libdbus-1-3
+    libx11-6
+    libxcb1
+    libxcomposite1
+    libxdamage1
+    libxext6
+    libxfixes3
+    libxrandr2
+    libxkbcommon0
+    libgbm1
+    'libasound2t64|libasound2'
+    libexpat1
+    fontconfig
+    fonts-liberation
+  )
+  local missing_specs=() spec alt found
+  local -a alts
+  for spec in "${specs[@]}"; do
+    IFS='|' read -ra alts <<<"${spec}"
+    found=false
+    for alt in "${alts[@]}"; do
+      if [[ "$(dpkg-query -W -f='${Status}\n' "${alt}" 2>/dev/null || true)" == "install ok installed" ]]; then
+        found=true
+        break
+      fi
+    done
+    [[ "${found}" == true ]] || missing_specs+=("${spec}")
+  done
+  if [[ ${#missing_specs[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  step "Installing T3 preview browser libraries and fonts"
+  export DEBIAN_FRONTEND=noninteractive
+  apt_get update || return 1
+  local to_install=() chosen
+  for spec in "${missing_specs[@]}"; do
+    IFS='|' read -ra alts <<<"${spec}"
+    chosen="${alts[0]}"
+    for alt in "${alts[@]}"; do
+      if apt-cache show "${alt}" >/dev/null 2>&1; then
+        chosen="${alt}"
+        break
+      fi
+    done
+    to_install+=("${chosen}")
+  done
+  apt_get install -y --no-install-recommends "${to_install[@]}"
+}
+
 install_t3code() {
   local _t3_prebuilt=false t3_bin resolved t3_bundle _wanted_t3_build _active_t3_build _t3_stock_key _t3_stock_unchanged=false
   step "Installing T3 Code (t3 CLI + web GUI server)"
@@ -1413,7 +1477,7 @@ install_t3code() {
     t3_bundle="$(dirname "$(dirname "${t3_bundle}")")/apps/server/dist/bin.mjs"
   fi
 
-  local _t3_pub_before="" _t3_pub_after=""
+  local _t3_pub_before="" _t3_pub_after="" _t3_unit_env_changed=false
   if [[ "${AI_TOOLS_UPDATE_ONLY}" != "true" ]]; then
     # Persist the bind settings so the unit's EnvironmentFile always defines them
     # (an older config.env predating T3 Code has no T3CODE_* keys, and systemd
@@ -1446,11 +1510,16 @@ install_t3code() {
 
     # The unit is refreshed before the unchanged-build early return: a changed unit
     # setting (OOMPolicy, say) must reach a VM whose T3 build did not change, and
-    # daemon-reload applies it to the running server without a restart.
+    # daemon-reload applies it to the running server without a restart. A changed
+    # Environment= line cannot reach an already-running process via daemon-reload,
+    # so track that separately and let the server restart once below.
     install -d -m 0755 "${WORKSPACE_ROOT}"
     local _t3_unit=/etc/systemd/system/t3code-serve.service _t3_unit_new
     _t3_unit_new="$(sed "s|^WorkingDirectory=.*|WorkingDirectory=${WORKSPACE_ROOT}|" "${REPO_DIR}/systemd/t3code-serve.service")"
     if [[ "$(cat "${_t3_unit}" 2>/dev/null)" != "${_t3_unit_new}" ]]; then
+      if [[ "$(grep '^Environment=' "${_t3_unit}" 2>/dev/null || true)" != "$(grep '^Environment=' <<<"${_t3_unit_new}" || true)" ]]; then
+        _t3_unit_env_changed=true
+      fi
       printf '%s\n' "${_t3_unit_new}" >"${_t3_unit}"
       chmod 0644 "${_t3_unit}"
       systemctl daemon-reload
@@ -1466,6 +1535,8 @@ install_t3code() {
     fi
     systemctl enable --quiet construct-t3-resume.service
 
+    install_t3_preview_browser_deps || warn "Could not install T3 preview browser libraries; continuing"
+
     migrate_t3_native_limit_resume
     configure_t3_providers || warn "Could not set T3 Code's providers; continuing"
   fi
@@ -1478,6 +1549,7 @@ install_t3code() {
     _wanted_t3_build="$(sed -n 's/^T3CODE_BUILD_KEY=//p' /etc/construct/t3code-desktop-status 2>/dev/null | head -1)"
     _active_t3_build="$(cat /etc/construct/t3code-installed-build 2>/dev/null || true)"
     if t3_can_skip_restart "${_wanted_t3_build}" "${_active_t3_build}" "${_t3_pub_before}" "${_t3_pub_after}" && \
+       [[ "${_t3_unit_env_changed:-false}" != "true" ]] && \
        systemctl is-active --quiet t3code-serve; then
       note "T3 Code build is unchanged and already running; skipping its reinstall/restart."
       prune_t3_installs || warn "Could not remove superseded T3 builds; continuing"
@@ -1485,12 +1557,15 @@ install_t3code() {
     fi
     if [[ "${_t3_pub_before}" != "${_t3_pub_after}" ]]; then
       note "T3 Code's public base URL changed (${_t3_pub_before:-<none>} -> ${_t3_pub_after:-<none>}); restarting t3code-serve so the server picks it up."
+    elif [[ "${_t3_unit_env_changed:-false}" == "true" ]]; then
+      note "T3 Code's systemd environment changed; restarting t3code-serve so the server picks it up."
     fi
   elif [[ "${_t3_stock_unchanged}" == true ]]; then
     # The stock twin of the rule above: the same release is installed and running, and
     # the last run of THIS mode already reverted the runtime patches and wrote the unit.
     _active_t3_build="$(cat /etc/construct/t3code-installed-build 2>/dev/null || true)"
     if t3_can_skip_restart "${_t3_stock_key}" "${_active_t3_build}" "${_t3_pub_before}" "${_t3_pub_after}" && \
+       [[ "${_t3_unit_env_changed:-false}" != "true" ]] && \
        systemctl is-active --quiet t3code-serve; then
       note "T3 Code ${_wanted_ver} (stock) is unchanged and already running; skipping its reinstall/restart."
       prune_t3_installs || warn "Could not remove superseded T3 builds; continuing"
@@ -1498,6 +1573,8 @@ install_t3code() {
     fi
     if [[ "${_t3_pub_before}" != "${_t3_pub_after}" ]]; then
       note "T3 Code's public base URL changed (${_t3_pub_before:-<none>} -> ${_t3_pub_after:-<none>}); restarting t3code-serve so the server picks it up."
+    elif [[ "${_t3_unit_env_changed:-false}" == "true" ]]; then
+      note "T3 Code's systemd environment changed; restarting t3code-serve so the server picks it up."
     fi
   fi
 

@@ -84,6 +84,7 @@ Type=simple
 User=root
 EnvironmentFile=/etc/construct/config.env
 Environment=CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1
+Environment=T3CODE_SERVER_BROWSER_SANDBOX=0
 WorkingDirectory=$WORKSPACE_ROOT
 ExecStart=/usr/local/bin/t3 serve --host \${T3CODE_HOST} --port \${T3CODE_PORT}
 Restart=always
