@@ -586,14 +586,21 @@ directories). `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1` lifts that 
 Code reads it only from the environment it starts with: `settings.json` cannot set it, and Claude
 Code removes it from the environment of the processes it starts. Setup therefore sets it in:
 
-- `t3code-serve.service` and `code-serve-web.service` (`Environment=`). A running T3 server picks
-  it up at its next restart.
+- `t3code-serve.service` and `code-serve-web.service` (`Environment=`). Reprovisioning restarts
+  `t3code-serve` once whenever its unit `Environment=` lines change so the running server picks
+  them up immediately.
 - `/etc/environment` for SSH logins (terminal `claude`, VS Code Remote-SSH). An existing entry is
   kept, so `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=0` there turns the prompt back on for
   those sessions.
 
 Claude Code ignores the variable in a nested session (`claude` started from another agent's shell,
 which carries `CLAUDE_CODE_CHILD_SESSION`).
+
+`t3code-serve.service` also sets `T3CODE_SERVER_BROWSER_SANDBOX=0` and T3 setup installs the
+shared libraries and fonts (`fontconfig`, `fonts-liberation`) needed by T3's server-side headless
+browser (`chrome-headless-shell`). Remote T3 servers render preview tabs on the VM and stream them
+to clients; Chrome refuses to initialize its sandbox as UID 0, so the unit opts out of Chrome's
+inner sandbox on this disposable VM.
 
 > Bypass mode runs agent tools without permission prompts. It's appropriate for a disposable,
 > isolated sandbox VM (which `IS_SANDBOX=1` flags) and risky anywhere holding real credentials

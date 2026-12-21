@@ -180,6 +180,7 @@ if runs t3; then
   step bash test/t3-project-register.test.sh
   step bash test/t3-update.test.sh
   step bash test/t3-https.test.sh
+  step bash test/t3-preview-browser.test.sh
   step bash test/t3-patch-shims.test.sh
 fi
 if runs service; then
