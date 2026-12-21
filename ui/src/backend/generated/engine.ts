@@ -4830,6 +4830,8 @@ export interface components {
             allowSharing: boolean;
             allowHostForwards: boolean;
             usage: components["schemas"]["AllowanceUsage"];
+            /** Format: int32 */
+            maxIdleTimeoutMinutes?: null | number;
         };
         EndpointResponse: {
             sshHost: string;
@@ -5025,6 +5027,7 @@ export interface components {
             backups: components["schemas"]["BackupsConfig"] & components["schemas"]["HostConfigSectionMeta"];
             repair: components["schemas"]["RepairConfig"] & components["schemas"]["HostConfigSectionMeta"];
             storage: components["schemas"]["StorageConfig"] & components["schemas"]["HostConfigSectionMeta"];
+            idle: components["schemas"]["IdleConfig"] & components["schemas"]["HostConfigSectionMeta"];
         };
         HostConfigSectionMeta: {
             /**
@@ -5253,6 +5256,16 @@ export interface components {
         };
         /** @enum {string} */
         IdleAction: "save" | "shutdown" | "off";
+        IdleConfig: {
+            /**
+             * Format: int32
+             * @default 120
+             */
+            defaultTimeoutMinutes: number;
+            defaultAction?: components["schemas"]["IdleAction"];
+            /** Format: int32 */
+            maxTimeoutMinutes?: null | number;
+        };
         IdlePolicyRequest: {
             /** Format: int32 */
             timeoutMinutes: null | number;
@@ -6014,6 +6027,8 @@ export interface components {
             maxChildLifetimeSeconds: null | number;
             allowNeverLifetime: null | boolean;
             allowSharing: null | boolean;
+            /** Format: int32 */
+            maxIdleTimeoutMinutes?: null | number;
         };
         UserAllowanceResponse: {
             stored: components["schemas"]["UserAllowance"];
@@ -6032,6 +6047,8 @@ export interface components {
             maxChildLifetimeSeconds: null | number;
             allowNeverLifetime: null | boolean;
             allowSharing: null | boolean;
+            /** Format: int32 */
+            maxIdleTimeoutMinutes?: null | number;
         };
         UserDefaultsConfig: {
             /** Format: int32 */

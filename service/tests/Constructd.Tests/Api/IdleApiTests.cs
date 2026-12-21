@@ -212,4 +212,75 @@ public class IdleApiTests
         var entries = await (await admin.GetAsync("/api/v1/audit")).ReadAsync<List<AuditResponse>>();
         Assert.Contains(entries, e => e is { Action: "vm.idle-policy", Target: "work-vm" });
     }
+
+    [Fact]
+    public async Task Host_idle_config_and_per_user_limits_control_defaults_clamping_and_start_with_host()
+    {
+        using var app = new TestApp();
+        using var admin = await app.CreateUserClientAsync("admin", Role.Admin);
+        using var alice = await app.CreateUserClientAsync("alice");
+        using var bob = await app.CreateUserClientAsync("bob");
+
+        // Configure host idle policy: default 120 min save, max 60 min (forbids Never for inheriting users).
+        using var cfgResp = await admin.PutJsonAsync("/api/v1/host/config", new
+        {
+            idle = new { defaultTimeoutMinutes = 120, defaultAction = "save", maxTimeoutMinutes = 60 }
+        });
+        Assert.Equal(HttpStatusCode.OK, cfgResp.StatusCode);
+
+        // Give bob unlimited (-1) idle timeout; alice inherits host limit (60).
+        using var bobAllowResp = await admin.PutJsonAsync("/api/v1/users/bob/allowance", new
+        {
+            maxIdleTimeoutMinutes = UserAllowance.UnlimitedIdleTimeout
+        });
+        Assert.Equal(HttpStatusCode.OK, bobAllowResp.StatusCode);
+
+        // Alice's new VM gets 60 min (clamped from 120) and cannot be set to Never; does not start with host.
+        await alice.CreateVmAsync("alice-vm");
+        var alicePolicy = await (await alice.GetAsync("/api/v1/vms/alice-vm/idle-policy")).ReadAsync<IdlePolicyResponse>();
+        Assert.Equal(60, alicePolicy.TimeoutMinutes);
+        Assert.Equal(IdleAction.Save, alicePolicy.Action);
+        Assert.Equal(60, alicePolicy.MaxTimeoutMinutes);
+        Assert.True(alicePolicy.ForceEnabled);
+        Assert.False(app.Driver.StartWithHost["alice-vm"]);
+
+        var aliceNever = await (await alice.PutJsonAsync("/api/v1/vms/alice-vm/idle-policy",
+            new { timeoutMinutes = 0, action = "off" })).ReadAsync<IdlePolicyResponse>();
+        Assert.Equal(60, aliceNever.TimeoutMinutes);
+        Assert.Equal(IdleAction.Save, aliceNever.Action);
+        Assert.True(aliceNever.Clamped);
+        Assert.False(app.Driver.StartWithHost["alice-vm"]);
+
+        // Bob's new VM gets 120 min default (no cap) and CAN be set to Never, which enables start with host.
+        await bob.CreateVmAsync("bob-vm");
+        var bobPolicy = await (await bob.GetAsync("/api/v1/vms/bob-vm/idle-policy")).ReadAsync<IdlePolicyResponse>();
+        Assert.Equal(120, bobPolicy.TimeoutMinutes);
+        Assert.Equal(0, bobPolicy.MaxTimeoutMinutes);
+        Assert.False(bobPolicy.ForceEnabled);
+        Assert.False(app.Driver.StartWithHost["bob-vm"]);
+
+        var bobNever = await (await bob.PutJsonAsync("/api/v1/vms/bob-vm/idle-policy",
+            new { timeoutMinutes = 0, action = "off" })).ReadAsync<IdlePolicyResponse>();
+        Assert.Equal(0, bobNever.TimeoutMinutes);
+        Assert.Equal(IdleAction.Off, bobNever.Action);
+        Assert.False(bobNever.Clamped);
+        Assert.True(app.Driver.StartWithHost["bob-vm"]);
+
+        // GET /api/v1/vms also returns clamped effective policy when a hard cap is added later.
+        using var capResp = await admin.PutJsonAsync("/api/v1/host/config", new
+        {
+            userCaps = new { maxIdleTimeoutMinutes = 45 }
+        });
+        Assert.Equal(HttpStatusCode.OK, capResp.StatusCode);
+
+        // Hard cap immediately clears start-with-host on bob's VM and clamps GET /vms response!
+        Assert.False(app.Driver.StartWithHost["bob-vm"]);
+        var vms = await (await bob.GetAsync("/api/v1/vms")).ReadAsync<List<VmResponse>>();
+        var bobVm = Assert.Single(vms, v => v.Name == "bob-vm");
+        Assert.Equal(45, bobVm.IdlePolicy.TimeoutMinutes);
+        Assert.Equal(IdleAction.Save, bobVm.IdlePolicy.Action);
+        Assert.Equal(45, bobVm.IdlePolicy.MaxTimeoutMinutes);
+        Assert.True(bobVm.IdlePolicy.ForceEnabled);
+        Assert.True(bobVm.IdlePolicy.Clamped);
+    }
 }

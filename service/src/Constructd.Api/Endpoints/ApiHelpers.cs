@@ -75,13 +75,16 @@ internal static class ApiHelpers
         Vm vm,
         IPortForwardManager forwards,
         ConstructdOptions options,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IdleOptions? effectiveIdle = null)
     {
         var list = await forwards.ListAsync(vm.Name, cancellationToken).ConfigureAwait(false);
         // ONE public host per VM (plan §4.12): the VM's own rendered name when the host runs a
         // PublicHostPattern, the service's PublicHost otherwise — so every forward of this VM is
         // advertised under the same name its endpoint reports.
         var publicHost = options.PublicHostFor(vm.Name);
+        var idle = effectiveIdle ?? options.Idle;
+        var effective = IdlePolicyRules.Clamp(vm.IdlePolicy, idle);
         return new VmResponse(
             vm.Name,
             vm.Owner,
@@ -93,12 +96,12 @@ internal static class ApiHelpers
             vm.SshForwardPort,
             publicHost,
             vm.Deleting,
-            ToResponse(vm.IdlePolicy, options.Idle, clamped: false),
+            ToResponse(effective, idle, clamped: effective != vm.IdlePolicy),
             [.. list.Select(f => ForwardResponse.From(f, publicHost))], SavedBy: vm.SavedBy);
     }
 
     public static IdlePolicyResponse ToResponse(IdlePolicy policy, IdleOptions idle, bool clamped) =>
-        new(policy.TimeoutMinutes, policy.Action, idle.MaxTimeoutMinutes, clamped, idle.ForceEnabled);
+        new(policy.TimeoutMinutes, policy.Action, idle.MaxTimeoutMinutes, clamped, IdlePolicyRules.IsForced(idle));
 
     /// <summary>Parses an enum sent as a (case-insensitive) string in a request body.</summary>
     public static bool TryParseEnum<TEnum>(string? value, out TEnum parsed)

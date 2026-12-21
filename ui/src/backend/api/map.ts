@@ -264,7 +264,12 @@ export function toVm(id: string, engine: string, r: VmResponse, all: VmResponse[
       },
       // The host pins the Ubuntu release (24.04 LTS); it is not chosen per VM.
       disk: { diskGb: p.disk?.desired ?? r.diskGb, ubuntu: '24.04' },
-      idle: { afterMin: idle.timeoutMinutes, then: idle.action === 'off' ? 'never' : idle.action },
+      idle: {
+        afterMin: idle.timeoutMinutes,
+        then: idle.action === 'off' ? 'never' : idle.action,
+        maxMin: idle.maxTimeoutMinutes > 0 ? idle.maxTimeoutMinutes : 0,
+        forced: Boolean(idle.forceEnabled || idle.maxTimeoutMinutes > 0),
+      },
       services: services(p.desired?.desired?.settings),
       identity: {
         gitName: p.desired?.desired?.settings.gitUserName ?? '', gitEmail: p.desired?.desired?.settings.gitEmail ?? '',
@@ -449,6 +454,8 @@ export function toHostUser(u: UserDetail, tokens: TokenSummary[]): HostUser {
       maxLifetime: lifetime === null || lifetime === undefined ? '' : `${Math.round(lifetime / 3600)}h`,
       neverLifetime: a.allowNeverLifetime ?? e.allowNeverLifetime,
       sharing: a.allowSharing ?? e.allowSharing,
+      maxIdleMin: a.maxIdleTimeoutMinutes ?? null,
+      effectiveMaxIdleMin: e.maxIdleTimeoutMinutes ?? null,
     },
     primaries: u.vms.primaries,
     children: u.vms.children,
@@ -469,6 +476,7 @@ export function allowanceOf(u: HostUser): E['schemas']['UserAllowance'] {
     maxChildLifetimeSeconds: m ? +m[1] * (m[2] === 'd' ? 86400 : 3600) : null,
     allowNeverLifetime: u.allowance.neverLifetime,
     allowSharing: u.allowance.sharing,
+    maxIdleTimeoutMinutes: u.allowance.maxIdleMin ?? null,
   };
 }
 
@@ -516,7 +524,12 @@ export function toHostVmAdmin(o: VmOverrides | null, n: VmNetworkView | null, m:
     },
     memoryFloor: m && { minimumGb: m.minimumRamGb ?? null, effectiveMb: m.effectiveMinimumRamMb ?? null, source: m.source, mayEdit: m.mayEdit },
     nested: x && { desired: x.desired, current: x.current, pending: x.pending, selectable: x.selectable && x.available, appliesOn: x.appliesOn },
-    idle: i && { timeoutMinutes: i.timeoutMinutes, action: i.action === 'save' || i.action === 'shutdown' ? i.action : 'off', maxTimeoutMinutes: i.maxTimeoutMinutes, forced: !!i.forceEnabled },
+    idle: i && {
+      timeoutMinutes: i.timeoutMinutes,
+      action: i.action === 'save' || i.action === 'shutdown' ? i.action : 'off',
+      maxTimeoutMinutes: i.maxTimeoutMinutes,
+      forced: Boolean(i.forceEnabled || i.maxTimeoutMinutes > 0),
+    },
     problems,
   };
 }

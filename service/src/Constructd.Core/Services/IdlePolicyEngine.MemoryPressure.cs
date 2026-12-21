@@ -52,7 +52,10 @@ public sealed partial class IdlePolicyEngine
         var active = IdleEvaluator.ComputeLastActiveAt(_lastActiveAt.GetOrAdd(vm.Name, now), now, connections,
             report, interval, options.MissingReportGraceMultiple);
         _lastActiveAt[vm.Name] = active;
-        return new(new(vm.Name, state, IdlePolicyRules.Clamp(vm.IdlePolicy, options), now, active, connections,
+        var effectiveOptions = idleResolver is null
+            ? options
+            : await idleResolver.ResolveForOwnerAsync(vm.Owner, ct).ConfigureAwait(false);
+        return new(new(vm.Name, state, IdlePolicyRules.Clamp(vm.IdlePolicy, effectiveOptions), now, active, connections,
                 report, interval, options.MissingReportGraceMultiple), vm.Kind, vm.Owner,
             HasRunningJob(vm, all, jobs), Math.Max(0, pressure!.UseGuestMemoryDemand
                 ? actual.MemoryDemandBytes ?? 0 : actual.MemoryAssignedBytes), started, vm.PressureSavedAt);

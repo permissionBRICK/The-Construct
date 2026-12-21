@@ -22,7 +22,8 @@ public sealed partial class IdlePolicyEngine(
     IdleOptions options,
     IVmOperationGate vmGate,
     MemoryPressureServices? pressure = null,
-    IVaultUnlocks? vault = null) : IIdlePolicyEngine
+    IVaultUnlocks? vault = null,
+    IIdlePolicyResolver? idleResolver = null) : IIdlePolicyEngine
 {
     /// <summary>
     /// Per-VM "last seen active" watermark, so the timeout measures a continuous idle window.
@@ -77,8 +78,11 @@ public sealed partial class IdlePolicyEngine(
 
     private async Task<IdleOutcome> EvaluateVmAsync(Vm vm, DateTimeOffset now, CancellationToken ct)
     {
-        var policy = IdlePolicyRules.Clamp(vm.IdlePolicy, options);
-        var reportInterval = TimeSpan.FromMinutes(Math.Max(1, options.ReportIntervalMinutes));
+        var effectiveOptions = idleResolver is null
+            ? options
+            : await idleResolver.ResolveForOwnerAsync(vm.Owner, ct).ConfigureAwait(false);
+        var policy = IdlePolicyRules.Clamp(vm.IdlePolicy, effectiveOptions);
+        var reportInterval = TimeSpan.FromMinutes(Math.Max(1, effectiveOptions.ReportIntervalMinutes));
 
         try
         {

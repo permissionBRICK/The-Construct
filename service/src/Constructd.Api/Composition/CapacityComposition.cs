@@ -45,7 +45,7 @@ public static class CapacityComposition
         }
         services.AddSingleton<IDelegationPolicy>(sp => new CapacityDelegationPolicy(
             new DelegationPolicy(sp.GetRequiredService<IUserStore>(), sp.GetRequiredService<IVmRepository>(), sp.GetRequiredService<IVmDelegationRepository>(),
-                sp.GetRequiredService<IHostConfigStore>(), sp.GetRequiredService<ICapabilityAggregator>()),
+                sp.GetRequiredService<IHostConfigStore>(), sp.GetRequiredService<ICapabilityAggregator>(), options),
             sp.GetRequiredService<ICapacityLedger>(), sp.GetRequiredService<IVmRepository>()));
         return services;
     }

@@ -10,12 +10,13 @@ using Constructd.Core.Logic;
 namespace Constructd.Api.Endpoints;
 
 public sealed class VmInventoryProjection(IVmRepository vms, IVmDelegationRepository delegation, IUserStore users,
-    IDelegationPolicy policy, ICapacityLedger capacity, IMediaStore media, IJobStore jobs, IPortForwardManager forwards, ConstructdOptions options, IOperationKeyStore keys, Constructd.Api.Hosting.VmResourceUsageReader usage, PrimaryCpuSettings cpuSettings, PrimaryMemorySettings memorySettings, VmNetworkSettings networkSettings, Constructd.Api.Hosting.TokenUsageReader tokenUsage)
+    IDelegationPolicy policy, ICapacityLedger capacity, IMediaStore media, IJobStore jobs, IPortForwardManager forwards, ConstructdOptions options, IOperationKeyStore keys, Constructd.Api.Hosting.VmResourceUsageReader usage, PrimaryCpuSettings cpuSettings, PrimaryMemorySettings memorySettings, VmNetworkSettings networkSettings, Constructd.Api.Hosting.TokenUsageReader tokenUsage, IIdlePolicyResolver idleResolver)
 {
     public async Task<VmResponse> ProjectAsync(Vm vm, ClaimsPrincipal caller, CancellationToken ct)
     {
         var relationship = await DelegationAuthorization.RelationshipAsync(caller, vm, vms, users, ct);
-        var result = await ApiHelpers.ToResponseAsync(vm, forwards, options, ct);
+        var effectiveIdle = await idleResolver.ResolveForOwnerAsync(vm.Owner, ct);
+        var result = await ApiHelpers.ToResponseAsync(vm, forwards, options, ct, effectiveIdle);
         var owned = relationship is ForwardRelationship.Admin or ForwardRelationship.Owner or ForwardRelationship.Parent or ForwardRelationship.Self;
         var capSnapshot = await capacity.SnapshotAsync(false, ct);
         var reservation = capSnapshot.Reservations.Where(r => Ownership.SameName(r.VmName, vm.Name)).ToArray();

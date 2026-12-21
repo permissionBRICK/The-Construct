@@ -11262,6 +11262,13 @@
           },
           "usage": {
             "$ref": "#/components/schemas/AllowanceUsage"
+          },
+          "maxIdleTimeoutMinutes": {
+            "type": [
+              "null",
+              "integer"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -12045,7 +12052,8 @@
           "https",
           "backups",
           "repair",
-          "storage"
+          "storage",
+          "idle"
         ],
         "type": "object",
         "properties": {
@@ -12193,6 +12201,16 @@
             "allOf": [
               {
                 "$ref": "#/components/schemas/StorageConfig"
+              },
+              {
+                "$ref": "#/components/schemas/HostConfigSectionMeta"
+              }
+            ]
+          },
+          "idle": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/IdleConfig"
               },
               {
                 "$ref": "#/components/schemas/HostConfigSectionMeta"
@@ -13152,6 +13170,26 @@
           "off"
         ],
         "type": "string"
+      },
+      "IdleConfig": {
+        "type": "object",
+        "properties": {
+          "defaultTimeoutMinutes": {
+            "type": "integer",
+            "format": "int32",
+            "default": 120
+          },
+          "defaultAction": {
+            "$ref": "#/components/schemas/IdleAction"
+          },
+          "maxTimeoutMinutes": {
+            "type": [
+              "null",
+              "integer"
+            ],
+            "format": "int32"
+          }
+        }
       },
       "IdlePolicyRequest": {
         "required": [
@@ -16153,6 +16191,13 @@
               "null",
               "boolean"
             ]
+          },
+          "maxIdleTimeoutMinutes": {
+            "type": [
+              "null",
+              "integer"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -16229,6 +16274,13 @@
               "null",
               "boolean"
             ]
+          },
+          "maxIdleTimeoutMinutes": {
+            "type": [
+              "null",
+              "integer"
+            ],
+            "format": "int32"
           }
         }
       },

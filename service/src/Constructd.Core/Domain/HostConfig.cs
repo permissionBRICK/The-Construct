@@ -6,7 +6,13 @@ public sealed record MemoryPressureConfig(bool Enabled = true, int HighWaterPerc
     int SwapHighWaterPercent = 50, int MinSecondsBetweenSaves = 60, int CooldownMinutesAfterSave = 10);
 public sealed record CapacityConfig(CapacityMode Mode, long? RamHeadroomBytes, long StorageHeadroomBytes, int? CpuBudget, int? MaxVcpusPerVm, int ReconcileSeconds, int OrphanReservationTimeoutSeconds);
 /// <summary>Host-wide HARD ceilings applied after user resolution (null = no cap).</summary>
-public sealed record UserCapsConfig(int? MaxRetainedChildren, int? CpuBudget, long? RamBudgetBytes, long? StorageBudgetBytes, long? MaxChildLifetimeSeconds, bool? AllowNeverLifetime, bool? AllowSharing);
+public sealed record UserCapsConfig(int? MaxRetainedChildren, int? CpuBudget, long? RamBudgetBytes, long? StorageBudgetBytes, long? MaxChildLifetimeSeconds, bool? AllowNeverLifetime, bool? AllowSharing, int? MaxIdleTimeoutMinutes = null);
+/// <summary>
+/// Host-wide idle policy defaults and default user limit. <c>MaxTimeoutMinutes</c> null means no limit
+/// (users may set any timeout or Never); a positive integer limits timeouts to at most that many minutes
+/// and forbids Never for users without a per-user override.
+/// </summary>
+public sealed record IdleConfig(int DefaultTimeoutMinutes = 120, IdleAction DefaultAction = IdleAction.Save, int? MaxTimeoutMinutes = null);
 public sealed record UserDefaultsConfig(int MaxPrimaries, bool AllowChildCreation, int MaxRetainedChildren, int? CpuBudget, long? RamBudgetBytes, long? StorageBudgetBytes, long? MaxChildLifetimeSeconds, bool AllowNeverLifetime, bool AllowSharing);
 public sealed record LifecycleConfig(int GracefulShutdownTimeoutSeconds, int LeaseTickSeconds, int LeaseRetrySeconds);
 public sealed record MediaConfig(long MaxBytes, int MaxItemsPerUser, int UploadChunkBytes, int UploadTtlHours, int AcquireTimeoutMinutes, bool AllowHttp, int? UnreferencedTtlHours);

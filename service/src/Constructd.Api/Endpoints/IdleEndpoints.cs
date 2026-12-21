@@ -40,7 +40,7 @@ public static class IdleEndpoints
         HttpContext http,
         IVmRepository repository,
         IAuthorizationService authorization,
-        ConstructdOptions options,
+        IIdlePolicyResolver idleResolver,
         CancellationToken cancellationToken)
     {
         var lookup = await ApiHelpers.ResolveVmAsync(http, repository, authorization, name,
@@ -51,10 +51,11 @@ public static class IdleEndpoints
             return lookup.Failure!;
         }
 
-        // Report the effective policy: the cap may have been lowered after it was stored.
+        // Report the effective policy: the host or user cap may have been lowered after it was stored.
+        var idle = await idleResolver.ResolveForOwnerAsync(lookup.Vm!.Owner, cancellationToken).ConfigureAwait(false);
         var stored = lookup.Vm!.IdlePolicy;
-        var effective = IdlePolicyRules.Clamp(stored, options.Idle);
-        return TypedResults.Ok(ApiHelpers.ToResponse(effective, options.Idle, clamped: effective != stored));
+        var effective = IdlePolicyRules.Clamp(stored, idle);
+        return TypedResults.Ok(ApiHelpers.ToResponse(effective, idle, clamped: effective != stored));
     }
 
     private static async Task<IResult> PutPolicyAsync(
@@ -63,7 +64,7 @@ public static class IdleEndpoints
         HttpContext http,
         IVmRepository repository,
         IAuthorizationService authorization,
-        ConstructdOptions options,
+        IIdlePolicyResolver idleResolver,
         CancellationToken cancellationToken)
     {
         var lookup = await ApiHelpers.ResolveVmAsync(http, repository, authorization, name,
@@ -85,7 +86,8 @@ public static class IdleEndpoints
             return Problems.BadRequest("A body with 'timeoutMinutes' and 'action' is required.");
         }
 
-        if (!VmEndpoints.TryReadPolicy(request, options, out var policy, out var error))
+        var idle = await idleResolver.ResolveForOwnerAsync(lookup.Vm!.Owner, cancellationToken).ConfigureAwait(false);
+        if (!VmEndpoints.TryReadPolicy(request, idle, out var policy, out var error))
         {
             return error;
         }
@@ -104,7 +106,7 @@ public static class IdleEndpoints
         await http.RequestServices.GetRequiredService<Constructd.Api.Jobs.HostStartSettings>()
             .RefreshAsync(vm.Name, cancellationToken).ConfigureAwait(false);
 
-        return TypedResults.Ok(ApiHelpers.ToResponse(policy, options.Idle, clamped));
+        return TypedResults.Ok(ApiHelpers.ToResponse(policy, idle, clamped));
     }
 
     /// <remarks>

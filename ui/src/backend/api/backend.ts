@@ -1930,13 +1930,32 @@ export class ApiBackend implements Backend {
       void this.run(() => this.changeDesired(ref.engine, ref.name, settingsFields(patch), undefined, agents), 'Saved, applies at the next reprovision', ref.engine);
       return;
     }
+    if (patch.idle) {
+      const idlePatch = patch.idle;
+      void this.run(async () => {
+        const cur = ref.vm.settings.idle;
+        const then = idlePatch.then ?? cur.then;
+        const action = then === 'never' ? 'off' : then;
+        let timeoutMinutes = idlePatch.afterMin ?? cur.afterMin;
+        if (action === 'off') {
+          timeoutMinutes = 0;
+        } else if (timeoutMinutes < 1) {
+          timeoutMinutes = cur.maxMin && cur.maxMin > 0 ? Math.min(60, cur.maxMin) : 60;
+        }
+        const r = await ok(c.PUT('/api/v1/vms/{name}/idle-policy', { ...path, body: { timeoutMinutes, action } }));
+        try {
+          const boot = await ok(c.GET('/api/v1/vms/{name}/boot', path));
+          this.setParts(ref.engine, ref.name, { boot });
+        } catch { /* older engine without /boot */ }
+        this.note(r.clamped
+          ? `Saved as ${r.timeoutMinutes} min (${r.action === 'off' ? 'Never' : r.action}) — limited by idle policy`
+          : 'Saved');
+      }, undefined, ref.engine);
+      return;
+    }
     void this.run(async () => {
       if (patch.hw?.memGb !== undefined) await ok(c.PUT('/api/v1/vms/{name}/memory', { ...path, body: { ramGb: patch.hw.memGb } }));
       if (patch.hw?.cpus !== undefined) await ok(c.PUT('/api/v1/vms/{name}/cpu', { ...path, body: { cpus: patch.hw.cpus } }));
-      if (patch.idle) {
-        const idle = { ...ref.vm.settings.idle, ...patch.idle };
-        await ok(c.PUT('/api/v1/vms/{name}/idle-policy', { ...path, body: { timeoutMinutes: idle.afterMin, action: idle.then === 'never' ? 'off' : idle.then } }));
-      }
       if (patch.hw && when === 'now') await ok(c.POST('/api/v1/vms/{name}/lifecycle', { ...path, body: { action: 'restart' } as never }));
     }, patch.hw
       ? (when === 'now'
@@ -2801,7 +2820,19 @@ export class ApiBackend implements Backend {
         }
         case 'memoryFloor': await ok(c.PUT('/api/v1/vms/{name}/memory-floor', { ...path, body: { minimumRamGb: patch.value } })); break;
         case 'nested': await ok(c.PUT('/api/v1/vms/{name}/nested', { ...path, body: { enabled: patch.value } })); break;
-        case 'idle': await ok(c.PUT('/api/v1/vms/{name}/idle-policy', { ...path, body: { timeoutMinutes: patch.value.timeoutMinutes, action: patch.value.action } })); break;
+        case 'idle': {
+          const r = await ok(c.PUT('/api/v1/vms/{name}/idle-policy', { ...path, body: { timeoutMinutes: patch.value.timeoutMinutes, action: patch.value.action } }));
+          const sl = this.slices.get(hostId);
+          if (sl) {
+            const key = [...sl.parts.keys()].find(k => k.toLowerCase() === vm.toLowerCase());
+            if (key) sl.parts.set(key, { ...sl.parts.get(key), boot: undefined });
+          }
+          if (r.clamped) {
+            this.note(`Saved as ${r.timeoutMinutes} min (${r.action === 'off' ? 'Never' : r.action}) — limited by idle policy`);
+            return this.hostVmAdmin(hostId, vm);
+          }
+          break;
+        }
       }
     } finally {
       void this.refreshEngine(hostId);

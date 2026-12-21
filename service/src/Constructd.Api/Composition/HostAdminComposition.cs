@@ -33,6 +33,7 @@ public static class HostAdminComposition
         services.AddSingleton<IVmOperationGate, InMemoryVmOperationGate>();
         services.AddSingleton<IMediaGate, InMemoryMediaGate>();
         services.AddSingleton<IOperationRegistry, InMemoryOperationRegistry>();
+        services.AddSingleton<IIdlePolicyResolver, IdlePolicyResolver>();
         services.AddSingleton<IDelegationPolicy, DelegationPolicy>();
         services.AddSingleton<ICapabilityAggregator, CapabilityAggregator>();
         if (options.Fake) services.AddSingleton<IReleaseInfo>(_ => new FakeReleaseInfo { ApiFeatures = new ReleaseInfo(options).ApiFeatures });

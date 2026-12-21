@@ -110,4 +110,30 @@ describe('hostConfig GUI model', () => {
     expect(buildConfigPayload(vaultSpec, vaultFields, vaultRaw, { webUrl: 'http://bad.example.net' }).error).toMatch(/https:\/\//i);
     expect(buildConfigPayload(vaultSpec, vaultFields, vaultRaw, { webUrl: 'https://vault.example.net' }).value).toEqual({ webUrl: 'https://vault.example.net' });
   });
+
+  it('supports idle policy section and userCaps.maxIdleTimeoutMinutes', () => {
+    const idleSpec = HOST_CONFIG_SPEC_BY_KEY.idle;
+    const idleRaw = { defaultAction: 'save', defaultTimeoutMinutes: 120, maxTimeoutMinutes: null };
+    const idleFields = visibleFields(idleSpec, 'Hyper-V', idleRaw);
+    const idleDrafts = toFieldDrafts(idleFields, idleRaw);
+    expect(idleDrafts.maxTimeoutMinutes).toBe('');
+    expect(idleDrafts.defaultTimeoutMinutes).toBe('120');
+
+    const capped = buildConfigPayload(idleSpec, idleFields, idleRaw, { ...idleDrafts, defaultAction: 'shutdown', maxTimeoutMinutes: '60' });
+    expect(capped.error).toBeNull();
+    expect(capped.value).toEqual({ defaultAction: 'shutdown', defaultTimeoutMinutes: 120, maxTimeoutMinutes: 60 });
+
+    const unlimited = buildConfigPayload(idleSpec, idleFields, idleRaw, { ...idleDrafts, defaultAction: 'off', maxTimeoutMinutes: '' });
+    expect(unlimited.error).toBeNull();
+    expect(unlimited.value).toEqual({ defaultAction: 'off', defaultTimeoutMinutes: 120, maxTimeoutMinutes: null });
+
+    expect(buildConfigPayload(idleSpec, idleFields, idleRaw, { ...idleDrafts, maxTimeoutMinutes: '0' }).error).toMatch(/at least 1/i);
+
+    const capsSpec = HOST_CONFIG_SPEC_BY_KEY.userCaps;
+    const capsRaw = { maxRetainedChildren: null, cpuBudget: null, ramBudgetBytes: null, storageBudgetBytes: null, maxChildLifetimeSeconds: null, allowNeverLifetime: null, allowSharing: null, maxIdleTimeoutMinutes: null };
+    const capsFields = visibleFields(capsSpec, 'Hyper-V', capsRaw);
+    const capsDrafts = toFieldDrafts(capsFields, capsRaw);
+    expect(buildConfigPayload(capsSpec, capsFields, capsRaw, { ...capsDrafts, maxIdleTimeoutMinutes: '90' }).value?.maxIdleTimeoutMinutes).toBe(90);
+    expect(buildConfigPayload(capsSpec, capsFields, capsRaw, { ...capsDrafts, maxIdleTimeoutMinutes: '0' }).error).toMatch(/at least 1/i);
+  });
 });

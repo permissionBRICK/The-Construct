@@ -273,15 +273,36 @@ function HostVmAdminParts({ h, v }: { h: Host; v: HostVm }) {
 function IdlePart({ idle, onSave }: { idle: NonNullable<HostVmAdmin['idle']>; onSave: (v: { timeoutMinutes: number; action: 'save' | 'shutdown' | 'off' }) => void }) {
   const [min, setMin] = useState(String(idle.timeoutMinutes));
   const [action, setAction] = useState(idle.action);
-  const n = +min;
-  const bad = !Number.isInteger(n) || n < 1 || n > idle.maxTimeoutMinutes;
-  const dirty = n !== idle.timeoutMinutes || action !== idle.action;
+  useEffect(() => {
+    setMin(String(idle.timeoutMinutes));
+    setAction(idle.action);
+  }, [idle.timeoutMinutes, idle.action]);
+  const hasCap = idle.maxTimeoutMinutes > 0;
+  const forced = idle.forced || hasCap;
+  const isNever = action === 'off';
+  const trimmed = min.trim();
+  const n = Number(trimmed);
+  const bad = isNever ? forced : (!trimmed || !Number.isInteger(n) || n < 1 || (hasCap && n > idle.maxTimeoutMinutes));
+  const dirty = isNever
+    ? idle.action !== 'off'
+    : (action !== idle.action || n !== idle.timeoutMinutes);
+  const onAction = (next: 'save' | 'shutdown' | 'off') => {
+    setAction(next);
+    if (next !== 'off' && (!trimmed || !Number.isInteger(n) || n < 1)) {
+      setMin(String(hasCap ? Math.min(60, idle.maxTimeoutMinutes) : 60));
+    }
+  };
+  const neverDisabled = forced
+    ? { off: hasCap ? `Limited to at most ${idle.maxTimeoutMinutes} min` : 'Idling is required by this host' }
+    : undefined;
   return (
     <>
-      <div class="cap"><span>Idle policy</span>{idle.forced && <Tag>forced on by the host</Tag>}</div>
-      <Row l={<>After <span class="d">min, at most {idle.maxTimeoutMinutes}</span></>}><Field value={min} onInput={setMin} label="Idle after" mono /></Row>
-      <Row l="Then"><Seg label="Idle action" opts={['save', 'shutdown', 'off'] as const} labels={{ save: 'Save', shutdown: 'Shut down', off: 'Never' }} value={action} onChange={setAction} /></Row>
-      {dirty && <div class="bf pad"><span /><Btn sm onClick={() => { setMin(String(idle.timeoutMinutes)); setAction(idle.action); }}>Reset</Btn><Btn sm kind="pri" disabled={bad} onClick={() => onSave({ timeoutMinutes: n, action })}>Save idle policy</Btn></div>}
+      <div class="cap"><span>Idle policy</span>{forced && <Tag>{hasCap ? `max ${idle.maxTimeoutMinutes} min` : 'forced on by the host'}</Tag>}</div>
+      {isNever
+        ? <Row l="After"><span class="d">Never idles; starts with the host</span></Row>
+        : <Row l={<>After <span class="d">{hasCap ? `min, at most ${idle.maxTimeoutMinutes}` : 'min'}</span></>}><Field value={min} onInput={setMin} label="Idle after" mono /></Row>}
+      <Row l="Then"><Seg label="Idle action" opts={['save', 'shutdown', 'off'] as const} labels={{ save: 'Save', shutdown: 'Shut down', off: 'Never' }} disabled={neverDisabled} value={action} onChange={onAction} /></Row>
+      {dirty && <div class="bf pad"><span /><Btn sm onClick={() => { setMin(String(idle.timeoutMinutes)); setAction(idle.action); }}>Reset</Btn><Btn sm kind="pri" disabled={bad} onClick={() => onSave({ timeoutMinutes: isNever ? 0 : n, action })}>Save idle policy</Btn></div>}
     </>
   );
 }
@@ -389,10 +410,32 @@ function UserEdit({ h, u, onClose }: { h: Host; u: HostUser; onClose: () => void
   const { be } = useApp();
   const [d, setD] = useState<HostUser>(structuredClone(u));
   const [label, setLabel] = useState('');
+  const initIdle = u.allowance.maxIdleMin ?? null;
+  const [idleMode, setIdleMode] = useState<'inherit' | 'unlimited' | 'limit'>(
+    initIdle === null ? 'inherit' : initIdle === -1 ? 'unlimited' : 'limit',
+  );
+  const [idleLimitText, setIdleLimitText] = useState(initIdle !== null && initIdle > 0 ? String(initIdle) : '60');
+  const idleLimitNum = Number(idleLimitText.trim());
+  const idleLimitBad = idleMode === 'limit' && (!idleLimitText.trim() || !Number.isInteger(idleLimitNum) || idleLimitNum < 1);
   const set = (p: Partial<HostUser>) => setD({ ...d, ...p });
   const al = (p: Partial<HostUser['allowance']>) => setD({ ...d, allowance: { ...d.allowance, ...p } });
   const num = (v: number | null) => (v === null ? '' : String(v));
   const parse = (v: string) => (v.trim() === '' ? null : +v);
+  const onIdleMode = (mode: 'inherit' | 'unlimited' | 'limit') => {
+    setIdleMode(mode);
+    if (mode === 'inherit') al({ maxIdleMin: null });
+    else if (mode === 'unlimited') al({ maxIdleMin: -1 });
+    else {
+      const next = Number.isInteger(idleLimitNum) && idleLimitNum >= 1 ? idleLimitNum : 60;
+      setIdleLimitText(String(next));
+      al({ maxIdleMin: next });
+    }
+  };
+  const onIdleLimitInput = (v: string) => {
+    setIdleLimitText(v);
+    const n = Number(v.trim());
+    if (v.trim() !== '' && Number.isInteger(n) && n >= 1) al({ maxIdleMin: n });
+  };
   return (
     <Sec title={u.name} right={<Btn sm icon="x" title="Close" onClick={onClose} />}>
       <Row l="Role"><Seg label="Role" opts={['user', 'admin'] as const} value={d.role} onChange={role => set({ role })} /></Row>
@@ -410,7 +453,13 @@ function UserEdit({ h, u, onClose }: { h: Host; u: HostUser; onClose: () => void
       <Row l="Longest child lifetime"><Field value={d.allowance.maxLifetime} onInput={maxLifetime => al({ maxLifetime })} label="Longest child lifetime" placeholder="3d" mono /></Row>
       <Row l="Lifetime never"><Switch on={d.allowance.neverLifetime} onChange={neverLifetime => al({ neverLifetime })} label="Lifetime never" /></Row>
       <Row l="Sharing"><Switch on={d.allowance.sharing} onChange={sharing => al({ sharing })} label="Sharing" /></Row>
-      <div class="bf pad"><Confirm label="Remove user" icon="trash" onYes={() => { be.removeUser(h.id, u.name); onClose(); }} /><span /><Btn sm onClick={onClose}>Cancel</Btn><Btn sm kind="pri" onClick={() => { be.saveUser(h.id, d); onClose(); }}>Save</Btn></div>
+      <Row l={<>Idle timeout limit {u.allowance.effectiveMaxIdleMin !== undefined && <span class="d">effective: {u.allowance.effectiveMaxIdleMin ? `max ${u.allowance.effectiveMaxIdleMin} min` : 'no limit'}</span>}</>}>
+        <span class="confirm">
+          <Seg label="Idle timeout limit" opts={['inherit', 'unlimited', 'limit'] as const} labels={{ inherit: 'Host default', unlimited: 'No limit', limit: 'Limit' }} value={idleMode} onChange={onIdleMode} />
+          {idleMode === 'limit' && <span class="cfg-unit"><Field value={idleLimitText} onInput={onIdleLimitInput} label="Idle timeout limit minutes" mono /><span class="u">min</span></span>}
+        </span>
+      </Row>
+      <div class="bf pad"><Confirm label="Remove user" icon="trash" onYes={() => { be.removeUser(h.id, u.name); onClose(); }} /><span /><Btn sm onClick={onClose}>Cancel</Btn><Btn sm kind="pri" disabled={idleLimitBad} onClick={() => { be.saveUser(h.id, d); onClose(); }}>Save</Btn></div>
       <div class="cap"><span>Tokens</span></div>
       <Table cols={[{ h: 'Id', cls: 'm' }, { h: 'Label' }, { h: 'Created', cls: 'x' }, { h: 'Last used', cls: 'x' }, { h: '', cls: 'e' }]}
         rows={u.tokens.map(t => [t.id, t.label, t.created, t.lastUsed, <Confirm label="Revoke" onYes={() => be.revokeToken(h.id, u.name, t.id)} />])} />

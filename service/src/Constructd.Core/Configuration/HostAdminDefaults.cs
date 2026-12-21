@@ -18,6 +18,13 @@ public static class HostAdminDefaults
     public static BackupsConfig Backups { get; } = new();
     public static RepairConfig Repair { get; } = new();
     public static StorageConfig Storage { get; } = new();
+    public static IdleConfig Idle { get; } = new();
+
+    /// <summary>Builds the default <see cref="IdleConfig"/> from startup <see cref="IdleOptions"/> when no host section is stored yet.</summary>
+    public static IdleConfig IdleFrom(IdleOptions options) => new(
+        options.DefaultTimeoutMinutes > 0 ? options.DefaultTimeoutMinutes : 120,
+        options.DefaultAction,
+        options.MaxTimeoutMinutes > 0 ? options.MaxTimeoutMinutes : null);
 }
 
 public sealed class HostAdminOptions

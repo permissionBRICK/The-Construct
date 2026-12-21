@@ -98,8 +98,10 @@ public static class VmJobs
         mayExist();
         JobProgressTracker.Current?.Begin(InstallStep, "Installing Ubuntu");
         // From the record as it is now, so an idle policy changed while the media was built counts.
-        var startWithHost = HostStartRules.StartsWithHost(
-            await vms.GetAsync(name, cancellationToken).ConfigureAwait(false) ?? initial, options.Idle);
+        var currentVm = await vms.GetAsync(name, cancellationToken).ConfigureAwait(false) ?? initial;
+        var effectiveIdle = await services.GetRequiredService<IIdlePolicyResolver>()
+            .ResolveForOwnerAsync(currentVm.Owner, cancellationToken).ConfigureAwait(false);
+        var startWithHost = HostStartRules.StartsWithHost(currentVm, effectiveIdle);
         await driver.CreateVmAsync(descriptor with { IsoPath = isoPath, StartWithHost = startWithHost }, progress, cancellationToken)
             .ConfigureAwait(false);
 

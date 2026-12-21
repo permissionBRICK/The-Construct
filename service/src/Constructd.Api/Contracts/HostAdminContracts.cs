@@ -3,10 +3,10 @@ namespace Constructd.Api.Contracts;
 
 public sealed record EffectiveAllowanceResponse(int MaxPrimaries, bool AllowChildCreation, int MaxRetainedChildren,
     int? CpuBudget, long? RamBudgetBytes, long? StorageBudgetBytes, long? MaxChildLifetimeSeconds,
-    bool AllowNeverLifetime, bool AllowSharing, bool AllowHostForwards, AllowanceUsage Usage)
+    bool AllowNeverLifetime, bool AllowSharing, bool AllowHostForwards, AllowanceUsage Usage, int? MaxIdleTimeoutMinutes = null)
 {
     public static EffectiveAllowanceResponse From(EffectiveAllowance a, AllowanceUsage usage) => new(a.MaxPrimaries, a.AllowChildCreation,
-        a.MaxRetainedChildren, a.CpuBudget, a.RamBudgetBytes, a.StorageBudgetBytes, a.MaxChildLifetimeSeconds, a.AllowNeverLifetime, a.AllowSharing, a.AllowHostForwards, usage);
+        a.MaxRetainedChildren, a.CpuBudget, a.RamBudgetBytes, a.StorageBudgetBytes, a.MaxChildLifetimeSeconds, a.AllowNeverLifetime, a.AllowSharing, a.AllowHostForwards, usage, a.MaxIdleTimeoutMinutes);
 }
 public sealed record UserDetailResponse(string Name, Role Role, bool Enabled, int MaxVms, bool AllowHostForwards, DateTimeOffset Created,
     UserAllowance Allowance, EffectiveAllowanceResponse Effective, UserVmCounts Vms, int Tokens, bool? AllowNested = null, decimal? UsageTokensMonth = null,

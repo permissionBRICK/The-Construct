@@ -40,8 +40,8 @@ public sealed class SqliteUserStore(SqliteDatabase database) : IUserStore, IUser
         await using var connection = await database.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = """
-            INSERT OR IGNORE INTO users (name, role, max_vms, created, allow_host_forwards, enabled, allow_child_creation, max_retained_children, cpu_budget, ram_budget_bytes, storage_budget_bytes, max_child_lifetime_seconds, allow_never_lifetime, allow_sharing, allow_nested, allow_https_forwards)
-            VALUES (@name, @role, @maxVms, @created, @allowHostForwards, @enabled, @allow_child_creation, @max_retained_children, @cpu_budget, @ram_budget_bytes, @storage_budget_bytes, @max_child_lifetime_seconds, @allow_never_lifetime, @allow_sharing, @allowNested, @allowHttpsForwards);
+            INSERT OR IGNORE INTO users (name, role, max_vms, created, allow_host_forwards, enabled, allow_child_creation, max_retained_children, cpu_budget, ram_budget_bytes, storage_budget_bytes, max_child_lifetime_seconds, allow_never_lifetime, allow_sharing, max_idle_timeout_minutes, allow_nested, allow_https_forwards)
+            VALUES (@name, @role, @maxVms, @created, @allowHostForwards, @enabled, @allow_child_creation, @max_retained_children, @cpu_budget, @ram_budget_bytes, @storage_budget_bytes, @max_child_lifetime_seconds, @allow_never_lifetime, @allow_sharing, @max_idle_timeout_minutes, @allowNested, @allowHttpsForwards);
             """;
         command
             .With("@name", user.Name)
@@ -59,6 +59,7 @@ public sealed class SqliteUserStore(SqliteDatabase database) : IUserStore, IUser
             .With("@max_child_lifetime_seconds", user.Allowance?.MaxChildLifetimeSeconds)
             .With("@allow_never_lifetime", user.Allowance?.AllowNeverLifetime)
             .With("@allow_sharing", user.Allowance?.AllowSharing)
+            .With("@max_idle_timeout_minutes", user.Allowance?.MaxIdleTimeoutMinutes)
             .With("@allowHttpsForwards", user.AllowHttpsForwards ? 1 : 0);
 
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
@@ -104,7 +105,7 @@ public sealed class SqliteUserStore(SqliteDatabase database) : IUserStore, IUser
         reader.GetInt("max_vms"),
         SqliteDatabase.ReadTime(reader.GetString("created")),
         reader.GetBool("allow_host_forwards"), reader.GetBool("enabled"),
-        new UserAllowance(reader.GetBoolOrNull("allow_child_creation"), reader.GetIntOrNull("max_retained_children"), reader.GetIntOrNull("cpu_budget"), reader.GetLongOrNull("ram_budget_bytes"), reader.GetLongOrNull("storage_budget_bytes"), reader.GetLongOrNull("max_child_lifetime_seconds"), reader.GetBoolOrNull("allow_never_lifetime"), reader.GetBoolOrNull("allow_sharing")), reader.GetBoolOrNull("allow_nested"),
+        new UserAllowance(reader.GetBoolOrNull("allow_child_creation"), reader.GetIntOrNull("max_retained_children"), reader.GetIntOrNull("cpu_budget"), reader.GetLongOrNull("ram_budget_bytes"), reader.GetLongOrNull("storage_budget_bytes"), reader.GetLongOrNull("max_child_lifetime_seconds"), reader.GetBoolOrNull("allow_never_lifetime"), reader.GetBoolOrNull("allow_sharing"), reader.GetIntOrNull("max_idle_timeout_minutes")), reader.GetBoolOrNull("allow_nested"),
         reader.GetBoolOrNull("allow_https_forwards") == true);
     public async Task<bool> SetEnabledAsync(string name, bool enabled, CancellationToken ct)
     {
@@ -125,7 +126,7 @@ public sealed class SqliteUserStore(SqliteDatabase database) : IUserStore, IUser
     {
         await using var command = connection.CreateCommand();
         command.Transaction = tx;
-        command.CommandText = "UPDATE users SET allow_child_creation=@allow_child_creation, max_retained_children=@max_retained_children, cpu_budget=@cpu_budget, ram_budget_bytes=@ram_budget_bytes, storage_budget_bytes=@storage_budget_bytes, max_child_lifetime_seconds=@max_child_lifetime_seconds, allow_never_lifetime=@allow_never_lifetime, allow_sharing=@allow_sharing WHERE name=@name";
+        command.CommandText = "UPDATE users SET allow_child_creation=@allow_child_creation, max_retained_children=@max_retained_children, cpu_budget=@cpu_budget, ram_budget_bytes=@ram_budget_bytes, storage_budget_bytes=@storage_budget_bytes, max_child_lifetime_seconds=@max_child_lifetime_seconds, allow_never_lifetime=@allow_never_lifetime, allow_sharing=@allow_sharing, max_idle_timeout_minutes=@max_idle_timeout_minutes WHERE name=@name";
         command.With("@name", name)
             .With("@allow_child_creation", allowance.AllowChildCreation)
             .With("@max_retained_children", allowance.MaxRetainedChildren)
@@ -134,7 +135,8 @@ public sealed class SqliteUserStore(SqliteDatabase database) : IUserStore, IUser
             .With("@storage_budget_bytes", allowance.StorageBudgetBytes)
             .With("@max_child_lifetime_seconds", allowance.MaxChildLifetimeSeconds)
             .With("@allow_never_lifetime", allowance.AllowNeverLifetime)
-            .With("@allow_sharing", allowance.AllowSharing);
+            .With("@allow_sharing", allowance.AllowSharing)
+            .With("@max_idle_timeout_minutes", allowance.MaxIdleTimeoutMinutes);
         return await command.ExecuteNonQueryAsync(ct) == 1;
     }
 }

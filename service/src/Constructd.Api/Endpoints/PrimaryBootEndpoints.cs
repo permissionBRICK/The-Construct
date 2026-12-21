@@ -31,13 +31,15 @@ public static class PrimaryBootEndpoints
         var services = http.RequestServices;
         var vms = services.GetRequiredService<IVmRepository>();
         var settings = services.GetRequiredService<PrimaryBootSettings>();
-        var idle = services.GetRequiredService<ConstructdOptions>().Idle;
+        var idleResolver = services.GetRequiredService<IIdlePolicyResolver>();
         var vm = await vms.GetAsync(name, ct);
         if (vm is null) return Problems.NotFound("Unknown VM.");
         if (await LifecycleEndpoints.AuthorizeAsync(vm, http, true, ct) is { } denied) return denied;
         if (vm.Kind != VmKind.Primary) return LifecycleEndpoints.Problem("not-a-primary");
         async Task<IResult> Read(Vm current) => Results.Ok(new VmBootResponse(settings.Supported,
-            await settings.CurrentAsync(current, ct), HostStartRules.StartsWithHost(current, idle), "idle-policy"));
+            await settings.CurrentAsync(current, ct),
+            HostStartRules.StartsWithHost(current, await idleResolver.ResolveForOwnerAsync(current.Owner, ct)),
+            "idle-policy"));
         if (request is null) return await Read(vm);
         if (request.AutomaticCheckpoints is not bool enabled) return CodedProblems.Validation("automaticCheckpoints", "A boolean is required.");
         if (!settings.Supported) return LifecycleEndpoints.Problem("unsupported-on-host");
